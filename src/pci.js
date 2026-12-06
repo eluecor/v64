@@ -516,6 +516,11 @@ PCI.prototype.pci_write32 = function(address, written)
                 space[space_addr] = written | 1;
             }
         }
+        else if(bar_nr > 0 && device.pci_bars[bar_nr - 1] && (device.pci_bars[bar_nr - 1].original_bar & 7) === 4)
+        {
+            // Upper 32 bits of a 64-bit memory BAR
+            space[addr >> 2] = (written === -1) ? 0 : written;
+        }
         else
         {
             space[addr >> 2] = 0;
@@ -542,11 +547,6 @@ PCI.prototype.pci_write32 = function(address, written)
         else
         {
             space[addr >> 2] = 0;
-        }
-        else if(bar_nr > 0 && device.pci_bars[bar_nr - 1] && (device.pci_bars[bar_nr - 1].original_bar & 7) === 4)
-        {
-            // Upper 32 bits of a 64-bit memory BAR
-            space[addr >> 2] = (written === -1) ? 0 : written;
         }
     }
     else if(addr === 0x04)
