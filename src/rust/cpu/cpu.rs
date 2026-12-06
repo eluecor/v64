@@ -905,8 +905,19 @@ unsafe fn call_interrupt_vector_inner(
 
         if interrupt_nr << 3 | 7 > *idtr_size {
             dbg_log!("interrupt_nr={:x} idtr_size={:x}", interrupt_nr, *idtr_size);
-            dbg_trace();
-            panic!("Unimplemented: #GP handler");
+            if interrupt_nr == 8 || is_software_int == false && (interrupt_nr == 13 || interrupt_nr == 14) {
+                if interrupt_nr == 8 {
+                    dbg_log!("Triple fault on #DF (idtr_size={:x}), resetting CPU", *idtr_size);
+                    reset_cpu();
+                }
+                else {
+                    call_interrupt_vector(8, false, Some(0));
+                }
+            }
+            else {
+                trigger_gp(interrupt_nr << 3 | 2);
+            }
+            return;
         }
 
         let descriptor_address = return_on_pagefault!(translate_address_system_read(
