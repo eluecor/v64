@@ -963,6 +963,13 @@ pub extern "C" fn jit_clear_func(_wasm_table_index: u32) {}
 pub extern "C" fn call_indirect1(_f: i32, _x: u16) {}
 
 // Pure-Rust SoftFloat F80 host shims for standalone native builds
+#[no_mangle]
+pub static mut softfloat_roundingMode: u8 = 0;
+#[no_mangle]
+pub static mut extF80_roundingPrecision: u8 = 80;
+#[no_mangle]
+pub static mut softfloat_exceptionFlags: u8 = 0;
+
 #[repr(C)]
 pub struct NativeF80 {
     pub significand: u64,
