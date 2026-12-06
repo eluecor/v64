@@ -1,0 +1,48 @@
+name: v64 CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install clang & build tools
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Check JS syntax
+        run: |
+          for f in src/*.js src/browser/*.js; do
+            node --check "$f"
+          done
+
+      - name: Generate Rust instruction tables
+        run: make src/rust/gen/jit.rs src/rust/gen/jit0f.rs src/rust/gen/interpreter.rs src/rust/gen/interpreter0f.rs src/rust/gen/analyzer.rs src/rust/gen/analyzer0f.rs
+
+      - name: Build WASM (x86_64) via Makefile (links softfloat + zstd)
+        run: make build/v86_64.wasm
+
+      - name: Build native binary (v64-native)
+        run: cargo build --release --bin v64-native --features "native x86_64"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: v64-artifacts
+          path: |
+            build/v86_64.wasm
+            build/release/v64-native
