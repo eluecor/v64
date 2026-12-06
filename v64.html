@@ -1,0 +1,585 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>v64 — Emulador x86-64 en WebAssembly</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #131926;
+    --panel-2: #1a2234;
+    --border: #263147;
+    --text: #e6edf7;
+    --muted: #8b9bb4;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(circle at top right, #16213a 0%, var(--bg) 55%);
+    color: var(--text);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 14px 24px;
+    background: rgba(19, 25, 38, 0.85);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .logo {
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, #3b82f6, #8b5cf6);
+    display: grid;
+    place-items: center;
+    font-weight: 800;
+    font-size: 15px;
+    letter-spacing: -0.5px;
+    box-shadow: 0 4px 14px rgba(59, 130, 246, 0.35);
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 700;
+  }
+  .brand span {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .dot.running { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .dot.paused { background: var(--warn); }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  button {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    padding: 8px 14px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  button:hover:not(:disabled) {
+    border-color: #3e5075;
+    background: #232d45;
+  }
+  button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  button.primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
+  main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 380px 1fr;
+    gap: 20px;
+    padding: 20px 24px;
+    max-width: 1600px;
+    width: 100%;
+    margin: 0 auto;
+  }
+  @media (max-width: 1024px) {
+    main { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px;
+  }
+  .card h2 {
+    margin: 0 0 14px;
+    font-size: 14px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .section {
+    margin-bottom: 18px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .section:last-child {
+    margin-bottom: 0;
+    padding-bottom: 0;
+    border-bottom: none;
+  }
+  .field {
+    margin-bottom: 12px;
+  }
+  .field:last-child { margin-bottom: 0; }
+  .field label {
+    display: block;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 5px;
+  }
+  input[type="text"], input[type="number"], select {
+    width: 100%;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 8px 10px;
+    border-radius: 8px;
+    font-size: 13px;
+    outline: none;
+  }
+  input[type="text"]:focus, input[type="number"]:focus, select:focus {
+    border-color: var(--accent);
+  }
+  .file-box {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: var(--bg);
+    border: 1px dashed var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 12px;
+  }
+  .file-box input[type="file"] {
+    width: 100%;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  .switches {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .switch-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .switch-item input {
+    accent-color: var(--accent);
+    width: 15px;
+    height: 15px;
+    cursor: pointer;
+  }
+  .display-col {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    min-width: 0;
+  }
+  .screen-wrap {
+    background: #000;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    min-height: 480px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    position: relative;
+  }
+  #screen_container {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+  }
+  #screen_container > div {
+    white-space: pre;
+    font: 14px/1.15 "Cascadia Mono", Consolas, monospace;
+    color: #e5e7eb;
+    padding: 16px;
+  }
+  #screen_container > canvas {
+    max-width: 100%;
+    height: auto;
+    image-rendering: pixelated;
+  }
+  .empty-hint {
+    position: absolute;
+    text-align: center;
+    color: var(--muted);
+    padding: 24px;
+    pointer-events: none;
+  }
+  .empty-hint strong {
+    display: block;
+    color: var(--text);
+    font-size: 16px;
+    margin-bottom: 6px;
+  }
+  .serial-box {
+    background: #070a10;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px 14px;
+  }
+  .serial-box header-row, .serial-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  #serial_out {
+    margin: 0;
+    height: 150px;
+    overflow-y: auto;
+    font-family: "Cascadia Mono", Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.35;
+    color: #93c5fd;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .preset-btn {
+    width: 100%;
+    margin-bottom: 12px;
+    background: rgba(59, 130, 246, 0.14);
+    border-color: rgba(59, 130, 246, 0.45);
+    color: #93c5fd;
+  }
+  .preset-btn:hover {
+    background: rgba(59, 130, 246, 0.24);
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo">v64</div>
+    <div>
+      <h1>v64 Studio</h1>
+      <span>Emulador x86-64 / WebAssembly (NVMe · AHCI · xHCI · HDA · SMP)</span>
+    </div>
+    <div class="status-pill">
+      <span id="status_dot" class="dot"></span>
+      <span id="status_text">Listo para iniciar</span>
+    </div>
+  </div>
+  <div class="toolbar">
+    <button id="btn_start" class="primary">Iniciar</button>
+    <button id="btn_pause" disabled>Pausar</button>
+    <button id="btn_reset" disabled>Reiniciar</button>
+    <button id="btn_cad" disabled>Ctrl+Alt+Supr</button>
+    <button id="btn_fs" disabled>Pantalla completa</button>
+    <button id="btn_save" disabled>Guardar estado</button>
+    <a href="debug.html" style="color:var(--muted);font-size:12px;margin-left:6px;text-decoration:none;">Modo debug clásico</a>
+  </div>
+</header>
+
+<main>
+  <aside class="card">
+    <h2>Configuración de máquina</h2>
+
+    <button id="btn_preset_64" class="preset-btn" type="button">
+      Aplicar perfil recomendado 64-bit (512 MB · 4 vCPUs · NVMe + AHCI + xHCI + HDA)
+    </button>
+
+    <div class="section">
+      <div class="field">
+        <label>Imagen ISO / CD-ROM de arranque</label>
+        <div class="file-box"><input id="file_cdrom" type="file" accept=".iso,.img,.bin"></div>
+      </div>
+      <div class="field">
+        <label>Disco duro (IMG / RAW)</label>
+        <div class="file-box"><input id="file_hda" type="file" accept=".img,.raw,.bin,.vhd"></div>
+      </div>
+      <div class="field">
+        <label>Kernel Linux directo (bzImage) + initrd (opcional)</label>
+        <div class="grid-2">
+          <div class="file-box"><input id="file_bzimage" type="file" title="bzImage"></div>
+          <div class="file-box"><input id="file_initrd" type="file" title="initrd"></div>
+        </div>
+      </div>
+      <div class="field">
+        <label>Línea de comandos del kernel (cmdline)</label>
+        <input id="opt_cmdline" type="text" placeholder="console=ttyS0 root=/dev/ram0 rw">
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="grid-2">
+        <div class="field">
+          <label>Memoria RAM (MB)</label>
+          <input id="opt_ram" type="number" min="32" max="2048" step="32" value="512">
+        </div>
+        <div class="field">
+          <label>VRAM (MB)</label>
+          <input id="opt_vram" type="number" min="2" max="64" step="2" value="16">
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label>Núcleos SMP (1–8 vCPUs)</label>
+          <input id="opt_cpus" type="number" min="1" max="8" value="4">
+        </div>
+        <div class="field">
+          <label>Orden de arranque</label>
+          <select id="opt_boot">
+            <option value="0">Auto</option>
+            <option value="531">CD -> Disco -> Floppy</option>
+            <option value="513">Disco -> CD -> Floppy</option>
+          </select>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label>Firmware</label>
+          <select id="opt_firmware">
+            <option value="seabios">SeaBIOS (integrado)</option>
+            <option value="custom">UEFI OVMF / BIOS propio</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Red PCI</label>
+          <select id="opt_net">
+            <option value="virtio">VirtIO-Net</option>
+            <option value="ne2k">NE2000</option>
+            <option value="none">Desactivada</option>
+          </select>
+        </div>
+      </div>
+      <div class="field" id="custom_bios_wrap" style="display:none;">
+        <label>Archivo BIOS / UEFI OVMF (.bin / .fd)</label>
+        <div class="file-box"><input id="file_bios" type="file" accept=".bin,.fd,.rom"></div>
+      </div>
+    </div>
+
+    <div class="section">
+      <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:8px;">Dispositivos modernos v64</label>
+      <div class="switches">
+        <label class="switch-item"><span>ACPI + APIC</span><input id="chk_acpi" type="checkbox" checked></label>
+        <label class="switch-item"><span>NVMe 1.4</span><input id="chk_nvme" type="checkbox" checked></label>
+        <label class="switch-item"><span>AHCI SATA</span><input id="chk_ahci" type="checkbox" checked></label>
+        <label class="switch-item"><span>USB 3.0 xHCI</span><input id="chk_xhci" type="checkbox" checked></label>
+        <label class="switch-item"><span>VirtIO-Blk</span><input id="chk_vblk" type="checkbox" checked></label>
+        <label class="switch-item"><span>Intel HDA</span><input id="chk_hda" type="checkbox" checked></label>
+      </div>
+    </div>
+  </aside>
+
+  <section class="display-col">
+    <div class="screen-wrap" id="screen_wrap">
+      <div id="empty_hint" class="empty-hint">
+        <strong>Selecciona una ISO o disco duro y pulsa Iniciar</strong>
+        <span>Se cargará `build/v86-debug.wasm` con el perfil de 64 bits seleccionado.</span>
+      </div>
+      <div id="screen_container">
+        <div></div>
+        <canvas style="display:none"></canvas>
+      </div>
+    </div>
+
+    <div class="serial-box">
+      <div class="serial-head">
+        <span>Consola Serie (COM1 / ttyS0)</span>
+        <button id="btn_clear_serial" type="button" style="padding:4px 10px;font-size:11px;">Limpiar</button>
+      </div>
+      <pre id="serial_out"></pre>
+    </div>
+  </section>
+</main>
+
+<script type="module">
+import { V86 } from "./src/browser/starter.js";
+
+const $ = id => document.getElementById(id);
+let emulator = null;
+let paused = false;
+
+$("opt_firmware").addEventListener("change", () => {
+  $("custom_bios_wrap").style.display = $("opt_firmware").value === "custom" ? "block" : "none";
+});
+
+$("btn_preset_64").addEventListener("click", () => {
+  $("opt_ram").value = 512;
+  $("opt_vram").value = 16;
+  $("opt_cpus").value = 4;
+  $("chk_acpi").checked = true;
+  $("chk_nvme").checked = true;
+  $("chk_ahci").checked = true;
+  $("chk_xhci").checked = true;
+  $("chk_vblk").checked = true;
+  $("chk_hda").checked = true;
+  $("opt_net").value = "virtio";
+});
+
+$("btn_clear_serial").addEventListener("click", () => {
+  $("serial_out").textContent = "";
+});
+
+function setRunningUI(running) {
+  $("btn_start").disabled = running;
+  $("btn_pause").disabled = !running;
+  $("btn_reset").disabled = !running;
+  $("btn_cad").disabled = !running;
+  $("btn_fs").disabled = !running;
+  $("btn_save").disabled = !running;
+  $("empty_hint").style.display = running ? "none" : "block";
+  $("status_dot").className = "dot " + (running ? (paused ? "paused" : "running") : "");
+  $("status_text").textContent = running ? (paused ? "Pausado" : "Ejecutando") : "Listo para iniciar";
+}
+
+$("btn_start").addEventListener("click", () => {
+  if(emulator) return;
+
+  const opts = {
+    wasm_path: "build/v86-debug.wasm",
+    screen_container: $("screen_container"),
+    memory_size: (parseInt($("opt_ram").value, 10) || 512) * 1024 * 1024,
+    vga_memory_size: (parseInt($("opt_vram").value, 10) || 16) * 1024 * 1024,
+    smp_cpus: Math.max(1, Math.min(8, parseInt($("opt_cpus").value, 10) || 1)),
+    acpi: $("chk_acpi").checked,
+    nvme: $("chk_nvme").checked,
+    ahci: $("chk_ahci").checked,
+    xhci: $("chk_xhci").checked,
+    virtio_blk: $("chk_vblk").checked,
+    hda_audio: $("chk_hda").checked,
+    boot_order: parseInt($("opt_boot").value, 10) || 0,
+    autostart: true,
+    vga_bios: { url: "bios/vgabios.bin" },
+  };
+
+  if($("opt_firmware").value === "custom" && $("file_bios").files[0]) {
+    opts.bios = { buffer: $("file_bios").files[0] };
+  } else {
+    opts.bios = { url: "bios/seabios.bin" };
+  }
+
+  if($("file_cdrom").files[0]) opts.cdrom = { buffer: $("file_cdrom").files[0] };
+  if($("file_hda").files[0]) opts.hda = { buffer: $("file_hda").files[0] };
+  if($("file_bzimage").files[0]) opts.bzimage = { buffer: $("file_bzimage").files[0] };
+  if($("file_initrd").files[0]) opts.initrd = { buffer: $("file_initrd").files[0] };
+  if($("opt_cmdline").value.trim()) opts.cmdline = $("opt_cmdline").value.trim();
+
+  const net = $("opt_net").value;
+  if(net === "virtio") opts.net_device = { type: "virtio" };
+  else if(net === "ne2k") opts.net_device = { type: "ne2k" };
+
+  emulator = new V86(opts);
+  paused = false;
+  setRunningUI(true);
+
+  const serial = $("serial_out");
+  emulator.add_listener("serial0-output-byte", byte => {
+    const ch = String.fromCharCode(byte);
+    if(ch !== "\r") {
+      serial.textContent += ch;
+      if(serial.textContent.length > 24000) {
+        serial.textContent = serial.textContent.slice(-16000);
+      }
+      serial.scrollTop = serial.scrollHeight;
+    }
+  });
+});
+
+$("btn_pause").addEventListener("click", () => {
+  if(!emulator) return;
+  if(paused) {
+    emulator.run();
+    paused = false;
+    $("btn_pause").textContent = "Pausar";
+  } else {
+    emulator.stop();
+    paused = true;
+    $("btn_pause").textContent = "Reanudar";
+  }
+  setRunningUI(true);
+});
+
+$("btn_reset").addEventListener("click", () => {
+  if(emulator) emulator.restart();
+});
+
+$("btn_cad").addEventListener("click", () => {
+  if(emulator) {
+    emulator.keyboard_send_scancodes([0x1D, 0x38, 0xE0, 0x53, 0xE0, 0xD3, 0xB8, 0x9D]);
+  }
+});
+
+$("btn_fs").addEventListener("click", () => {
+  if(emulator) emulator.screen_go_fullscreen();
+});
+
+$("btn_save").addEventListener("click", async () => {
+  if(!emulator) return;
+  const state = await emulator.save_state();
+  const blob = new Blob([state], { type: "application/octet-stream" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "v64-state.bin";
+  a.click();
+});
+</script>
+</body>
+</html>
