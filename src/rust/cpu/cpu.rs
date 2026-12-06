@@ -858,7 +858,25 @@ pub unsafe fn is_compatibility_mode() -> bool {
     is_long_mode_active() && !crate::cpu::x86_64::CPU64.cs_l
 }
 
+static mut INTERRUPT_RECURSION_DEPTH: u32 = 0;
+
 pub unsafe fn call_interrupt_vector(
+    interrupt_nr: i32,
+    is_software_int: bool,
+    error_code: Option<i32>,
+) {
+    if INTERRUPT_RECURSION_DEPTH >= 3 {
+        // Triple fault / unmapped stack during exception delivery: reset cleanly instead of stack overflow
+        dbg_log!("Triple fault (recursive interrupt {:x}), resetting CPU", interrupt_nr);
+        reset_cpu();
+        return;
+    }
+    INTERRUPT_RECURSION_DEPTH += 1;
+    call_interrupt_vector_inner(interrupt_nr, is_software_int, error_code);
+    INTERRUPT_RECURSION_DEPTH -= 1;
+}
+
+unsafe fn call_interrupt_vector_inner(
     interrupt_nr: i32,
     is_software_int: bool,
     error_code: Option<i32>,

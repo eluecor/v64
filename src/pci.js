@@ -193,11 +193,12 @@ export function PCI(cpu)
     this.isa_bridge_space = this.register_device(this.isa_bridge);
     this.isa_bridge_space8 = new Uint8Array(this.isa_bridge_space.buffer);
 
-    // PCIe ECAM (Extended Configuration Access Mechanism): 0xE000_0000 .. 0xF000_0000
-    cpu.io.mmap_register(0xE0000000, 0x10000000,
+    // PCIe ECAM (Extended Configuration Access Mechanism): 0xB000_0000 .. 0xC000_0000
+    // (kept below 0xE000_0000 so it never collides with VGA LFB at 0xE000_0000)
+    cpu.io.mmap_register(0xB0000000, 0x10000000,
         addr =>
         {
-            var rel = (addr - 0xE0000000) >>> 0;
+            var rel = (addr - 0xB0000000) >>> 0;
             var bus = (rel >>> 20) & 0xFF;
             var bdf = (rel >>> 12) & 0xFF;
             var reg = rel & 0xFF;
@@ -208,7 +209,7 @@ export function PCI(cpu)
         },
         (addr, value) =>
         {
-            var rel = (addr - 0xE0000000) >>> 0;
+            var rel = (addr - 0xB0000000) >>> 0;
             var bus = (rel >>> 20) & 0xFF;
             var bdf = (rel >>> 12) & 0xFF;
             var reg = rel & 0xFF;
@@ -216,7 +217,7 @@ export function PCI(cpu)
         },
         addr =>
         {
-            var rel = (addr - 0xE0000000) >>> 0;
+            var rel = (addr - 0xB0000000) >>> 0;
             var bus = (rel >>> 20) & 0xFF;
             var bdf = (rel >>> 12) & 0xFF;
             var reg = rel & 0xFC;
@@ -227,7 +228,7 @@ export function PCI(cpu)
         },
         (addr, value) =>
         {
-            var rel = (addr - 0xE0000000) >>> 0;
+            var rel = (addr - 0xB0000000) >>> 0;
             var bus = (rel >>> 20) & 0xFF;
             var bdf = (rel >>> 12) & 0xFF;
             var reg = rel & 0xFC;

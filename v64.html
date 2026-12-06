@@ -342,7 +342,7 @@
     <h2>Configuración de máquina</h2>
 
     <button id="btn_preset_64" class="preset-btn" type="button">
-      Aplicar perfil recomendado 64-bit (512 MB · 4 vCPUs · NVMe + AHCI + xHCI + HDA)
+      Aplicar perfil moderno 64-bit (512 MB · 4 vCPUs · ACPI · NVMe + AHCI + xHCI + HDA)
     </button>
 
     <div class="section">
@@ -381,7 +381,7 @@
       <div class="grid-2">
         <div class="field">
           <label>Núcleos SMP (1–8 vCPUs)</label>
-          <input id="opt_cpus" type="number" min="1" max="8" value="4">
+          <input id="opt_cpus" type="number" min="1" max="8" value="1">
         </div>
         <div class="field">
           <label>Orden de arranque</label>
@@ -403,8 +403,8 @@
         <div class="field">
           <label>Red PCI</label>
           <select id="opt_net">
+            <option value="ne2k">NE2000 (compatible)</option>
             <option value="virtio">VirtIO-Net</option>
-            <option value="ne2k">NE2000</option>
             <option value="none">Desactivada</option>
           </select>
         </div>
@@ -418,12 +418,12 @@
     <div class="section">
       <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:8px;">Dispositivos modernos v64</label>
       <div class="switches">
-        <label class="switch-item"><span>ACPI + APIC</span><input id="chk_acpi" type="checkbox" checked></label>
-        <label class="switch-item"><span>NVMe 1.4</span><input id="chk_nvme" type="checkbox" checked></label>
-        <label class="switch-item"><span>AHCI SATA</span><input id="chk_ahci" type="checkbox" checked></label>
-        <label class="switch-item"><span>USB 3.0 xHCI</span><input id="chk_xhci" type="checkbox" checked></label>
-        <label class="switch-item"><span>VirtIO-Blk</span><input id="chk_vblk" type="checkbox" checked></label>
-        <label class="switch-item"><span>Intel HDA</span><input id="chk_hda" type="checkbox" checked></label>
+        <label class="switch-item"><span>ACPI + APIC</span><input id="chk_acpi" type="checkbox"></label>
+        <label class="switch-item"><span>NVMe 1.4</span><input id="chk_nvme" type="checkbox"></label>
+        <label class="switch-item"><span>AHCI SATA</span><input id="chk_ahci" type="checkbox"></label>
+        <label class="switch-item"><span>USB 3.0 xHCI</span><input id="chk_xhci" type="checkbox"></label>
+        <label class="switch-item"><span>VirtIO-Blk</span><input id="chk_vblk" type="checkbox"></label>
+        <label class="switch-item"><span>Intel HDA</span><input id="chk_hda" type="checkbox"></label>
       </div>
     </div>
   </aside>
