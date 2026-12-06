@@ -71,7 +71,7 @@ export function NVMeController(cpu, disk_buffer)
     cpu.devices.pci.register_device({
         pci_id: 0x0A << 3,
         pci_space,
-        pci_bars: [{ size: 0x4000, on_remap: (from, to) => this.remap_mmio(from, to) }, undefined],
+        pci_bars: [{ size: 0x20000, on_remap: (from, to) => this.remap_mmio(from, to) }, undefined],
         name: "nvme",
         msix_read_vector: idx =>
         {
@@ -93,7 +93,7 @@ export function NVMeController(cpu, disk_buffer)
 NVMeController.prototype.register_mmio = function(base)
 {
     this.bar0_base = base >>> 0;
-    this.cpu.io.mmap_register(this.bar0_base, 0x4000,
+    this.cpu.io.mmap_register(this.bar0_base, 0x20000,
         addr =>
         {
             const off = (addr - this.bar0_base) >>> 0;
@@ -108,7 +108,7 @@ NVMeController.prototype.register_mmio = function(base)
 
 NVMeController.prototype.remap_mmio = function(from, to)
 {
-    this.cpu.io.mmap_unregister(from >>> 0, 0x4000);
+    this.cpu.io.mmap_unregister(from >>> 0, 0x20000);
     this.register_mmio(to >>> 0);
 };
 

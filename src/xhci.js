@@ -55,7 +55,7 @@ export function XHCIController(cpu)
     cpu.devices.pci.register_device({
         pci_id: 0x0C << 3,
         pci_space,
-        pci_bars: [{ size: 0x1000, on_remap: (from, to) => this.remap_mmio(from, to) }],
+        pci_bars: [{ size: 0x20000, on_remap: (from, to) => this.remap_mmio(from, to) }],
         name: "xhci",
     });
 
@@ -67,7 +67,7 @@ export function XHCIController(cpu)
 XHCIController.prototype.register_mmio = function(base)
 {
     this.bar0_base = base >>> 0;
-    this.cpu.io.mmap_register(this.bar0_base, 0x1000,
+    this.cpu.io.mmap_register(this.bar0_base, 0x20000,
         addr =>
         {
             const off = (addr - this.bar0_base) >>> 0;
@@ -82,7 +82,7 @@ XHCIController.prototype.register_mmio = function(base)
 
 XHCIController.prototype.remap_mmio = function(from, to)
 {
-    this.cpu.io.mmap_unregister(from >>> 0, 0x1000);
+    this.cpu.io.mmap_unregister(from >>> 0, 0x20000);
     this.register_mmio(to >>> 0);
 };
 

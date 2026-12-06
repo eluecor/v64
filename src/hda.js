@@ -63,7 +63,7 @@ export function HDAController(cpu)
     cpu.devices.pci.register_device({
         pci_id: 0x0D << 3,
         pci_space,
-        pci_bars: [{ size: 0x4000, on_remap: (from, to) => this.remap_mmio(from, to) }, undefined],
+        pci_bars: [{ size: 0x20000, on_remap: (from, to) => this.remap_mmio(from, to) }, undefined],
         name: "intel-hda",
     });
 
@@ -74,7 +74,7 @@ export function HDAController(cpu)
 HDAController.prototype.register_mmio = function(base)
 {
     this.bar0_base = base >>> 0;
-    this.cpu.io.mmap_register(this.bar0_base, 0x4000,
+    this.cpu.io.mmap_register(this.bar0_base, 0x20000,
         addr =>
         {
             const off = (addr - this.bar0_base) >>> 0;
@@ -89,7 +89,7 @@ HDAController.prototype.register_mmio = function(base)
 
 HDAController.prototype.remap_mmio = function(from, to)
 {
-    this.cpu.io.mmap_unregister(from >>> 0, 0x4000);
+    this.cpu.io.mmap_unregister(from >>> 0, 0x20000);
     this.register_mmio(to >>> 0);
 };
 

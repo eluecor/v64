@@ -49,7 +49,7 @@ export function AHCIController(cpu, disk_buffer)
     cpu.devices.pci.register_device({
         pci_id: 0x0B << 3,
         pci_space,
-        pci_bars: [undefined, undefined, undefined, undefined, undefined, { size: 0x1000, on_remap: (from, to) => this.remap_mmio(from, to) }],
+        pci_bars: [undefined, undefined, undefined, undefined, undefined, { size: 0x20000, on_remap: (from, to) => this.remap_mmio(from, to) }],
         name: "ahci",
     });
 
@@ -61,7 +61,7 @@ export function AHCIController(cpu, disk_buffer)
 AHCIController.prototype.register_mmio = function(base)
 {
     this.abar_base = base >>> 0;
-    this.cpu.io.mmap_register(this.abar_base, 0x1000,
+    this.cpu.io.mmap_register(this.abar_base, 0x20000,
         addr =>
         {
             const off = (addr - this.abar_base) >>> 0;
@@ -76,7 +76,7 @@ AHCIController.prototype.register_mmio = function(base)
 
 AHCIController.prototype.remap_mmio = function(from, to)
 {
-    this.cpu.io.mmap_unregister(from >>> 0, 0x1000);
+    this.cpu.io.mmap_unregister(from >>> 0, 0x20000);
     this.register_mmio(to >>> 0);
 };
 
