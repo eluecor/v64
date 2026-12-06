@@ -12,8 +12,8 @@ const VIRTIO_BLK_S_OK = 0;
 const VIRTIO_BLK_S_IOERR = 1;
 const VIRTIO_BLK_S_UNSUPP = 2;
 
-const VIRTIO_BLK_F_BLK_SIZE = 1 << 6;
-const VIRTIO_BLK_F_FLUSH = 1 << 9;
+const VIRTIO_BLK_F_BLK_SIZE = 6;
+const VIRTIO_BLK_F_FLUSH = 9;
 
 /**
  * VirtIO Block PCI device (`device_id = 0x1001`, `subsystem_device_id = 2`)
@@ -48,7 +48,8 @@ export function VirtIOBlk(cpu, disk_buffer)
             ],
             features:
             [
-                VIRTIO_BLK_F_BLK_SIZE | VIRTIO_BLK_F_FLUSH,
+                VIRTIO_BLK_F_BLK_SIZE,
+                VIRTIO_BLK_F_FLUSH,
                 VIRTIO_F_VERSION_1,
             ],
             on_driver_ok: () => {},
