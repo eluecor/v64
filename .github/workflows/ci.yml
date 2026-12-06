@@ -31,7 +31,10 @@ jobs:
           done
 
       - name: Generate Rust instruction tables
-        run: make src/rust/gen/jit.rs src/rust/gen/jit0f.rs src/rust/gen/interpreter.rs src/rust/gen/interpreter0f.rs src/rust/gen/analyzer.rs src/rust/gen/analyzer0f.rs
+        run: |
+          chmod +x gen/*.js tools/rust-lld-wrapper
+          sed -i 's/\r$//' gen/*.js tools/rust-lld-wrapper
+          make src/rust/gen/jit.rs src/rust/gen/jit0f.rs src/rust/gen/interpreter.rs src/rust/gen/interpreter0f.rs src/rust/gen/analyzer.rs src/rust/gen/analyzer0f.rs
 
       - name: Build WASM (x86_64) via Makefile (links softfloat + zstd)
         run: make build/v86_64.wasm
