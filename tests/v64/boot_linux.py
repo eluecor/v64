@@ -25,6 +25,7 @@ ap.add_argument("--log-out", default="/tmp/v64_console.txt")
 ap.add_argument("--shot", default="/tmp/v64_shot.png")
 ap.add_argument("--type", default=None, help="texto a escribir por el puerto serie tras el marcador")
 ap.add_argument("--after", type=float, default=5, help="segundos a esperar tras el marcador")
+ap.add_argument("--stop-on", default=None, help="detener la prueba al ver este texto en la salida serie")
 ap.add_argument("--kbd", default=None, help="texto a teclear con el teclado emulado")
 ap.add_argument("--kbd-after", type=float, default=60, help="segundos tras los que se teclea --kbd")
 ap.add_argument("--frames", default=None, help="carpeta para capturas periodicas de la pantalla")
@@ -113,6 +114,9 @@ with sync_playwright() as p:
                 pg.evaluate("t => window.__emu.serial0_send(t)", a.type + "\n")
                 typed = True
         if seen_at and time.time() - seen_at > a.after:
+            break
+        if a.stop_on and a.stop_on in s:
+            pg.wait_for_timeout(1000)
             break
         if "end Kernel panic" in s:
             pg.wait_for_timeout(2000)

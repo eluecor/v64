@@ -3499,6 +3499,29 @@ unsafe fn run_legacy_fallback_in_64bit_mode() {
     let saved_is_32 = *is_32;
     let saved_cs = *sreg.offset(CS as isize);
     *is_32 = true;
+    // Detectar prefijo 0x66 (tamano de operando de 16 bits) antes del opcode: al
+    // devolver los registros, una escritura de 16 bits conserva los bits 16..63.
+    {
+        let rip = crate::cpu::x86_64::CPU64.rip;
+        let mut has66 = false;
+        for i in 0..15u64 {
+            let b = match crate::paging::mmu64::translate_address64(rip + i, false, *cpl == 3, false, false, true) {
+                Ok(pa) => memory::read8(pa),
+                Err(()) => break,
+            };
+            match b {
+                0x66 => has66 = true,
+                0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x67 | 0xF0 | 0xF2 | 0xF3 => {},
+                0x40..=0x4F => {
+                    if b & 8 != 0 {
+                        has66 = false; // REX.W manda sobre 0x66
+                    }
+                },
+                _ => break,
+            }
+        }
+        crate::cpu::x86_64::FALLBACK_OSIZE16 = has66;
+    }
     if DEBUG {
         // Registrar una vez cada opcode (y 0F xx) que cae a la via clasica en modo 64.
         static mut SEEN: [u64; 16] = [0; 16];
