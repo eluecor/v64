@@ -445,38 +445,161 @@ pub unsafe fn instr_3E() { segment_prefix_op(DS); }
 #[no_mangle]
 pub unsafe fn instr_3F() { bcd_aas(); }
 
-pub unsafe fn instr16_40() { write_reg16(AX, inc16(read_reg16(AX))); }
-pub unsafe fn instr32_40() { write_reg32(EAX, inc32(read_reg32(EAX))); }
-pub unsafe fn instr16_41() { write_reg16(CX, inc16(read_reg16(CX))); }
-pub unsafe fn instr32_41() { write_reg32(ECX, inc32(read_reg32(ECX))); }
-pub unsafe fn instr16_42() { write_reg16(DX, inc16(read_reg16(DX))); }
-pub unsafe fn instr32_42() { write_reg32(EDX, inc32(read_reg32(EDX))); }
-pub unsafe fn instr16_43() { write_reg16(BX, inc16(read_reg16(BX))); }
-pub unsafe fn instr32_43() { write_reg32(EBX, inc32(read_reg32(EBX))); }
-pub unsafe fn instr16_44() { write_reg16(SP, inc16(read_reg16(SP))); }
-pub unsafe fn instr32_44() { write_reg32(ESP, inc32(read_reg32(ESP))); }
-pub unsafe fn instr16_45() { write_reg16(BP, inc16(read_reg16(BP))); }
-pub unsafe fn instr32_45() { write_reg32(EBP, inc32(read_reg32(EBP))); }
-pub unsafe fn instr16_46() { write_reg16(SI, inc16(read_reg16(SI))); }
-pub unsafe fn instr32_46() { write_reg32(ESI, inc32(read_reg32(ESI))); }
-pub unsafe fn instr16_47() { write_reg16(DI, inc16(read_reg16(DI))); }
-pub unsafe fn instr32_47() { write_reg32(EDI, inc32(read_reg32(EDI))); }
-pub unsafe fn instr16_48() { write_reg16(AX, dec16(read_reg16(AX))); }
-pub unsafe fn instr32_48() { write_reg32(EAX, dec32(read_reg32(EAX))); }
-pub unsafe fn instr16_49() { write_reg16(CX, dec16(read_reg16(CX))); }
-pub unsafe fn instr32_49() { write_reg32(ECX, dec32(read_reg32(ECX))); }
-pub unsafe fn instr16_4A() { write_reg16(DX, dec16(read_reg16(DX))); }
-pub unsafe fn instr32_4A() { write_reg32(EDX, dec32(read_reg32(EDX))); }
-pub unsafe fn instr16_4B() { write_reg16(BX, dec16(read_reg16(BX))); }
-pub unsafe fn instr32_4B() { write_reg32(EBX, dec32(read_reg32(EBX))); }
-pub unsafe fn instr16_4C() { write_reg16(SP, dec16(read_reg16(SP))); }
-pub unsafe fn instr32_4C() { write_reg32(ESP, dec32(read_reg32(ESP))); }
-pub unsafe fn instr16_4D() { write_reg16(BP, dec16(read_reg16(BP))); }
-pub unsafe fn instr32_4D() { write_reg32(EBP, dec32(read_reg32(EBP))); }
-pub unsafe fn instr16_4E() { write_reg16(SI, dec16(read_reg16(SI))); }
-pub unsafe fn instr32_4E() { write_reg32(ESI, dec32(read_reg32(ESI))); }
-pub unsafe fn instr16_4F() { write_reg16(DI, dec16(read_reg16(DI))); }
-pub unsafe fn instr32_4F() { write_reg32(EDI, dec32(read_reg32(EDI))); }
+/// En modo 64 bits los bytes 0x40..0x4F son prefijos REX, no INC/DEC. Si una instruccion
+/// con REX llega al interprete clasico, se ignora el prefijo y se ejecuta la siguiente
+/// (sin la extension de 64 bits: se registra en depuracion para poder implementarla).
+#[inline(always)]
+unsafe fn rex_prefix_in_64bit_fallback(rex: i32) -> bool {
+    #[cfg(feature = "x86_64")]
+    if crate::cpu::cpu::is_64bit_mode() {
+        let opcode = return_on_pagefault!(read_imm8(), true);
+        if DEBUG {
+            // Cada combinacion REX+opcode se registra una sola vez.
+            static mut SEEN: [u64; 64] = [0; 64];
+            let key = ((rex as usize & 0xF) << 8 | opcode as usize) & 0xFFF;
+            if SEEN[key / 64] & (1 << (key % 64)) == 0 {
+                SEEN[key / 64] |= 1 << (key % 64);
+                dbg_log!(
+                    "64-bit SIN IMPLEMENTAR: REX {:#x} + opcode {:#04x} cae al interprete clasico (rip={:#x})",
+                    rex, opcode, crate::cpu::x86_64::CPU64.rip
+                );
+            }
+        }
+        run_instruction(opcode | (is_osize_32() as i32) << 8);
+        return true;
+    }
+    let _ = rex;
+    false
+}
+
+pub unsafe fn instr16_40() {
+    if rex_prefix_in_64bit_fallback(0x40) { return; }
+    write_reg16(AX, inc16(read_reg16(AX)));
+}
+pub unsafe fn instr32_40() {
+    if rex_prefix_in_64bit_fallback(0x40) { return; }
+    write_reg32(EAX, inc32(read_reg32(EAX)));
+}
+pub unsafe fn instr16_41() {
+    if rex_prefix_in_64bit_fallback(0x41) { return; }
+    write_reg16(CX, inc16(read_reg16(CX)));
+}
+pub unsafe fn instr32_41() {
+    if rex_prefix_in_64bit_fallback(0x41) { return; }
+    write_reg32(ECX, inc32(read_reg32(ECX)));
+}
+pub unsafe fn instr16_42() {
+    if rex_prefix_in_64bit_fallback(0x42) { return; }
+    write_reg16(DX, inc16(read_reg16(DX)));
+}
+pub unsafe fn instr32_42() {
+    if rex_prefix_in_64bit_fallback(0x42) { return; }
+    write_reg32(EDX, inc32(read_reg32(EDX)));
+}
+pub unsafe fn instr16_43() {
+    if rex_prefix_in_64bit_fallback(0x43) { return; }
+    write_reg16(BX, inc16(read_reg16(BX)));
+}
+pub unsafe fn instr32_43() {
+    if rex_prefix_in_64bit_fallback(0x43) { return; }
+    write_reg32(EBX, inc32(read_reg32(EBX)));
+}
+pub unsafe fn instr16_44() {
+    if rex_prefix_in_64bit_fallback(0x44) { return; }
+    write_reg16(SP, inc16(read_reg16(SP)));
+}
+pub unsafe fn instr32_44() {
+    if rex_prefix_in_64bit_fallback(0x44) { return; }
+    write_reg32(ESP, inc32(read_reg32(ESP)));
+}
+pub unsafe fn instr16_45() {
+    if rex_prefix_in_64bit_fallback(0x45) { return; }
+    write_reg16(BP, inc16(read_reg16(BP)));
+}
+pub unsafe fn instr32_45() {
+    if rex_prefix_in_64bit_fallback(0x45) { return; }
+    write_reg32(EBP, inc32(read_reg32(EBP)));
+}
+pub unsafe fn instr16_46() {
+    if rex_prefix_in_64bit_fallback(0x46) { return; }
+    write_reg16(SI, inc16(read_reg16(SI)));
+}
+pub unsafe fn instr32_46() {
+    if rex_prefix_in_64bit_fallback(0x46) { return; }
+    write_reg32(ESI, inc32(read_reg32(ESI)));
+}
+pub unsafe fn instr16_47() {
+    if rex_prefix_in_64bit_fallback(0x47) { return; }
+    write_reg16(DI, inc16(read_reg16(DI)));
+}
+pub unsafe fn instr32_47() {
+    if rex_prefix_in_64bit_fallback(0x47) { return; }
+    write_reg32(EDI, inc32(read_reg32(EDI)));
+}
+pub unsafe fn instr16_48() {
+    if rex_prefix_in_64bit_fallback(0x48) { return; }
+    write_reg16(AX, dec16(read_reg16(AX)));
+}
+pub unsafe fn instr32_48() {
+    if rex_prefix_in_64bit_fallback(0x48) { return; }
+    write_reg32(EAX, dec32(read_reg32(EAX)));
+}
+pub unsafe fn instr16_49() {
+    if rex_prefix_in_64bit_fallback(0x49) { return; }
+    write_reg16(CX, dec16(read_reg16(CX)));
+}
+pub unsafe fn instr32_49() {
+    if rex_prefix_in_64bit_fallback(0x49) { return; }
+    write_reg32(ECX, dec32(read_reg32(ECX)));
+}
+pub unsafe fn instr16_4A() {
+    if rex_prefix_in_64bit_fallback(0x4a) { return; }
+    write_reg16(DX, dec16(read_reg16(DX)));
+}
+pub unsafe fn instr32_4A() {
+    if rex_prefix_in_64bit_fallback(0x4a) { return; }
+    write_reg32(EDX, dec32(read_reg32(EDX)));
+}
+pub unsafe fn instr16_4B() {
+    if rex_prefix_in_64bit_fallback(0x4b) { return; }
+    write_reg16(BX, dec16(read_reg16(BX)));
+}
+pub unsafe fn instr32_4B() {
+    if rex_prefix_in_64bit_fallback(0x4b) { return; }
+    write_reg32(EBX, dec32(read_reg32(EBX)));
+}
+pub unsafe fn instr16_4C() {
+    if rex_prefix_in_64bit_fallback(0x4c) { return; }
+    write_reg16(SP, dec16(read_reg16(SP)));
+}
+pub unsafe fn instr32_4C() {
+    if rex_prefix_in_64bit_fallback(0x4c) { return; }
+    write_reg32(ESP, dec32(read_reg32(ESP)));
+}
+pub unsafe fn instr16_4D() {
+    if rex_prefix_in_64bit_fallback(0x4d) { return; }
+    write_reg16(BP, dec16(read_reg16(BP)));
+}
+pub unsafe fn instr32_4D() {
+    if rex_prefix_in_64bit_fallback(0x4d) { return; }
+    write_reg32(EBP, dec32(read_reg32(EBP)));
+}
+pub unsafe fn instr16_4E() {
+    if rex_prefix_in_64bit_fallback(0x4e) { return; }
+    write_reg16(SI, dec16(read_reg16(SI)));
+}
+pub unsafe fn instr32_4E() {
+    if rex_prefix_in_64bit_fallback(0x4e) { return; }
+    write_reg32(ESI, dec32(read_reg32(ESI)));
+}
+pub unsafe fn instr16_4F() {
+    if rex_prefix_in_64bit_fallback(0x4f) { return; }
+    write_reg16(DI, dec16(read_reg16(DI)));
+}
+pub unsafe fn instr32_4F() {
+    if rex_prefix_in_64bit_fallback(0x4f) { return; }
+    write_reg32(EDI, dec32(read_reg32(EDI)));
+}
 
 pub unsafe fn push16_reg(r: i32) {
     return_on_pagefault!(push16(read_reg16(r)));

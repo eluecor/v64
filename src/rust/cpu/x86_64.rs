@@ -435,7 +435,7 @@ pub unsafe fn syscall64() {
     *sreg.offset(CS as isize) = star_cs & !3;
     *sreg.offset(SS as isize) = (star_cs + 8) & !3;
     *cpl = 0;
-    CPU64.cs_l = true;
+    set_cs_l(true);
 }
 
 /// Executes `SYSRET` in Long Mode (`is_64bit_return`: true for `REX.W` -> 64-bit user, false -> 32-bit compat).
@@ -468,7 +468,7 @@ pub unsafe fn sysret64(is_64bit_return: bool) {
     *sreg.offset(CS as isize) = cs_sel;
     *sreg.offset(SS as isize) = ss_sel;
     *cpl = 3;
-    CPU64.cs_l = is_64bit_return;
+    set_cs_l(is_64bit_return);
     sync_x64_if_to_legacy();
     if !is_64bit_return {
         sync_x64_to_legacy();
@@ -730,6 +730,45 @@ unsafe fn pop64_user() -> OrPageFault<u64> {
     Ok(val)
 }
 
+/// Instruccion VEX/EVEX sin implementar: #UD. No puede caer a la via clasica, donde
+/// C4/C5 son LES/LDS y 62 es BOUND.
+#[cold]
+unsafe fn vex_unimplemented(saved_rip: u64) -> OrPageFault<bool> {
+    CPU64.rip = saved_rip;
+    dbg_log!("VEX/EVEX sin implementar en rip={:#x}: #UD", saved_rip);
+    crate::cpu::cpu::trigger_ud();
+    Err(())
+}
+
+/// Opcode en decodificacion (mapa: 0 = un byte, 1 = 0F, 2 = 0F38, 3 = 0F3A; tambien
+/// para VEX/EVEX) y si hay prefijo 0x66. Lo usa el direccionamiento relativo a RIP, que
+/// se calcula desde el final de la instruccion completa, inmediato incluido.
+static mut CUR_MAP: u8 = 0;
+static mut CUR_OP: u8 = 0;
+static mut CUR_OPSIZE16: bool = false;
+
+#[inline(always)]
+unsafe fn set_cur_opcode(map: u8, op: u8) {
+    CUR_MAP = map;
+    CUR_OP = op;
+}
+
+/// Tamano del inmediato que sigue al ModRM/SIB/desplazamiento (Intel SDM vol. 2, apendice A).
+#[inline(always)]
+unsafe fn imm_size_after_modrm(reg: u8) -> u64 {
+    let wide = if CUR_OPSIZE16 { 2 } else { 4 };
+    match (CUR_MAP, CUR_OP) {
+        (0, 0x69) | (0, 0x81) | (0, 0xC7) => wide,
+        (0, 0x6B) | (0, 0x80) | (0, 0x82) | (0, 0x83) | (0, 0xC0) | (0, 0xC1) | (0, 0xC6) => 1,
+        (0, 0xF6) if reg <= 1 => 1,
+        (0, 0xF7) if reg <= 1 => wide,
+        (1, 0x70..=0x73) | (1, 0xA4) | (1, 0xAC) | (1, 0xBA) | (1, 0xC2) | (1, 0xC4) | (1, 0xC5)
+        | (1, 0xC6) => 1,
+        (3, _) => 1,
+        _ => 0,
+    }
+}
+
 #[inline(always)]
 unsafe fn resolve_modrm64_with_op(
     modrm: u8,
@@ -777,8 +816,13 @@ unsafe fn resolve_modrm64_with_op(
         base.wrapping_add(idx).wrapping_add(disp as u64)
     }
     else if rm_low == 5 && mod_bits == 0 {
+        // RIP-relativo: respecto al final de la instruccion, incluido el inmediato que
+        // todavia no se ha leido.
         let disp = (fetch_u32_rip()? as i32) as i64 as u64;
-        CPU64.rip.wrapping_add(disp)
+        CPU64
+            .rip
+            .wrapping_add(imm_size_after_modrm((modrm >> 3) & 7))
+            .wrapping_add(disp)
     }
     else {
         let reg = rex.extend_rm(rm_low);
@@ -1375,8 +1419,137 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
     };
 
     CPU64.rex = rex;
+    CUR_OPSIZE16 = op_size_66;
+    set_cur_opcode(0, opcode);
 
     match opcode {
+        // ---- Formas de 16 bits (prefijo 0x66 sin REX.W) que antes caian a la via
+        // clasica, donde la direccion se truncaba a 32 bits y se ignoraba REX. ----
+        0x90..=0x97 if op_size_66 && !rex.w && !rep_f3 => {
+            // XCHG AX, r16 (66 90 = NOP de 2 bytes)
+            let reg = rex.extend_rm((opcode - 0x90) as u32);
+            if reg != 0 {
+                let a = CPU64.read_reg16(0);
+                let b = CPU64.read_reg16(reg);
+                CPU64.write_reg16(0, b);
+                CPU64.write_reg16(reg, a);
+            }
+            Ok(true)
+        },
+        0xC7 if op_size_66 && !rex.w => {
+            // MOV r/m16, imm16
+            let modrm = fetch_u8_rip()?;
+            if (modrm >> 6) == 3 {
+                let imm = fetch_u16_rip()?;
+                CPU64.write_reg16(rex.extend_rm((modrm & 7) as u32), imm);
+            }
+            else {
+                let addr = resolve_modrm64_with_op(modrm, rex, addr_size_67, seg_override)?;
+                let imm = fetch_u16_rip()?;
+                write_u16_vaddr_with_user(addr, imm, *cpl == 3)?;
+            }
+            Ok(true)
+        },
+        0x05 | 0x0D | 0x15 | 0x1D | 0x25 | 0x2D | 0x35 | 0x3D if op_size_66 && !rex.w => {
+            // ALU AX, imm16
+            let imm = fetch_u16_rip()? as u64;
+            let kind = (opcode >> 3) & 7;
+            let res = alu_op16(kind, CPU64.read_reg16(0) as u64, imm);
+            if kind != 7 {
+                CPU64.write_reg16(0, res as u16);
+            }
+            Ok(true)
+        },
+        0x87 if op_size_66 && !rex.w => {
+            // XCHG r/m16, r16
+            let modrm = fetch_u8_rip()?;
+            let reg = rex.extend_reg(((modrm >> 3) & 7) as u32);
+            let rv = CPU64.read_reg16(reg);
+            if (modrm >> 6) == 3 {
+                let rm = rex.extend_rm((modrm & 7) as u32);
+                let mv = CPU64.read_reg16(rm);
+                CPU64.write_reg16(rm, rv);
+                CPU64.write_reg16(reg, mv);
+            }
+            else {
+                let addr = resolve_modrm64_with_op(modrm, rex, addr_size_67, seg_override)?;
+                let user = *cpl == 3;
+                let mv = read_u16_vaddr_with_user(addr, user)?;
+                write_u16_vaddr_with_user(addr, rv, user)?;
+                CPU64.write_reg16(reg, mv);
+            }
+            Ok(true)
+        },
+        0xF7 if op_size_66 && !rex.w => {
+            // Grupo 3 de 16 bits: TEST, NOT, NEG, MUL, IMUL, DIV, IDIV
+            let modrm = fetch_u8_rip()?;
+            let subop = (modrm >> 3) & 7;
+            let user = *cpl == 3;
+            let (val, addr_opt, rm_opt) = if (modrm >> 6) == 3 {
+                let rm = rex.extend_rm((modrm & 7) as u32);
+                (CPU64.read_reg16(rm) as u64, None, Some(rm))
+            }
+            else {
+                let addr = resolve_modrm64_with_op(modrm, rex, addr_size_67, seg_override)?;
+                (read_u16_vaddr_with_user(addr, user)? as u64, Some(addr), None)
+            };
+            let store = |v: u16| -> OrPageFault<()> {
+                if let Some(rm) = rm_opt {
+                    CPU64.write_reg16(rm, v);
+                }
+                else if let Some(addr) = addr_opt {
+                    write_u16_vaddr_with_user(addr, v, user)?;
+                }
+                Ok(())
+            };
+            match subop {
+                0 | 1 => {
+                    let imm = fetch_u16_rip()? as u64;
+                    alu_op16(4, val, imm);
+                },
+                2 => store(!(val as u16))?,
+                3 => {
+                    let res = alu_op16(5, 0, val);
+                    store(res as u16)?;
+                },
+                4 => {
+                    let prod = (CPU64.read_reg16(0) as u32) * (val as u32);
+                    CPU64.write_reg16(0, prod as u16);
+                    CPU64.write_reg16(2, (prod >> 16) as u16);
+                },
+                5 => {
+                    let prod = (CPU64.read_reg16(0) as i16 as i32) * (val as i16 as i32);
+                    CPU64.write_reg16(0, prod as u16);
+                    CPU64.write_reg16(2, (prod >> 16) as u16);
+                },
+                6 => {
+                    let dividend = (CPU64.read_reg16(2) as u32) << 16 | CPU64.read_reg16(0) as u32;
+                    let d = val as u32;
+                    if d == 0 || dividend / d > 0xFFFF {
+                        crate::cpu::cpu::trigger_de();
+                        return Err(());
+                    }
+                    CPU64.write_reg16(0, (dividend / d) as u16);
+                    CPU64.write_reg16(2, (dividend % d) as u16);
+                },
+                _ => {
+                    let dividend = ((CPU64.read_reg16(2) as u32) << 16 | CPU64.read_reg16(0) as u32) as i32;
+                    let d = val as i16 as i32;
+                    if d == 0 {
+                        crate::cpu::cpu::trigger_de();
+                        return Err(());
+                    }
+                    let q = dividend.wrapping_div(d);
+                    if q > i16::MAX as i32 || q < i16::MIN as i32 {
+                        crate::cpu::cpu::trigger_de();
+                        return Err(());
+                    }
+                    CPU64.write_reg16(0, q as u16);
+                    CPU64.write_reg16(2, dividend.wrapping_rem(d) as u16);
+                },
+            }
+            Ok(true)
+        },
         0x50..=0x57 if !op_size_66 => {
             // PUSH r64 (default 64-bit operand size in 64-bit mode)
             let reg = rex.extend_rm((opcode - 0x50) as u32);
@@ -1571,6 +1744,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
             let evex_b = (p1 & 0x20) == 0;
             let evex_rp = (p1 & 0x10) == 0;
             let map_sel = p1 & 0x07;
+            set_cur_opcode(map_sel as u8, op);
             let evex_w = (p2 & 0x80) != 0;
             let vvvv_lo = ((!p2) >> 3) & 0xF;
             let evex_pp = p2 & 0x03;
@@ -2444,8 +2618,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                     Ok(true)
                 },
                 _ => {
-                    CPU64.rip = saved_rip;
-                    Ok(false)
+                    vex_unimplemented(saved_rip)
                 },
             }
         },
@@ -2486,6 +2659,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                 b: vex_b,
             };
             let op = fetch_u8_rip()?;
+            set_cur_opcode(map_sel as u8, op);
             let zero_hi = reg128 { i32: [0; 4] };
             let read_256 = |m: u8| -> OrPageFault<(reg128, reg128)> {
                 if (m >> 6) == 3 {
@@ -3330,8 +3504,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                     // VPSRL/VPSRA/VPSLL/VPSRLDQ/VPSLLDQ by imm8 (128 & 256-bit)
                     let modrm = fetch_u8_rip()?;
                     if (modrm >> 6) != 3 {
-                        CPU64.rip = saved_rip;
-                        return Ok(false);
+                        return vex_unimplemented(saved_rip);
                     }
                     let subop = (modrm >> 3) & 7;
                     let rm = v_rex.extend_rm((modrm & 7) as u32) as usize;
@@ -5236,8 +5409,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                             Ok(true)
                         },
                         _ => {
-                            CPU64.rip = saved_rip;
-                            Ok(false)
+                            vex_unimplemented(saved_rip)
                         },
                     }
                 },
@@ -5326,8 +5498,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                                 2 => (src ^ src.wrapping_sub(1), src == 0),       // BLSMSK
                                 3 => (src & src.wrapping_neg(), src != 0),        // BLSI
                                 _ => {
-                                    CPU64.rip = saved_rip;
-                                    return Ok(false);
+                                    return vex_unimplemented(saved_rip);
                                 },
                             };
                             (d, if vex_w { r } else { r as u32 as u64 }, c)
@@ -5357,8 +5528,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                     Ok(true)
                 },
                 _ => {
-                    CPU64.rip = saved_rip;
-                    Ok(false)
+                    vex_unimplemented(saved_rip)
                 },
             }
         },
@@ -6638,8 +6808,8 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
             let _ = call_interrupt_vector64(vec, true, None);
             Ok(true)
         },
-        0xA4 | 0xA5 | 0xAA | 0xAB if !op_size_66 => {
-            // MOVSB (A4), MOVSQ/D (A5), STOSB (AA), STOSQ/D (AB)
+        0xA4 | 0xA5 | 0xAA | 0xAB => {
+            // MOVSB (A4), MOVSW/D/Q (A5), STOSB (AA), STOSW/D/Q (AB)
             let is_byte = (opcode & 1) == 0;
             let is_stos = opcode >= 0xAA;
             let elem_size: u64 = if is_byte {
@@ -6647,6 +6817,9 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
             }
             else if rex.w {
                 8
+            }
+            else if op_size_66 {
+                2
             }
             else {
                 4
@@ -6715,6 +6888,12 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                                         memory::write32(p_dst + (i as u32) * 4, v);
                                     }
                                 }
+                                else if elem_size == 2 {
+                                    let v = rax_val as u16 as i32;
+                                    for i in 0..chunk {
+                                        memory::write16(p_dst + (i as u32) * 2, v);
+                                    }
+                                }
                                 else {
                                     for i in 0..chunk {
                                         memory::write64_no_mmap_or_dirty_check(
@@ -6762,6 +6941,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                                 let p = translate_address_vaddr(rdi, true, user, false, true, false)?;
                                 memory::write8(p, rax_val as u8 as i32);
                             },
+                            2 => write_u16_vaddr_with_user(rdi, rax_val as u16, user)?,
                             4 => write_u32_vaddr_with_user(rdi, rax_val as u32, user)?,
                             _ => write_u64_vaddr_with_user(rdi, rax_val, user)?,
                         }
@@ -6775,6 +6955,10 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                                 let p_dst =
                                     translate_address_vaddr(rdi, true, user, false, true, false)?;
                                 memory::write8(p_dst, v);
+                            },
+                            2 => {
+                                let v = read_u16_vaddr_with_user(rsi, user)?;
+                                write_u16_vaddr_with_user(rdi, v, user)?;
                             },
                             4 => {
                                 let v = read_u32_vaddr_with_user(rsi, user)?;
@@ -7503,6 +7687,27 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
             lahf64();
             Ok(true)
         },
+        0xCA | 0xCB => {
+            // RETF / LRETQ (REX.W) en modo 64 bits
+            let imm = if opcode == 0xCA { fetch_u16_rip()? as u64 } else { 0 };
+            let size = if rex.w { 8 } else if op_size_66 { 2 } else { 4 };
+            far_return64(size, imm)?;
+            Ok(true)
+        },
+        0xB8..=0xBF if !rex.w => {
+            // MOV r32, imm32 (pone a cero los 32 bits altos) o MOV r16, imm16 con 0x66;
+            // con REX.B selecciona R8..R15.
+            let reg = rex.extend_rm((opcode - 0xB8) as u32);
+            if op_size_66 {
+                let imm = fetch_u16_rip()?;
+                CPU64.write_reg16(reg, imm);
+            }
+            else {
+                let imm = fetch_u32_rip()?;
+                CPU64.write_reg32(reg, imm);
+            }
+            Ok(true)
+        },
         0xB8..=0xBF if rex.w => {
             // REX.W tiene prioridad sobre 0x66 (Intel SDM vol. 2, 2.2.1.2)
             // MOV r64, imm64
@@ -7513,6 +7718,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
         },
         0x0F => {
             let op2 = fetch_u8_rip()?;
+            set_cur_opcode(1, op2);
             match op2 {
                 0x00 => {
                     // Group 6: SLDT(/0), STR(/1), LTR(/3)
@@ -7950,6 +8156,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                                     false,
                                 )?;
                                 let base = memory::read64s(p_base) as u64;
+                                dbg_log!("{} base={:#x} limite={:#x} (addr={:#x})", if subop == 2 { "lgdt64" } else { "lidt64" }, base, limit, addr);
                                 if subop == 2 {
                                     *crate::cpu::global_pointers::gdtr_size = limit;
                                     *crate::cpu::global_pointers::gdtr_offset = base as i32;
@@ -9321,6 +9528,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                 0x38 => {
                     // 3-byte opcodes: 0F 38 xx
                     let op3 = fetch_u8_rip()?;
+                    set_cur_opcode(2, op3);
                     match op3 {
                         0x80 | 0x81 if op_size_66 => {
                             // VMX: INVEPT (80) / INVVPID (81)
@@ -10155,6 +10363,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                 0x3A => {
                     // 3-byte opcodes: 0F 3A xx
                     let op3 = fetch_u8_rip()?;
+                    set_cur_opcode(3, op3);
                     match op3 {
                         0xCE | 0xCF if op_size_66 => {
                             // GFNI: GF2P8AFFINEQB (CE) / GF2P8AFFINEINVQB (CF)
@@ -12339,6 +12548,20 @@ pub unsafe fn call_interrupt_vector64(
             interrupt_nr, error_code, CPU64.rip, CPU64.fault_rip,
             crate::paging::mmu64::TLB64_CR2, CPU64.reg64[4]
         );
+        let r = &CPU64.reg64;
+        dbg_log!(
+            "  rax={:x} rbx={:x} rcx={:x} rdx={:x} rsi={:x} rdi={:x} rbp={:x} r8={:x} r9={:x} r10={:x} r11={:x} r12={:x} r13={:x} r14={:x} r15={:x}",
+            r[0], r[3], r[1], r[2], r[6], r[7], r[5], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]
+        );
+        let mut bytes = [0u8; 24];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            let va = CPU64.fault_rip.wrapping_sub(8).wrapping_add(i as u64);
+            *b = match crate::paging::mmu64::translate_address64(va, false, false, false, false, false) {
+                Ok(pa) => memory::read8(pa) as u8,
+                Err(()) => 0xEE,
+            };
+        }
+        dbg_log!("  bytes[fault_rip-8..+16]={:02x?}", bytes);
     }
     // Cada puerta de la IDT en Long Mode ocupa 16 bytes: la puerta entera debe caber
     // dentro del limite (Intel SDM vol. 3, 6.14.1). Si no, #GP(vector*8+2); un fallo al
@@ -12440,7 +12663,7 @@ pub unsafe fn call_interrupt_vector64(
     *sreg.offset(CS as isize) = desc.selector();
     *sreg.offset(SS as isize) = 0; // Null SS selector allowed on CPL0 transition in 64-bit mode
     *cpl = new_cpl;
-    CPU64.cs_l = true;
+    set_cs_l(true);
     CPU64.rip = desc.offset();
 
     if gate_type == InterruptDescriptor64::INTERRUPT_GATE {
@@ -12475,9 +12698,95 @@ pub unsafe fn sync_legacy_to_x64() {
     }
     CPU64.rip = (*instruction_pointer as u32) as u64;
     CPU64.rflags = (*flags as u32) as u64 | 0x2;
-    CPU64.gdtr_base = (*gdtr_offset as u32) as u64;
-    CPU64.idtr_base = (*idtr_offset as u32) as u64;
+    // gdtr_base/idtr_base no se copian: LGDT/LIDT (clasico o de 64 bits) mantienen
+    // CPU64.gdtr_base/idtr_base al dia, y copiar gdtr_offset (32 bits) truncaria una
+    // base de 64 bits (Linux tiene la GDT/IDT en 0xffffffff8...).
+    let _ = (gdtr_offset, idtr_offset);
     crate::paging::mmu64::TLB64_CR3 = (*cr.offset(3) as u32) as u64;
+}
+
+/// Fija el bit L de CS. En un CS de 64 bits el descriptor tiene D=0, pero el tamano de
+/// operando por defecto es 32 bits (Intel SDM vol. 1, 3.6.1), asi que `is_32` debe valer
+/// true; los CS de compatibilidad que cargan SYSCALL/SYSRET/IRETQ tambien son de 32 bits.
+#[inline(always)]
+pub unsafe fn set_cs_l(is_64: bool) {
+    CPU64.cs_l = is_64;
+    crate::cpu::cpu::update_cs_size(true);
+}
+
+unsafe fn read_stack_sized(addr: u64, size: u64) -> OrPageFault<u64> {
+    let user = *cpl == 3;
+    Ok(match size {
+        8 => read_u64_vaddr_with_user(addr, user)?,
+        4 => read_u32_vaddr_with_user(addr, user)? as u64,
+        _ => (read_u32_vaddr_with_user(addr, user)? & 0xFFFF) as u64,
+    })
+}
+
+/// `RETF`/`LRETQ` en modo 64 bits (Intel SDM vol. 2, RET). `size` es el tamano de
+/// operando (8 con REX.W, 4 por defecto, 2 con 0x66); `imm` los bytes extra a liberar.
+/// Admite retorno al mismo nivel o a uno menos privilegiado, y a CS de 64 bits o de
+/// compatibilidad.
+pub unsafe fn far_return64(size: u64, imm: u64) -> OrPageFault<()> {
+    use crate::cpu::cpu::{cpl_changed, lookup_segment_selector, update_cs_size, SegmentSelector};
+    use crate::cpu::global_pointers::{
+        segment_access_bytes, segment_is_null, segment_limits, segment_offsets,
+    };
+
+    let rsp = CPU64.read_reg64(RSP);
+    let new_rip = read_stack_sized(rsp, size)?;
+    let new_cs = (read_stack_sized(rsp.wrapping_add(size), size)? & 0xFFFF) as u16;
+    let rpl = (new_cs & 3) as u8;
+
+    let desc = match lookup_segment_selector(SegmentSelector::of_u16(new_cs))? {
+        Ok((desc, _)) => desc,
+        Err(_) => {
+            dbg_log!("retf64: CS nulo o fuera de la GDT: {:#x}", new_cs);
+            trigger_gp((new_cs & !3) as i32);
+            return Err(());
+        },
+    };
+    if rpl < *cpl || desc.is_system() || !desc.is_executable() {
+        dbg_log!("retf64: #gp cs={:#x} rpl={} cpl={}", new_cs, rpl, *cpl);
+        trigger_gp((new_cs & !3) as i32);
+        return Err(());
+    }
+    if !desc.is_present() {
+        crate::cpu::cpu::trigger_np((new_cs & !3) as i32);
+        return Err(());
+    }
+
+    let mut after = rsp.wrapping_add(2 * size).wrapping_add(imm);
+    if rpl > *cpl {
+        // Retorno a un nivel menos privilegiado: tambien se sacan RSP y SS.
+        let new_rsp = read_stack_sized(after, size)?;
+        let new_ss = (read_stack_sized(after.wrapping_add(size), size)? & 0xFFFF) as u16;
+        *sreg.offset(SS as isize) = new_ss;
+        *cpl = rpl;
+        cpl_changed();
+        after = new_rsp.wrapping_add(imm);
+    }
+
+    let target_64 = desc.is_64();
+    *sreg.offset(CS as isize) = new_cs;
+    *segment_is_null.offset(CS as isize) = false;
+    *segment_limits.offset(CS as isize) = desc.effective_limit();
+    *segment_access_bytes.offset(CS as isize) = desc.access_byte();
+    *segment_offsets.offset(CS as isize) = if target_64 { 0 } else { desc.base() };
+    CPU64.write_reg64(RSP, after);
+    set_cs_l(target_64);
+    if target_64 {
+        CPU64.rip = new_rip;
+    }
+    else {
+        update_cs_size(desc.is_32());
+        CPU64.rip = new_rip & 0xFFFF_FFFF;
+        sync_x64_to_legacy();
+        *crate::cpu::global_pointers::instruction_pointer =
+            (CPU64.rip as i32).wrapping_add(desc.base());
+    }
+    crate::cpu::cpu::update_state_flags();
+    Ok(())
 }
 
 /// Executes `IRETQ` (`REX.W + 0xCF`) in 64-bit mode.
@@ -12493,15 +12802,36 @@ pub unsafe fn iretq64() -> OrPageFault<()> {
         return Ok(());
     }
 
+    // El bit L del descriptor del nuevo CS decide si se vuelve a 64 bits o a modo
+    // compatibilidad (p. ej. procesos de 32 bits en un kernel de 64).
+    let target_64 = match crate::cpu::cpu::lookup_segment_selector(
+        crate::cpu::cpu::SegmentSelector::of_u16(new_cs),
+    )? {
+        Ok((desc, _)) => desc.is_64(),
+        Err(_) => {
+            trigger_gp((new_cs & !3) as i32);
+            return Ok(());
+        },
+    };
+
     let new_cpl = (new_cs & 3) as u8;
-    CPU64.rip = new_rip;
+    CPU64.rip = if target_64 { new_rip } else { new_rip & 0xFFFF_FFFF };
     *sreg.offset(CS as isize) = new_cs;
     *sreg.offset(SS as isize) = new_ss;
-    *cpl = new_cpl;
+    if *cpl != new_cpl {
+        *cpl = new_cpl;
+        crate::cpu::cpu::cpl_changed();
+    }
     CPU64.rflags = (new_rflags & 0x3F_7FD5) | 0x2;
     CPU64.lazy_flags.set_materialized(CPU64.rflags);
     CPU64.write_reg64(RSP, new_rsp);
-    sync_x64_if_to_legacy();
+    set_cs_l(target_64);
+    if target_64 {
+        sync_x64_if_to_legacy();
+    }
+    else {
+        sync_x64_to_legacy();
+    }
     Ok(())
 }
 
