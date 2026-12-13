@@ -2185,6 +2185,12 @@ pub unsafe fn translate_address_write(address: i32) -> OrPageFault<PhysAddr> {
     translate_address(address, true, *cpl == 3, false, true, false)
 }
 pub unsafe fn translate_address_write_jit(address: i32, wasm_table_index: u16) -> OrPageFault<PhysAddr> {
+    #[cfg(feature = "x86_64")]
+    if is_long_mode_active() {
+        let p = translate_address(address, true, *cpl == 3, true, true, false)?;
+        jit::jit_dirty_page(Page::page_of(p));
+        return Ok(p);
+    }
     let mut entry = tlb_data[(address as u32 >> 12) as usize];
     let user = *cpl == 3;
     if entry & (TLB_VALID | if user { TLB_NO_USER } else { 0 } | TLB_READONLY) != TLB_VALID {
@@ -2260,8 +2266,16 @@ pub unsafe fn translate_address(
 ) -> OrPageFault<PhysAddr> {
     #[cfg(feature = "x86_64")]
     if is_long_mode_active() {
+        let mut va = address as u32 as u64;
+        if !is_instruction_fetch {
+            if let Some(full) = crate::cpu::x86_64::FALLBACK_MEM_ADDR {
+                // la via clasica calculo los 32 bits bajos; reconstruir la direccion de 64 bits
+                let delta = (address as u32).wrapping_sub(full as u32) as i32 as i64;
+                va = if delta.abs() < 4096 { full.wrapping_add(delta as u64) } else { (full & !0xFFFF_FFFF) | va };
+            }
+        }
         return crate::paging::mmu64::translate_address64(
-            address as u32 as u64,
+            va,
             for_writing,
             user,
             jit,
@@ -2293,6 +2307,11 @@ pub unsafe fn translate_address(
 pub unsafe fn translate_address_write_and_can_skip_dirty(
     address: i32,
 ) -> OrPageFault<(PhysAddr, bool)> {
+    #[cfg(feature = "x86_64")]
+    if is_long_mode_active() {
+        let p = translate_address(address, true, *cpl == 3, false, true, false)?;
+        return Ok((p, false));
+    }
     let mut entry = tlb_data[(address as u32 >> 12) as usize];
     let user = *cpl == 3;
     if entry & (TLB_VALID | if user { TLB_NO_USER } else { 0 } | TLB_READONLY) != TLB_VALID {
@@ -3564,9 +3583,18 @@ unsafe fn run_legacy_fallback_in_64bit_mode() {
             );
         }
     }
+    match crate::cpu::x86_64::fallback_compute_mem_addr() {
+        Ok(a) => crate::cpu::x86_64::FALLBACK_MEM_ADDR = a,
+        Err(()) => {
+            // la captura fallo y el fallo ya se entrego
+            *is_32 = saved_is_32;
+            return;
+        },
+    }
     if let Ok(opcode) = read_imm8() {
         run_instruction(opcode | (is_osize_32() as i32) << 8);
     }
+    crate::cpu::x86_64::FALLBACK_MEM_ADDR = None;
     // Si la instruccion cambio de segmento de codigo, el nuevo tamano ya lo fijo ella.
     if *sreg.offset(CS as isize) == saved_cs {
         *is_32 = saved_is_32;

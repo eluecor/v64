@@ -414,6 +414,109 @@ for name, ins, fl in (("vcvttsd2si_q", "vcvttsd2si %%xmm1, %%rax", 0), ("vcvtsd2
     }}"""
     tests.append((name, body))
 
+# SSE2/SSSE3 heredados (sin VEX), como los usa pixman: forma registro y forma memoria
+sse2 = """paddb paddw paddd paddq psubb psubw psubd psubq paddusb paddusw paddsb paddsw psubusb psubusw psubsb psubsw
+pmullw pmulhw pmulhuw pmuludq pmaddwd pavgb pavgw pminub pmaxub pminsw pmaxsw psadbw pand pandn por pxor
+pcmpeqb pcmpeqw pcmpeqd pcmpgtb pcmpgtw pcmpgtd packuswb packsswb packssdw punpcklbw punpcklwd punpckldq
+punpcklqdq punpckhbw punpckhwd punpckhdq punpckhqdq psrlw psrld psrlq psraw psrad psllw pslld psllq
+pshufb pmaddubsw pmulhrsw phaddw phaddd phsubw pabsb pabsw pabsd psignb psignw psignd palignr_skip
+addps addpd subps mulps mulpd divps minps maxps andps andnps orps xorps unpcklps unpckhps sqrtps rcpps_skip
+pminud pmaxud pminsd pmaxsd pmulld packusdw pcmpeqq pcmpgtq pminuw pmaxuw pminsb pmaxsb""".split()
+for mn in sse2:
+    if mn.endswith("_skip"):
+        continue
+    for form in ("r", "m"):
+        src = "%%xmm1" if form == "r" else "%2"
+        body = f"""
+    for (int i = 0; i < ITER; i++) {{
+        V16 a, b, r; fill16(&a, i); fill16(&b, i + 7);
+        __asm__ volatile("movdqu %1, %%xmm0; movdqu %2, %%xmm1; {mn} {src}, %%xmm0; movdqu %%xmm0, %0"
+            : "=m"(r) : "m"(a), "m"(b) : "xmm0", "xmm1");
+        mixv(&r, 16);
+    }}"""
+        tests.append((f"sse_{mn}_{form}", body))
+for name, ins in (("pshuflw_1b", "pshuflw $0x1b, %%xmm1, %%xmm0"), ("pshufhw_1b", "pshufhw $0x1b, %%xmm1, %%xmm0"),
+                  ("pshufd_1b", "pshufd $0x1b, %%xmm1, %%xmm0"), ("pshuflw_m", "pshuflw $0xe4, %2, %%xmm0"),
+                  ("psrlw_i8", "psrlw $8, %%xmm0"), ("psllw_i8", "psllw $8, %%xmm0"), ("psraw_i3", "psraw $3, %%xmm0"),
+                  ("psrldq_3", "psrldq $3, %%xmm0"), ("pslldq_5", "pslldq $5, %%xmm0"), ("psrlq_i7", "psrlq $7, %%xmm0"),
+                  ("palignr_5", "palignr $5, %%xmm1, %%xmm0"), ("palignr_m", "palignr $9, %2, %%xmm0"),
+                  ("shufps_m", "shufps $0x4e, %2, %%xmm0"), ("pinsrw_r", "movd %%xmm1, %%eax; pinsrw $5, %%eax, %%xmm0"),
+                  ("pextrw_r", "pextrw $3, %%xmm1, %%eax; movd %%eax, %%xmm0"), ("pmovmskb_r", "pmovmskb %%xmm1, %%eax; movd %%eax, %%xmm0"),
+                  ("movd_r", "movd %%xmm1, %%eax; movd %%eax, %%xmm0"), ("movq_xx", "movq %%xmm1, %%xmm0"),
+                  ("movq_m", "movq %2, %%xmm0"), ("movd_m", "movd %2, %%xmm0"), ("movhlps", "movhlps %%xmm1, %%xmm0"),
+                  ("movlhps", "movlhps %%xmm1, %%xmm0"), ("movsd_m", "movsd %2, %%xmm0"), ("movss_m", "movss %2, %%xmm0"),
+                  ("movsd_r", "movsd %%xmm1, %%xmm0"), ("movss_r", "movss %%xmm1, %%xmm0"),
+                  ("movlpd_m", "movlpd %2, %%xmm0"), ("movhpd_m", "movhpd %2, %%xmm0"),
+                  ("pmovzxbw_m", "pmovzxbw %2, %%xmm0"), ("pmovzxbw_r", "pmovzxbw %%xmm1, %%xmm0"),
+                  ("pmovzxwd_r", "pmovzxwd %%xmm1, %%xmm0"), ("pmovsxbw_r", "pmovsxbw %%xmm1, %%xmm0"),
+                  ("pblendw_r", "pblendw $0x5a, %%xmm1, %%xmm0"), ("pblendvb_r", "pblendvb %%xmm0, %%xmm1, %%xmm0"),
+                  ("blendps_r", "blendps $5, %%xmm1, %%xmm0"), ("ptest_r", "ptest %%xmm1, %%xmm0; pushfq; pop %%rax; movd %%eax, %%xmm0"),
+                  ("lddqu_m", "lddqu %2, %%xmm0"), ("movntdqa_m", "movntdqa %2, %%xmm0"), ("pinsrd_r", "movd %%xmm1, %%eax; pinsrd $2, %%eax, %%xmm0"),
+                  ("pextrd_r", "pextrd $3, %%xmm1, %%eax; movd %%eax, %%xmm0"), ("pinsrq_r", "movq %%xmm1, %%rax; pinsrq $1, %%rax, %%xmm0"),
+                  ("pextrq_r", "pextrq $1, %%xmm1, %%rax; movq %%rax, %%xmm0"), ("pextrb_r", "pextrb $13, %%xmm1, %%eax; movd %%eax, %%xmm0"),
+                  ("pinsrb_r", "movd %%xmm1, %%eax; pinsrb $11, %%eax, %%xmm0")):
+    body = f"""
+    for (int i = 0; i < ITER; i++) {{
+        V16 a, b, r; fill16(&a, i); fill16(&b, i + 7);
+        __asm__ volatile("movdqu %1, %%xmm0; movdqu %2, %%xmm1; {ins}; movdqu %%xmm0, %0"
+            : "=m"(r) : "m"(a), "m"(b) : "rax", "xmm0", "xmm1", "cc");
+        mixv(&r, 16);
+    }}"""
+    tests.append(("sse_" + name, body))
+for name, ins in (("movntdq", "movntdq %%xmm0, %0"), ("movdqa_st", "movdqa %%xmm0, %0"), ("movq_st", "movq %%xmm0, %0"),
+                  ("movd_st", "movd %%xmm0, %0"), ("movhps_st", "movhps %%xmm0, %0"), ("movlps_st", "movlps %%xmm0, %0"),
+                  ("maskmovdqu", "lea %0, %%rdi; maskmovdqu %%xmm1, %%xmm0"), ("pextrw_st", "pextrw $5, %%xmm0, %0"),
+                  ("pextrb_st", "pextrb $5, %%xmm0, %0"), ("pextrd_st", "pextrd $2, %%xmm0, %0"), ("movsd_st", "movsd %%xmm0, %0"),
+                  ("movss_st", "movss %%xmm0, %0")):
+    body = f"""
+    for (int i = 0; i < ITER; i++) {{
+        V16 a, b, r; fill16(&a, i); fill16(&b, i + 7); fill16(&r, i + 11);
+        __asm__ volatile("movdqu %1, %%xmm0; movdqu %2, %%xmm1; {ins}"
+            : "+m"(r) : "m"(a), "m"(b) : "rdi", "xmm0", "xmm1", "memory");
+        mixv(&r, 16);
+    }}"""
+    tests.append(("sse_" + name, body))
+
+# MMX (pixman-mmx, codecs): forma registro y memoria (la pila esta en direcciones altas)
+mmx = """paddb paddw paddd paddq psubb psubw psubd psubq paddusb paddusw paddsb paddsw psubusb psubusw psubsb psubsw
+pmullw pmulhw pmulhuw pmuludq pmaddwd pavgb pavgw pminub pmaxub pminsw pmaxsw psadbw pand pandn por pxor
+pcmpeqb pcmpeqw pcmpeqd pcmpgtb pcmpgtw pcmpgtd packuswb packsswb packssdw punpcklbw punpcklwd punpckldq
+punpckhbw punpckhwd punpckhdq psrlw psrld psrlq psraw psrad psllw pslld psllq pshufb pmaddubsw pmulhrsw""".split()
+for mn in mmx:
+    for form in ("r", "m"):
+        src = "%%mm1" if form == "r" else "%2"
+        body = f"""
+    for (int i = 0; i < ITER; i++) {{
+        uint64_t a = rnd(), b = rnd(), r;
+        __asm__ volatile("movq %1, %%mm0; movq %2, %%mm1; {mn} {src}, %%mm0; movq %%mm0, %0; emms"
+            : "=m"(r) : "m"(a), "m"(b) : "mm0", "mm1");
+        mix(r);
+    }}"""
+        tests.append((f"mmx_{mn}_{form}", body))
+for name, ins in (("pshufw_r", "pshufw $0xd8, %%mm1, %%mm0"), ("pshufw_m", "pshufw $0x1b, %2, %%mm0"),
+                  ("psrlw_i", "psrlw $3, %%mm0"), ("psllq_i", "psllq $11, %%mm0"), ("psrad_i", "psrad $5, %%mm0"),
+                  ("movdq2q", "movq %2, %%xmm1; movdq2q %%xmm1, %%mm0"), ("movq2dq", "movq2dq %%mm1, %%xmm2; movq %%xmm2, %%rax; movq %%rax, %%mm0"),
+                  ("movd_mm_r", "movd %%mm1, %%eax; movd %%eax, %%mm0"), ("movq_mm_r64", "movq %%mm1, %%rax; movq %%rax, %%mm0"),
+                  ("pinsrw_mm", "movl $0x1234, %%eax; pinsrw $2, %%eax, %%mm0"), ("pextrw_mm", "pextrw $3, %%mm1, %%eax; movd %%eax, %%mm0"),
+                  ("pmovmskb_mm", "pmovmskb %%mm1, %%eax; movd %%eax, %%mm0"), ("palignr_mm", "palignr $3, %%mm1, %%mm0"),
+                  ("cvtpi2ps", "cvtpi2ps %%mm1, %%xmm3; movq %%xmm3, %%rax; movq %%rax, %%mm0"),
+                  ("cvttps2pi", "movq %2, %%xmm3; cvttps2pi %%xmm3, %%mm0")):
+    body = f"""
+    for (int i = 0; i < ITER; i++) {{
+        uint64_t a = rnd(), b = (i & 1) ? rnd() : (rnd() & 0x41ff00ff41ff00ffull), r;
+        __asm__ volatile("movq %1, %%mm0; movq %2, %%mm1; {ins}; movq %%mm0, %0; emms"
+            : "=m"(r) : "m"(a), "m"(b) : "rax", "mm0", "mm1", "xmm1", "xmm2", "xmm3");
+        mix(r);
+    }}"""
+    tests.append(("mmx_" + name, body))
+tests.append(("mmx_movq_store_loop", """
+    for (int i = 0; i < 50; i++) {
+        uint64_t buf[16]; uint64_t *p = buf, *end = buf + 16; uint64_t a = rnd();
+        __asm__ volatile("movq %3, %%mm0; 1: movq %%mm0, (%0); add $8, %0; paddw %%mm0, %%mm0; cmp %1, %0; jne 1b; emms"
+            : "+r"(p) : "r"(end), "m"(buf[0]), "m"(a) : "mm0", "memory", "cc");
+        for (int k = 0; k < 16; k++) mix(buf[k]);
+    }"""))
+
 # Cargas/almacenamientos que cruzan pagina
 for name, ins, n in (("movdqu_cross_load", "movdqu (%1), %%xmm0; movdqu %%xmm0, %0", 16),
                      ("vmovdqu_cross_load", "vmovdqu (%1), %%ymm0; vmovdqu %%ymm0, %0; vzeroupper", 32),

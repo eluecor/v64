@@ -58,7 +58,7 @@ async ([wasm, bz, rd, cmdline, extra]) => {
     bios: { url: '/bios/seabios.bin' },
     vga_bios: { url: '/bios/vgabios.bin' },
     bzimage: { url: bz },
-    initrd: { url: rd },
+    initrd: rd ? { url: rd } : undefined,
     cmdline: cmdline,
     screen_container: document.getElementById('sc'),
     autostart: true,
@@ -80,7 +80,7 @@ with sync_playwright() as p:
     pg.on("pageerror", lambda e: logf.write(f"{time.time()-t0:7.1f} [pageerror] {e}\n"))
     pg.on("crash", lambda: logf.write(f"{time.time()-t0:7.1f} [harness] CHROME: la pestana se ha caido\n"))
     pg.goto("http://localhost:8064/tests/v64/page.html")
-    pg.evaluate(page_js, [a.wasm, a.bzimage, a.initrd, a.cmdline, json.loads(a.opts)])
+    pg.evaluate(page_js, [a.wasm, a.bzimage, (None if a.initrd == 'none' else a.initrd), a.cmdline, json.loads(a.opts)])
 
     seen_at, last_len, last_change, typed = None, 0, time.time(), False
     import os
