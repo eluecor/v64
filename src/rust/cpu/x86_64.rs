@@ -1423,6 +1423,73 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
     set_cur_opcode(0, opcode);
 
     match opcode {
+        0x6C..=0x6F => {
+            // INS (6C/6D) y OUTS (6E/6F), con REP; direcciones de 64 bits en RDI/RSI.
+            let is_out = opcode >= 0x6E;
+            let size: u64 = if opcode & 1 == 0 { 1 } else if op_size_66 { 2 } else { 4 };
+            let port = CPU64.read_reg16(RDX) as i32;
+            let step = if CPU64.rflags & (1 << 10) != 0 { size.wrapping_neg() } else { size };
+            let user = *cpl == 3;
+            let rep = rep_f3 || rep_f2;
+            let mut count = if rep { CPU64.read_reg64(RCX) } else { 1 };
+            while count > 0 {
+                if is_out {
+                    let rsi = CPU64.read_reg64(crate::regs::RSI);
+                    match size {
+                        1 => {
+                            let p = translate_address_vaddr(rsi, false, user, false, true, false)?;
+                            crate::cpu::cpu::io_port_write8(port, memory::read8(p));
+                        },
+                        2 => crate::cpu::cpu::io_port_write16(port, read_u16_vaddr_with_user(rsi, user)? as i32),
+                        _ => crate::cpu::cpu::io_port_write32(port, read_u32_vaddr_with_user(rsi, user)? as i32),
+                    }
+                    CPU64.write_reg64(crate::regs::RSI, rsi.wrapping_add(step));
+                }
+                else {
+                    let rdi = CPU64.read_reg64(crate::regs::RDI);
+                    match size {
+                        1 => {
+                            let p = translate_address_vaddr(rdi, true, user, false, true, false)?;
+                            memory::write8(p, crate::cpu::cpu::io_port_read8(port));
+                        },
+                        2 => write_u16_vaddr_with_user(rdi, crate::cpu::cpu::io_port_read16(port) as u16, user)?,
+                        _ => write_u32_vaddr_with_user(rdi, crate::cpu::cpu::io_port_read32(port) as u32, user)?,
+                    }
+                    CPU64.write_reg64(crate::regs::RDI, rdi.wrapping_add(step));
+                }
+                count -= 1;
+                if rep {
+                    CPU64.write_reg64(RCX, count);
+                }
+            }
+            Ok(true)
+        },
+        0xAC | 0xAD => {
+            // LODSB / LODSW / LODSD / LODSQ, con REP; direccion de 64 bits en RSI.
+            let size: u64 = if opcode == 0xAC { 1 } else if rex.w { 8 } else if op_size_66 { 2 } else { 4 };
+            let step = if CPU64.rflags & (1 << 10) != 0 { size.wrapping_neg() } else { size };
+            let user = *cpl == 3;
+            let rep = rep_f3 || rep_f2;
+            let mut count = if rep { CPU64.read_reg64(RCX) } else { 1 };
+            while count > 0 {
+                let rsi = CPU64.read_reg64(crate::regs::RSI);
+                match size {
+                    1 => {
+                        let p = translate_address_vaddr(rsi, false, user, false, true, false)?;
+                        CPU64.write_reg8(RAX, false, memory::read8(p) as u8);
+                    },
+                    2 => CPU64.write_reg16(RAX, read_u16_vaddr_with_user(rsi, user)?),
+                    4 => CPU64.write_reg32(RAX, read_u32_vaddr_with_user(rsi, user)?),
+                    _ => CPU64.write_reg64(RAX, read_u64_vaddr_with_user(rsi, user)?),
+                }
+                CPU64.write_reg64(crate::regs::RSI, rsi.wrapping_add(step));
+                count -= 1;
+                if rep {
+                    CPU64.write_reg64(RCX, count);
+                }
+            }
+            Ok(true)
+        },
         // ---- Formas de 16 bits (prefijo 0x66 sin REX.W) que antes caian a la via
         // clasica, donde la direccion se truncaba a 32 bits y se ignoraba REX. ----
         0x90..=0x97 if op_size_66 && !rex.w && !rep_f3 => {
