@@ -185,6 +185,7 @@ pub const CR4_PSE: i32 = 1 << 4;
 pub const CR4_DE: i32 = 1 << 3;
 pub const CR4_PAE: i32 = 1 << 5;
 pub const CR4_PGE: i32 = 1 << 7;
+pub const CR4_LA57: i32 = 1 << 12;
 pub const CR4_OSFXSR: i32 = 1 << 9;
 pub const CR4_OSXMMEXCPT: i32 = 1 << 10;
 pub const CR4_PCIDE: i32 = 1 << 17;
@@ -2250,7 +2251,17 @@ pub unsafe fn do_page_walk(
         let pae_reserved_mask = 0x7FFF_FFFF_0000_0000 | if nxe { 0 } else { PAGE_TABLE_NX_MASK };
 
         let (page_dir_addr, page_dir_entry) = if pae {
-            let pdpt_entry = *reg_pdpte.offset(((addr as u32) >> 30) as isize);
+            let pdpt_entry = if is_long_mode_active() {
+                // Modo compatibilidad (LMA=1, CS.L=0): paginacion de 4/5 niveles.
+                // Las direcciones son de 32 bits, asi que los indices PML5/PML4 son 0.
+                match long_mode_compat_pdpte(addr) {
+                    Some(e) => e,
+                    None => 0,
+                }
+            }
+            else {
+                *reg_pdpte.offset(((addr as u32) >> 30) as isize)
+            };
             if pdpt_entry as i32 & PAGE_TABLE_PRESENT_MASK == 0 {
                 if side_effects {
                     trigger_pagefault(
@@ -3142,7 +3153,9 @@ pub unsafe fn set_cr0(cr0: i32) {
     if *cr.offset(4) & CR4_PAE != 0
         && cr0 & CR0_PG != 0
         && old_cr0 & (CR0_CD | CR0_NW | CR0_PG) != cr0 & (CR0_CD | CR0_NW | CR0_PG)
+        && !is_long_mode_active()
     {
+        // En Long Mode no hay PDPTE precargadas: CR3 apunta a la PML4.
         load_pdpte(*cr.offset(3))
     }
 
@@ -3162,10 +3175,34 @@ pub unsafe fn set_cr3(cr3: i32) {
             (*cr.offset(4) & CR4_PCIDE) != 0,
         );
     }
-    if *cr.offset(4) & CR4_PAE != 0 && *cr.offset(0) & CR0_PG != 0 {
+    if *cr.offset(4) & CR4_PAE != 0 && *cr.offset(0) & CR0_PG != 0 && !is_long_mode_active() {
         load_pdpte(cr3);
     }
     clear_tlb();
+}
+
+/// Devuelve la entrada PDPT para una direccion de 32 bits en modo compatibilidad,
+/// recorriendo PML5[0] (si LA57) y PML4[0]. `None` si alguna entrada no esta presente.
+pub unsafe fn long_mode_compat_pdpte(addr: i32) -> Option<u64> {
+    const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+    let mut table = (*cr.offset(3) as u32 as u64) & ADDR_MASK;
+    if *cr.offset(4) & CR4_LA57 != 0 {
+        let pml5e = memory::read64s(table as u32) as u64;
+        if pml5e as i32 & PAGE_TABLE_PRESENT_MASK == 0 {
+            return None;
+        }
+        table = pml5e & ADDR_MASK;
+    }
+    let pml4e = memory::read64s(table as u32) as u64;
+    if pml4e as i32 & PAGE_TABLE_PRESENT_MASK == 0 {
+        return None;
+    }
+    let pdpte = memory::read64s(((pml4e & ADDR_MASK) + (((addr as u32) >> 30) as u64) * 8) as u32) as u64;
+    dbg_assert!(
+        pdpte as i32 & PAGE_TABLE_PSE_MASK == 0 || pdpte as i32 & PAGE_TABLE_PRESENT_MASK == 0,
+        "TODO: paginas de 1 GB en modo compatibilidad"
+    );
+    Some(pdpte)
 }
 
 pub unsafe fn load_pdpte(cr3: i32) {
@@ -3326,6 +3363,24 @@ pub unsafe fn run_instruction(opcode: i32) { gen::interpreter::run(opcode as u32
 pub unsafe fn run_instruction0f_16(opcode: i32) { gen::interpreter0f::run(opcode as u32) }
 pub unsafe fn run_instruction0f_32(opcode: i32) { gen::interpreter0f::run(opcode as u32 | 0x100) }
 
+/// Ejecuta con el interprete clasico una instruccion que el decodificador de 64 bits
+/// no implementa. En modo 64 bits el descriptor de CS tiene D=0, pero el tamano de
+/// operando por defecto es 32 bits (Intel SDM vol. 1, 3.6.1): sin este ajuste el
+/// interprete clasico usaria 16 bits por defecto e invertiria el efecto del prefijo 0x66.
+#[cfg(feature = "x86_64")]
+unsafe fn run_legacy_fallback_in_64bit_mode() {
+    let saved_is_32 = *is_32;
+    let saved_cs = *sreg.offset(CS as isize);
+    *is_32 = true;
+    if let Ok(opcode) = read_imm8() {
+        run_instruction(opcode | (is_osize_32() as i32) << 8);
+    }
+    // Si la instruccion cambio de segmento de codigo, el nuevo tamano ya lo fijo ella.
+    if *sreg.offset(CS as isize) == saved_cs {
+        *is_32 = saved_is_32;
+    }
+}
+
 pub unsafe fn cycle_internal() {
     profiler::stat_increment(stat::CYCLE_INTERNAL);
     #[cfg(feature = "x86_64")]
@@ -3360,9 +3415,7 @@ pub unsafe fn cycle_internal() {
                 };
                 *eip_phys = (phys_rip ^ prev_eip as u32) as i32;
                 *last_virt_eip = prev_eip & !0xFFF;
-                if let Ok(opcode) = read_imm8() {
-                    run_instruction(opcode | (is_osize_32() as i32) << 8);
-                }
+                run_legacy_fallback_in_64bit_mode();
                 *instruction_counter = (*instruction_counter).wrapping_add(1);
                 crate::cpu::x86_64::sync_legacy_step_to_x64(prev_eip, &prev_reg32);
                 return;
@@ -3671,9 +3724,7 @@ unsafe fn cycle_64bit_fallback() {
     };
     *eip_phys = (phys_rip ^ prev_eip as u32) as i32;
     *last_virt_eip = prev_eip & !0xFFF;
-    if let Ok(opcode) = read_imm8() {
-        run_instruction(opcode | (is_osize_32() as i32) << 8);
-    }
+    run_legacy_fallback_in_64bit_mode();
     *instruction_counter = (*instruction_counter).wrapping_add(1);
     crate::cpu::x86_64::sync_legacy_step_to_x64(prev_eip, &prev_reg32);
 }
@@ -3766,8 +3817,20 @@ pub unsafe fn trigger_nm() {
 }
 
 #[inline(never)]
+#[track_caller]
 pub unsafe fn trigger_gp(code: i32) {
-    dbg_log!("#gp");
+    if DEBUG {
+        let loc = std::panic::Location::caller();
+        #[cfg(feature = "x86_64")]
+        dbg_log!(
+            "#gp code={:#x} desde {}:{} eip={:#x} prev_eip={:#x} cs={:#x} pm={} is_32={} lma={} cs_l={}",
+            code, loc.file(), loc.line(), *instruction_pointer, *previous_ip,
+            *sreg.offset(CS as isize), *protected_mode, *is_32,
+            is_long_mode_active(), crate::cpu::x86_64::CPU64.cs_l
+        );
+        #[cfg(not(feature = "x86_64"))]
+        dbg_log!("#gp code={:#x} desde {}:{}", code, loc.file(), loc.line());
+    }
     *instruction_pointer = *previous_ip;
     if DEBUG {
         if js::cpu_exception_hook(CPU_EXCEPTION_GP) {
