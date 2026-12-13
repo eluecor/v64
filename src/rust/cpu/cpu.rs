@@ -911,7 +911,11 @@ pub unsafe fn call_interrupt_vector(
         // Triple fault / unmapped stack during exception delivery: reset cleanly instead of stack overflow
         dbg_log!("Triple fault (recursive interrupt {:x}), resetting CPU", interrupt_nr);
         #[cfg(feature = "x86_64")]
-        trace64_dump();
+        {
+            console_log!("TRIPLE FAULT (interrupcion recursiva {:#x}): reinicio de la CPU", interrupt_nr);
+            crate::cpu::x86_64::exc64_dump();
+            trace64_dump();
+        }
         reset_cpu();
         return;
     }
@@ -952,6 +956,11 @@ unsafe fn call_interrupt_vector_inner(
             if interrupt_nr == 8 || is_software_int == false && (interrupt_nr == 13 || interrupt_nr == 14) {
                 if interrupt_nr == 8 {
                     dbg_log!("Triple fault on #DF (idtr_size={:x}), resetting CPU", *idtr_size);
+                    #[cfg(feature = "x86_64")]
+                    {
+                        console_log!("TRIPLE FAULT en #DF (idtr_size={:#x})", *idtr_size);
+                        crate::cpu::x86_64::exc64_dump();
+                    }
                     reset_cpu();
                 }
                 else {

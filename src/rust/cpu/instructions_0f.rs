@@ -1290,6 +1290,7 @@ pub unsafe fn instr_0F30() {
                     return;
                 }
                 crate::cpu::x86_64::CPU64.kernel_gs_base = value;
+                crate::cpu::x86_64::evt64("WRMSR KGS", value);
             }
             dbg_log!("GS Base written");
         },
@@ -1310,6 +1311,7 @@ pub unsafe fn instr_0F30() {
                 return;
             }
             crate::cpu::x86_64::CPU64.gs_base = value;
+            crate::cpu::x86_64::evt64("WRMSR GS", value);
         },
         #[cfg(feature = "x86_64")]
         IA32_TSC_AUX => {

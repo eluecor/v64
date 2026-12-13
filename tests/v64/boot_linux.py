@@ -31,10 +31,23 @@ a = ap.parse_args()
 
 NOISE = re.compile(r"\[(PCI |IO  |RTC |DMA |PIT |VGA |PS2 )\]|cpuid: unimplemented")
 
-page_js = """
+page_js = r"""
 async ([wasm, bz, rd, cmdline, extra]) => {
   const { V86 } = await import('/src/browser/starter.js');
   window.__serial = '';
+  // La consola se guarda en la pagina (bufer circular + contador por mensaje) para no
+  // inundar el canal con el driver de Playwright si el emulador emite rafagas.
+  window.__log = []; window.__logcount = new Map();
+  const keep = (kind) => (...args) => {
+    const t = args.map(String).join(' ');
+    const k = t.replace(/^\d\d:\d\d:\d\d\+\d+ /, '').slice(0, 160);
+    window.__logcount.set(k, (window.__logcount.get(k) || 0) + 1);
+    if (window.__logcount.get(k) <= 20) {
+      window.__log.push('[' + kind + '] ' + t);
+      if (window.__log.length > 4000) window.__log.splice(0, 2000);
+    }
+  };
+  console.log = keep('log'); console.warn = keep('warn'); console.error = keep('error');
   const opts = Object.assign({
     wasm_path: wasm,
     memory_size: 512 * 1024 * 1024,
@@ -61,8 +74,8 @@ with sync_playwright() as p:
     def on_console(m):
         if not NOISE.search(m.text):
             logf.write(f"{time.time()-t0:7.1f} [{m.type}] {m.text}\n")
-    pg.on("console", on_console)
     pg.on("pageerror", lambda e: logf.write(f"{time.time()-t0:7.1f} [pageerror] {e}\n"))
+    pg.on("crash", lambda: logf.write(f"{time.time()-t0:7.1f} [harness] CHROME: la pestana se ha caido\n"))
     pg.goto("http://localhost:8064/tests/v64/page.html")
     pg.evaluate(page_js, [a.wasm, a.bzimage, a.initrd, a.cmdline, json.loads(a.opts)])
 
@@ -71,13 +84,21 @@ with sync_playwright() as p:
     if a.frames:
         os.makedirs(a.frames, exist_ok=True)
     next_frame, nframe = 0.0, 0
+    s = ""
     while time.time() - t0 < a.secs:
         pg.wait_for_timeout(2000)
         if a.frames and time.time() - t0 >= next_frame:
-            pg.screenshot(path=f"{a.frames}/f{nframe:03d}_{int(time.time()-t0):04d}s.png")
+            try:
+                pg.screenshot(path=f"{a.frames}/f{nframe:03d}_{int(time.time()-t0):04d}s.png", timeout=20000)
+            except Exception as e:
+                logf.write(f"{time.time()-t0:7.1f} [harness] captura fallida: {e}\n")
             nframe += 1
             next_frame += a.every
-        s = pg.evaluate("window.__serial")
+        try:
+            s = pg.evaluate("window.__serial")
+        except Exception as e:
+            logf.write(f"{time.time()-t0:7.1f} [harness] pagina no responde: {e}\n")
+            break
         open(a.serial_out, "w").write(s)
         if len(s) != last_len:
             last_len, last_change = len(s), time.time()
@@ -88,14 +109,42 @@ with sync_playwright() as p:
                 typed = True
         if seen_at and time.time() - seen_at > a.after:
             break
-    s = pg.evaluate("window.__serial")
-    open(a.serial_out, "w").write(s)
+        if "Run /init" in s and getattr(a, "_init_mark", None) is None:
+            try:
+                a._init_mark = pg.evaluate("window.__log.length")
+            except Exception:
+                pass
+        try:
+            mark = getattr(a, "_init_mark", None)
+            js = ("m => window.__log.some(l => /TRIPLE FAULT/.test(l)) || window.__log.slice(m).some(l => /reboot via/i.test(l))"
+                  if mark is not None else "m => window.__log.some(l => l.includes('TRIPLE FAULT'))")
+            if pg.evaluate(js, mark or 0):
+                pg.wait_for_timeout(3000)
+                logf.write(f"{time.time()-t0:7.1f} [harness] triple fault detectado: fin de la prueba\n")
+                break
+        except Exception:
+            pass
     try:
-        pg.screenshot(path=a.shot)
+        for line in pg.evaluate("window.__log"):
+            if not NOISE.search(line):
+                logf.write(line[:400] + "\n")
+        top = pg.evaluate("[...window.__logcount.entries()].sort((a,b)=>b[1]-a[1]).slice(0,15)")
+        logf.write("---- mensajes mas repetidos ----\n")
+        for k, n in top:
+            logf.write(f"{n:9d} x {k}\n")
+    except Exception as e:
+        logf.write(f"[harness] no se pudo leer la consola: {e}\n")
+    try:
+        s = pg.evaluate("window.__serial")
+        open(a.serial_out, "w").write(s)
+        pg.screenshot(path=a.shot, timeout=20000)
+    except Exception as e:
+        logf.write(f"[harness] final: {e}\n")
+    logf.close()
+    try:
+        b.close()
     except Exception:
         pass
-    logf.close()
-    b.close()
 
 el = time.time() - t0
 print(f"tiempo={el:.0f}s marcador={'SI' if a.marker in s else 'NO'} bytes_serie={len(s)} "

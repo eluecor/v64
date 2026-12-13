@@ -409,6 +409,7 @@ use crate::regs::{CS, R11, RAX, RBP, RCX, RDX, RSP, SS};
 
 /// Executes `SYSCALL` in Long Mode.
 pub unsafe fn syscall64() {
+    evt64("SYSCALL", CPU64.read_reg64(RAX));
     if *efer & EFER_SCE == 0 {
         crate::cpu::cpu::trigger_ud();
         return;
@@ -440,6 +441,7 @@ pub unsafe fn syscall64() {
 
 /// Executes `SYSRET` in Long Mode (`is_64bit_return`: true for `REX.W` -> 64-bit user, false -> 32-bit compat).
 pub unsafe fn sysret64(is_64bit_return: bool) {
+    evt64("SYSRET", CPU64.read_reg64(RCX));
     if *efer & EFER_SCE == 0 || *cpl != 0 {
         trigger_gp(0);
         return;
@@ -7710,6 +7712,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                 }
                 else {
                     CPU64.gs_base = base;
+                    evt64("MOV GS", sel as u64);
                 }
             }
             Ok(true)
@@ -8097,6 +8100,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                             }
                             else {
                                 CPU64.swapgs();
+                                evt64("SWAPGS", 0);
                             }
                             Ok(true)
                         },
@@ -11477,6 +11481,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                                 }
                                 else {
                                     CPU64.gs_base = v;
+                                    evt64("WRGSBASE", v);
                                 }
                             },
                             _ => unreachable!(),
@@ -12604,11 +12609,81 @@ unsafe fn write_u64_vaddr(vaddr: u64, val: u64) -> OrPageFault<()> {
 /// Delivers an interrupt or exception in 64-bit Long Mode using 16-byte IDT gates,
 /// 64-bit TSS IST1..IST7 / RSP0..RSP2 stack switching, 16-byte RSP alignment,
 /// and the unconditional 5-element 64-bit interrupt stack frame (SS, RSP, RFLAGS, CS, RIP).
+/// Ultimas excepciones/interrupciones entregadas en Long Mode (tambien en release, coste
+/// minimo): (vector, error, rip, fault_rip, cs, cpl, rsp, cr2, software). Se vuelca en un
+/// triple fault para poder diagnosticarlo sin la version de depuracion.
+pub static mut EXC64: [(i32, i64, u64, u64, u16, u8, u64, u64, bool); 16] =
+    [(0, -1, 0, 0, 0, 0, 0, 0, false); 16];
+pub static mut EXC64_POS: usize = 0;
+
+/// Eventos de transicion (release, coste minimo): (tipo, rip, cs, cpl, gs_base, kernel_gs_base, extra).
+pub static mut EVT64: [(&'static str, u64, u16, u8, u64, u64, u64); 64] =
+    [("", 0, 0, 0, 0, 0, 0); 64];
+pub static mut EVT64_POS: usize = 0;
+
+#[inline(always)]
+pub unsafe fn evt64(kind: &'static str, extra: u64) {
+    let i = EVT64_POS % 64;
+    EVT64[i] = (kind, CPU64.rip, *sreg.offset(CS as isize), *cpl, CPU64.gs_base, CPU64.kernel_gs_base, extra);
+    EVT64_POS = EVT64_POS.wrapping_add(1);
+}
+
+pub unsafe fn exc64_dump() {
+    if EVT64_POS != 0 {
+        console_log!("---- ultimos eventos de transicion (antiguo -> reciente) ----");
+        let n = EVT64_POS.min(64);
+        for k in 0..n {
+            let (kind, rip, cs, c, gs, kgs, extra) = EVT64[(EVT64_POS - n + k) % 64];
+            console_log!(
+                "  {:8} rip={:#x} cs={:#x} cpl={} gs_base={:#x} kernel_gs_base={:#x} extra={:#x}",
+                kind, rip, cs, c, gs, kgs, extra
+            );
+        }
+        EVT64_POS = 0;
+    }
+    if EXC64_POS == 0 {
+        return;
+    }
+    console_log!("---- ultimas excepciones en Long Mode (antigua -> reciente) ----");
+    let n = EXC64_POS.min(16);
+    for k in 0..n {
+        let (v, e, rip, frip, cs, cpl_v, rsp, cr2, sw) = EXC64[(EXC64_POS - n + k) % 16];
+        console_log!(
+            "  vec={:#x}{} err={:#x} rip={:#x} fault_rip={:#x} cs={:#x} cpl={} rsp={:#x} cr2={:#x}",
+            v, if sw { " (int sw)" } else { "" }, e, rip, frip, cs, cpl_v, rsp, cr2
+        );
+    }
+    console_log!(
+        "  estado: rip={:#x} cs={:#x} cpl={} cs_l={} rflags={:#x} tr_base={:#x} idtr_base={:#x}",
+        CPU64.rip, *sreg.offset(CS as isize), *cpl, CPU64.cs_l, CPU64.rflags, CPU64.tr_base, CPU64.idtr_base
+    );
+    EXC64_POS = 0;
+}
+
 pub unsafe fn call_interrupt_vector64(
     interrupt_nr: i32,
     is_software_int: bool,
     error_code: Option<u64>,
 ) -> OrPageFault<()> {
+    {
+        let last = EVT64[(EVT64_POS.wrapping_sub(1)) % 64];
+        if !(last.0 == "INT" && last.6 == interrupt_nr as u64 && last.1 == CPU64.rip) {
+            evt64("INT", interrupt_nr as u64);
+        }
+        let i = EXC64_POS % 16;
+        EXC64[i] = (
+            interrupt_nr,
+            error_code.map(|e| e as i64).unwrap_or(-1),
+            CPU64.rip,
+            CPU64.fault_rip,
+            *sreg.offset(CS as isize),
+            *cpl,
+            CPU64.reg64[4],
+            crate::paging::mmu64::TLB64_CR2,
+            is_software_int,
+        );
+        EXC64_POS = EXC64_POS.wrapping_add(1);
+    }
     if crate::config::DEBUG_INT64_TRACE && !is_software_int {
         dbg_log!(
             "int64 vec={:#x} err={:?} rip={:#x} fault_rip={:#x} cr2={:#x} rsp={:#x}",
@@ -12638,6 +12713,8 @@ pub unsafe fn call_interrupt_vector64(
         dbg_log!("int64 fuera del limite de la IDT: vec={:#x} limite={:#x}", interrupt_nr, idt_limit);
         if interrupt_nr == 8 {
             dbg_log!("Triple fault en #DF (limite IDT={:#x}), reiniciando CPU", idt_limit);
+            console_log!("TRIPLE FAULT: #DF fuera del limite de la IDT ({:#x})", idt_limit);
+            exc64_dump();
             crate::cpu::cpu::reset_cpu();
         }
         else if !is_software_int && (interrupt_nr == 13 || interrupt_nr == 14) {
@@ -12858,6 +12935,7 @@ pub unsafe fn far_return64(size: u64, imm: u64) -> OrPageFault<()> {
 
 /// Executes `IRETQ` (`REX.W + 0xCF`) in 64-bit mode.
 pub unsafe fn iretq64() -> OrPageFault<()> {
+    evt64("IRETQ", 0);
     let new_rip = pop64_user()?;
     let new_cs = (pop64_user()? & 0xFFFF) as u16;
     let new_rflags = pop64_user()?;
