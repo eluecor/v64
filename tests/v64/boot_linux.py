@@ -47,7 +47,7 @@ async ([wasm, bz, rd, cmdline, extra]) => {
     window.__logcount.set(k, (window.__logcount.get(k) || 0) + 1);
     if (window.__logcount.get(k) <= 20) {
       window.__log.push('[' + kind + '] ' + t);
-      if (window.__log.length > 4000) window.__log.splice(0, 2000);
+      if (window.__log.length > 200000) window.__log.length = 200000;
     }
   };
   console.log = keep('log'); console.warn = keep('warn'); console.error = keep('error');
@@ -90,6 +90,19 @@ with sync_playwright() as p:
     s = ""
     while time.time() - t0 < a.secs:
         pg.wait_for_timeout(2000)
+        # Volcado incremental de la consola de la pagina (por si la prueba se interrumpe)
+        if time.time() - getattr(a, "_last_dump", 0) > 30:
+            a._last_dump = time.time()
+            try:
+                n0 = getattr(a, "_log_n", 0)
+                new = pg.evaluate("n => window.__log.slice(n)", n0)
+                a._log_n = n0 + len(new)
+                for line in new:
+                    if not NOISE.search(line):
+                        logf.write(line[:400] + "\n")
+                logf.flush()
+            except Exception:
+                pass
         if a.frames and time.time() - t0 >= next_frame:
             try:
                 pg.screenshot(path=f"{a.frames}/f{nframe:03d}_{int(time.time()-t0):04d}s.png", timeout=20000)
@@ -138,7 +151,7 @@ with sync_playwright() as p:
         except Exception:
             pass
     try:
-        for line in pg.evaluate("window.__log"):
+        for line in pg.evaluate("n => window.__log.slice(n)", getattr(a, "_log_n", 0)):
             if not NOISE.search(line):
                 logf.write(line[:400] + "\n")
         top = pg.evaluate("[...window.__logcount.entries()].sort((a,b)=>b[1]-a[1]).slice(0,15)")

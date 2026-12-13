@@ -989,6 +989,29 @@ fn round_f64_imm(v: f64, imm: u8, mxcsr: u32) -> f64 {
     }
 }
 
+#[inline(always)]
+unsafe fn xmm_q(r: &reg128, i: usize) -> u64 {
+    (r.i32[i * 2] as u32 as u64) | ((r.i32[i * 2 + 1] as u32 as u64) << 32)
+}
+
+#[inline(always)]
+unsafe fn xmm_set_q(r: &mut reg128, i: usize, v: u64) {
+    r.i32[i * 2] = v as i32;
+    r.i32[i * 2 + 1] = (v >> 32) as i32;
+}
+
+/// Conversion x86 a entero de 32 bits: NaN o fuera de rango -> 0x80000000 (indefinido)
+fn f64_to_i32_x86(v: f64, imm: u8, mxcsr: u32) -> u32 {
+    let r = round_f64_imm(v, imm, mxcsr);
+    if r.is_nan() || r >= 2147483648.0 || r < -2147483648.0 { 0x8000_0000 } else { r as i32 as u32 }
+}
+
+/// Conversion x86 a entero de 64 bits: NaN o fuera de rango -> 0x8000000000000000
+fn f64_to_i64_x86(v: f64, imm: u8, mxcsr: u32) -> u64 {
+    let r = round_f64_imm(v, imm, mxcsr);
+    if r.is_nan() || r >= 9223372036854775808.0 || r < -9223372036854775808.0 { 1u64 << 63 } else { r as i64 as u64 }
+}
+
 fn f16_to_f32(h: u16) -> f32 {
     let sign = ((h as u32) & 0x8000) << 16;
     let exp = (h >> 10) & 0x1F;
@@ -1588,6 +1611,26 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                 if rep {
                     CPU64.write_reg64(RCX, count);
                 }
+            }
+            Ok(true)
+        },
+        0x86 => {
+            // XCHG r/m8, r8 (con memoria es implicitamente atomico)
+            let modrm = fetch_u8_rip()?;
+            let reg = rex.extend_reg(((modrm >> 3) & 7) as u32);
+            let rv = CPU64.read_reg8(reg, rex.present);
+            if (modrm >> 6) == 3 {
+                let rm = rex.extend_rm((modrm & 7) as u32);
+                let mv = CPU64.read_reg8(rm, rex.present);
+                CPU64.write_reg8(rm, rex.present, rv);
+                CPU64.write_reg8(reg, rex.present, mv);
+            }
+            else {
+                let addr = resolve_modrm64_with_op(modrm, rex, addr_size_67, seg_override)?;
+                let p = translate_address_vaddr(addr, true, *cpl == 3, false, true, false)?;
+                let mv = memory::read8(p) as u8;
+                memory::write8(p, rv as i32);
+                CPU64.write_reg8(reg, rex.present, mv);
             }
             Ok(true)
         },
@@ -3051,6 +3094,275 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                     }
                     Ok(true)
                 },
+                (1, 0x10 | 0x11) if vex_pp >= 2 => {
+                    // VMOVSS (F3) / VMOVSD (F2): escalares, NO movimientos de vector completo
+                    let modrm = fetch_u8_rip()?;
+                    let reg = v_rex.extend_reg(((modrm >> 3) & 7) as u32) as usize;
+                    let sd = vex_pp == 3;
+                    let user = *cpl == 3;
+                    if (modrm >> 6) == 3 {
+                        let rm = v_rex.extend_rm((modrm & 7) as u32) as usize;
+                        let (dst, src) = if op == 0x10 { (reg, rm) } else { (rm, reg) };
+                        let mut res = CPU64.reg_xmm[vvvv];
+                        res.i32[0] = CPU64.reg_xmm[src].i32[0];
+                        if sd { res.i32[1] = CPU64.reg_xmm[src].i32[1]; }
+                        CPU64.reg_xmm[dst] = res;
+                        CPU64.reg_ymm_hi[dst] = zero_hi;
+                    }
+                    else {
+                        let addr = resolve_modrm64_with_op(modrm, v_rex, addr_size_67, seg_override)?;
+                        if op == 0x10 {
+                            let mut res = reg128 { i32: [0; 4] };
+                            if sd {
+                                let v = read_u64_vaddr_with_user(addr, user)?;
+                                res.i32[0] = v as i32;
+                                res.i32[1] = (v >> 32) as i32;
+                            }
+                            else {
+                                res.i32[0] = read_u32_vaddr_with_user(addr, user)? as i32;
+                            }
+                            CPU64.reg_xmm[reg] = res;
+                            CPU64.reg_ymm_hi[reg] = zero_hi;
+                        }
+                        else if sd {
+                            write_u64_vaddr_with_user(addr, xmm_q(&CPU64.reg_xmm[reg], 0), user)?;
+                        }
+                        else {
+                            write_u32_vaddr_with_user(addr, CPU64.reg_xmm[reg].i32[0] as u32, user)?;
+                        }
+                    }
+                    Ok(true)
+                },
+                (1, 0x12 | 0x13 | 0x16 | 0x17) => {
+                    // VMOVLPS/LPD/HPS/HPD, VMOVHLPS/LHPS, VMOVDDUP, VMOVSLDUP/SHDUP
+                    let modrm = fetch_u8_rip()?;
+                    let reg = v_rex.extend_reg(((modrm >> 3) & 7) as u32) as usize;
+                    let user = *cpl == 3;
+                    let is_reg = (modrm >> 6) == 3;
+                    let rm = v_rex.extend_rm((modrm & 7) as u32) as usize;
+                    if (op == 0x12 || op == 0x16) && vex_pp >= 2 {
+                        // fuente vectorial completa (o m64 para DDUP de 128 bits)
+                        let (lo, hi) = if is_reg {
+                            (CPU64.reg_xmm[rm], CPU64.reg_ymm_hi[rm])
+                        }
+                        else {
+                            let addr = resolve_modrm64_with_op(modrm, v_rex, addr_size_67, seg_override)?;
+                            if vex_pp == 3 && !vex_l {
+                                let v = read_u64_vaddr_with_user(addr, user)?;
+                                (reg128 { i32: [v as i32, (v >> 32) as i32, 0, 0] }, zero_hi)
+                            }
+                            else {
+                                let lo = read_u128_vaddr(addr, user)?;
+                                let hi = if vex_l { read_u128_vaddr(addr.wrapping_add(16), user)? } else { zero_hi };
+                                (lo, hi)
+                            }
+                        };
+                        let f = |s: reg128| -> reg128 {
+                            if vex_pp == 3 { reg128 { i32: [s.i32[0], s.i32[1], s.i32[0], s.i32[1]] } }
+                            else if op == 0x12 { reg128 { i32: [s.i32[0], s.i32[0], s.i32[2], s.i32[2]] } }
+                            else { reg128 { i32: [s.i32[1], s.i32[1], s.i32[3], s.i32[3]] } }
+                        };
+                        CPU64.reg_xmm[reg] = f(lo);
+                        CPU64.reg_ymm_hi[reg] = if vex_l { f(hi) } else { zero_hi };
+                        return Ok(true);
+                    }
+                    if vex_pp >= 2 || vex_l {
+                        return vex_unimplemented(saved_rip);
+                    }
+                    if op == 0x13 || op == 0x17 {
+                        if is_reg {
+                            return vex_unimplemented(saved_rip);
+                        }
+                        let addr = resolve_modrm64_with_op(modrm, v_rex, addr_size_67, seg_override)?;
+                        let v = xmm_q(&CPU64.reg_xmm[reg], if op == 0x13 { 0 } else { 1 });
+                        write_u64_vaddr_with_user(addr, v, user)?;
+                        return Ok(true);
+                    }
+                    let a = CPU64.reg_xmm[vvvv];
+                    let mut res = a;
+                    if is_reg {
+                        if vex_pp != 0 {
+                            return vex_unimplemented(saved_rip);
+                        }
+                        let s = CPU64.reg_xmm[rm];
+                        if op == 0x12 {
+                            // VMOVHLPS: q0 = src.q1, q1 = vvvv.q1
+                            xmm_set_q(&mut res, 0, xmm_q(&s, 1));
+                        }
+                        else {
+                            // VMOVLHPS: q0 = vvvv.q0, q1 = src.q0
+                            xmm_set_q(&mut res, 1, xmm_q(&s, 0));
+                        }
+                    }
+                    else {
+                        let addr = resolve_modrm64_with_op(modrm, v_rex, addr_size_67, seg_override)?;
+                        let v = read_u64_vaddr_with_user(addr, user)?;
+                        xmm_set_q(&mut res, if op == 0x12 { 0 } else { 1 }, v);
+                    }
+                    CPU64.reg_xmm[reg] = res;
+                    CPU64.reg_ymm_hi[reg] = zero_hi;
+                    Ok(true)
+                },
+                (1, 0xE6) if vex_pp != 0 => {
+                    // VCVTDQ2PD (F3), VCVTTPD2DQ (66), VCVTPD2DQ (F2)
+                    let modrm = fetch_u8_rip()?;
+                    let reg = v_rex.extend_reg(((modrm >> 3) & 7) as u32) as usize;
+                    let user = *cpl == 3;
+                    let mxcsr = *crate::cpu::global_pointers::mxcsr as u32;
+                    if vex_pp == 2 {
+                        let mut d = [0i32; 4];
+                        let n = if vex_l { 4 } else { 2 };
+                        if (modrm >> 6) == 3 {
+                            let rm = v_rex.extend_rm((modrm & 7) as u32) as usize;
+                            d = CPU64.reg_xmm[rm].i32;
+                        }
+                        else {
+                            let addr = resolve_modrm64_with_op(modrm, v_rex, addr_size_67, seg_override)?;
+                            if vex_l { d = read_u128_vaddr(addr, user)?.i32; }
+                            else {
+                                let v = read_u64_vaddr_with_user(addr, user)?;
+                                d[0] = v as i32;
+                                d[1] = (v >> 32) as i32;
+                            }
+                        }
+                        let mut out = [0u64; 4];
+                        for i in 0..n { out[i] = (d[i] as f64).to_bits(); }
+                        let mut lo = reg128 { i32: [0; 4] };
+                        let mut hi = zero_hi;
+                        xmm_set_q(&mut lo, 0, out[0]);
+                        xmm_set_q(&mut lo, 1, out[1]);
+                        if vex_l {
+                            xmm_set_q(&mut hi, 0, out[2]);
+                            xmm_set_q(&mut hi, 1, out[3]);
+                        }
+                        CPU64.reg_xmm[reg] = lo;
+                        CPU64.reg_ymm_hi[reg] = hi;
+                    }
+                    else {
+                        let (lo, hi) = if (modrm >> 6) == 3 {
+                            let rm = v_rex.extend_rm((modrm & 7) as u32) as usize;
+                            (CPU64.reg_xmm[rm], CPU64.reg_ymm_hi[rm])
+                        }
+                        else {
+                            let addr = resolve_modrm64_with_op(modrm, v_rex, addr_size_67, seg_override)?;
+                            let lo = read_u128_vaddr(addr, user)?;
+                            let hi = if vex_l { read_u128_vaddr(addr.wrapping_add(16), user)? } else { zero_hi };
+                            (lo, hi)
+                        };
+                        let mode = if vex_pp == 1 { 3 } else { 4 };
+                        let mut res = reg128 { i32: [0; 4] };
+                        let srcs = [xmm_q(&lo, 0), xmm_q(&lo, 1), xmm_q(&hi, 0), xmm_q(&hi, 1)];
+                        let n = if vex_l { 4 } else { 2 };
+                        for i in 0..n {
+                            res.i32[i] = f64_to_i32_x86(f64::from_bits(srcs[i]), mode, mxcsr) as i32;
+                        }
+                        CPU64.reg_xmm[reg] = res;
+                        CPU64.reg_ymm_hi[reg] = zero_hi;
+                    }
+                    Ok(true)
+                },
+                (3, 0x14 | 0x15 | 0x16 | 0x17) if vex_pp == 1 && !vex_l => {
+                    // VPEXTRB/W/D/Q, VEXTRACTPS
+                    let modrm = fetch_u8_rip()?;
+                    let src = v_rex.extend_reg(((modrm >> 3) & 7) as u32) as usize;
+                    let user = *cpl == 3;
+                    let is_reg = (modrm >> 6) == 3;
+                    let addr = if is_reg { 0 } else { resolve_modrm64_with_op(modrm, v_rex, addr_size_67, seg_override)? };
+                    let imm = fetch_u8_rip()? as usize;
+                    let x = CPU64.reg_xmm[src];
+                    let (val, size): (u64, u32) = match op {
+                        0x14 => ((x.i32[(imm & 15) / 4] as u32 >> ((imm & 3) * 8)) as u64 & 0xFF, 1),
+                        0x15 => ((x.i32[(imm & 7) / 2] as u32 >> ((imm & 1) * 16)) as u64 & 0xFFFF, 2),
+                        0x16 if vex_w => (xmm_q(&x, imm & 1), 8),
+                        _ => (x.i32[imm & 3] as u32 as u64, 4),
+                    };
+                    if is_reg {
+                        let rm = v_rex.extend_rm((modrm & 7) as u32);
+                        if size == 8 { CPU64.write_reg64(rm, val); } else { CPU64.write_reg32(rm, val as u32); }
+                    }
+                    else {
+                        match size {
+                            1 => {
+                                let phys = data_phys_fast(addr, true, user)?;
+                                memory::write8(phys, val as i32);
+                            },
+                            2 => write_u16_vaddr_with_user(addr, val as u16, user)?,
+                            4 => write_u32_vaddr_with_user(addr, val as u32, user)?,
+                            _ => write_u64_vaddr_with_user(addr, val, user)?,
+                        }
+                    }
+                    Ok(true)
+                },
+                (3, 0x20 | 0x21 | 0x22) if vex_pp == 1 && !vex_l => {
+                    // VPINSRB/D/Q, VINSERTPS
+                    let modrm = fetch_u8_rip()?;
+                    let dst = v_rex.extend_reg(((modrm >> 3) & 7) as u32) as usize;
+                    let user = *cpl == 3;
+                    let is_reg = (modrm >> 6) == 3;
+                    let rm = v_rex.extend_rm((modrm & 7) as u32);
+                    let addr = if is_reg { 0 } else { resolve_modrm64_with_op(modrm, v_rex, addr_size_67, seg_override)? };
+                    let imm = fetch_u8_rip()? as usize;
+                    let mut res = CPU64.reg_xmm[vvvv];
+                    match op {
+                        0x20 => {
+                            let b = if is_reg { CPU64.read_reg32(rm) & 0xFF } else {
+                                let phys = data_phys_fast(addr, false, user)?;
+                                memory::read8(phys) as u32 & 0xFF
+                            };
+                            let i = imm & 15;
+                            let sh = (i & 3) * 8;
+                            let d = res.i32[i / 4] as u32;
+                            res.i32[i / 4] = ((d & !(0xFFu32 << sh)) | (b << sh)) as i32;
+                        },
+                        0x22 if vex_w => {
+                            let v = if is_reg { CPU64.read_reg64(rm) } else { read_u64_vaddr_with_user(addr, user)? };
+                            xmm_set_q(&mut res, imm & 1, v);
+                        },
+                        0x22 => {
+                            let v = if is_reg { CPU64.read_reg32(rm) } else { read_u32_vaddr_with_user(addr, user)? };
+                            res.i32[imm & 3] = v as i32;
+                        },
+                        _ => {
+                            let v = if is_reg {
+                                CPU64.reg_xmm[rm as usize].i32[(imm >> 6) & 3]
+                            } else {
+                                read_u32_vaddr_with_user(addr, user)? as i32
+                            };
+                            res.i32[(imm >> 4) & 3] = v;
+                            for k in 0..4 {
+                                if (imm >> k) & 1 != 0 { res.i32[k] = 0; }
+                            }
+                        },
+                    }
+                    CPU64.reg_xmm[dst] = res;
+                    CPU64.reg_ymm_hi[dst] = zero_hi;
+                    Ok(true)
+                },
+                (1, 0xC4 | 0xC5) if vex_pp == 1 && !vex_l => {
+                    // VPINSRW / VPEXTRW (forma registro)
+                    let modrm = fetch_u8_rip()?;
+                    let reg = v_rex.extend_reg(((modrm >> 3) & 7) as u32);
+                    let user = *cpl == 3;
+                    let is_reg = (modrm >> 6) == 3;
+                    let rm = v_rex.extend_rm((modrm & 7) as u32);
+                    if op == 0xC5 {
+                        if !is_reg { return vex_unimplemented(saved_rip); }
+                        let imm = fetch_u8_rip()? as usize & 7;
+                        let w = (CPU64.reg_xmm[rm as usize].i32[imm / 2] as u32 >> ((imm & 1) * 16)) & 0xFFFF;
+                        CPU64.write_reg32(reg, w);
+                        return Ok(true);
+                    }
+                    let addr = if is_reg { 0 } else { resolve_modrm64_with_op(modrm, v_rex, addr_size_67, seg_override)? };
+                    let imm = fetch_u8_rip()? as usize & 7;
+                    let w = if is_reg { CPU64.read_reg32(rm) & 0xFFFF } else { read_u16_vaddr_with_user(addr, user)? as u32 };
+                    let mut res = CPU64.reg_xmm[vvvv];
+                    let sh = (imm & 1) * 16;
+                    let d = res.i32[imm / 2] as u32;
+                    res.i32[imm / 2] = ((d & !(0xFFFFu32 << sh)) | (w << sh)) as i32;
+                    CPU64.reg_xmm[reg as usize] = res;
+                    CPU64.reg_ymm_hi[reg as usize] = zero_hi;
+                    Ok(true)
+                },
                 (1, 0x10 | 0x11 | 0x28 | 0x29 | 0x6F | 0x7F) => {
                     // VMOVUPS/UPD/APS/APD/DQA/DQU (128-bit & 256-bit)
                     let modrm = fetch_u8_rip()?;
@@ -3480,8 +3792,8 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                                 f64::from_bits(read_u64_vaddr_with_user(addr, user)?)
                             }
                         };
-                        let r = round_f64_imm(fval, if trunc { 3 } else { 4 }, mxcsr);
-                        if vex_w { CPU64.write_reg64(reg, r as i64 as u64); } else { CPU64.write_reg32(reg, r as i32 as u32); }
+                        let mode = if trunc { 3 } else { 4 };
+                        if vex_w { CPU64.write_reg64(reg, f64_to_i64_x86(fval, mode, mxcsr)); } else { CPU64.write_reg32(reg, f64_to_i32_x86(fval, mode, mxcsr)); }
                         return Ok(true);
                     }
                     let (s_lo, s_hi) = if (modrm >> 6) == 3 {
@@ -3504,10 +3816,10 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                         let cvt128 = |s: reg128| -> reg128 {
                             reg128 {
                                 i32: [
-                                    if vex_pp == 0 { (s.i32[0] as f32).to_bits() as i32 } else { round_f64_imm(f32::from_bits(s.i32[0] as u32) as f64, if vex_pp == 2 { 3 } else { 4 }, mxcsr) as i32 },
-                                    if vex_pp == 0 { (s.i32[1] as f32).to_bits() as i32 } else { round_f64_imm(f32::from_bits(s.i32[1] as u32) as f64, if vex_pp == 2 { 3 } else { 4 }, mxcsr) as i32 },
-                                    if vex_pp == 0 { (s.i32[2] as f32).to_bits() as i32 } else { round_f64_imm(f32::from_bits(s.i32[2] as u32) as f64, if vex_pp == 2 { 3 } else { 4 }, mxcsr) as i32 },
-                                    if vex_pp == 0 { (s.i32[3] as f32).to_bits() as i32 } else { round_f64_imm(f32::from_bits(s.i32[3] as u32) as f64, if vex_pp == 2 { 3 } else { 4 }, mxcsr) as i32 },
+                                    if vex_pp == 0 { (s.i32[0] as f32).to_bits() as i32 } else { f64_to_i32_x86(f32::from_bits(s.i32[0] as u32) as f64, if vex_pp == 2 { 3 } else { 4 }, mxcsr) as i32 },
+                                    if vex_pp == 0 { (s.i32[1] as f32).to_bits() as i32 } else { f64_to_i32_x86(f32::from_bits(s.i32[1] as u32) as f64, if vex_pp == 2 { 3 } else { 4 }, mxcsr) as i32 },
+                                    if vex_pp == 0 { (s.i32[2] as f32).to_bits() as i32 } else { f64_to_i32_x86(f32::from_bits(s.i32[2] as u32) as f64, if vex_pp == 2 { 3 } else { 4 }, mxcsr) as i32 },
+                                    if vex_pp == 0 { (s.i32[3] as f32).to_bits() as i32 } else { f64_to_i32_x86(f32::from_bits(s.i32[3] as u32) as f64, if vex_pp == 2 { 3 } else { 4 }, mxcsr) as i32 },
                                 ],
                             }
                         };
@@ -4012,6 +4324,59 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                     let imm = fetch_u8_rip()?;
                     CPU64.reg_xmm[dst] = mpsadbw128(CPU64.reg_xmm[vvvv], s_lo, imm & 7);
                     CPU64.reg_ymm_hi[dst] = if vex_l { mpsadbw128(CPU64.reg_ymm_hi[vvvv], s_hi, (imm >> 3) & 7) } else { zero_hi };
+                    Ok(true)
+                },
+                (1, 0xE7) | (1, 0x2B) if (op == 0xE7 && vex_pp == 1) || (op == 0x2B && vex_pp <= 1) => {
+                    // VMOVNTDQ (66 E7) / VMOVNTPS (2B) / VMOVNTPD (66 2B): m128/m256 <- xmm/ymm
+                    let modrm = fetch_u8_rip()?;
+                    if (modrm >> 6) == 3 {
+                        return vex_unimplemented(saved_rip);
+                    }
+                    let src = v_rex.extend_reg(((modrm >> 3) & 7) as u32) as usize;
+                    let addr = resolve_modrm64_with_op(modrm, v_rex, addr_size_67, seg_override)?;
+                    if addr & if vex_l { 31 } else { 15 } != 0 {
+                        trigger_gp(0);
+                        return Err(());
+                    }
+                    let user = *cpl == 3;
+                    write_u128_vaddr(addr, CPU64.reg_xmm[src], user)?;
+                    if vex_l {
+                        write_u128_vaddr(addr.wrapping_add(16), CPU64.reg_ymm_hi[src], user)?;
+                    }
+                    Ok(true)
+                },
+                (2, 0x2A) if vex_pp == 1 => {
+                    // VMOVNTDQA xmm/ymm, m128/m256
+                    let modrm = fetch_u8_rip()?;
+                    if (modrm >> 6) == 3 {
+                        return vex_unimplemented(saved_rip);
+                    }
+                    let dst = v_rex.extend_reg(((modrm >> 3) & 7) as u32) as usize;
+                    let (lo, hi) = read_256(modrm)?;
+                    CPU64.reg_xmm[dst] = lo;
+                    CPU64.reg_ymm_hi[dst] = if vex_l { hi } else { zero_hi };
+                    Ok(true)
+                },
+                (1, 0xAE) if vex_pp == 0 && !vex_l => {
+                    // VLDMXCSR (/2) / VSTMXCSR (/3) m32
+                    let modrm = fetch_u8_rip()?;
+                    let sub = (modrm >> 3) & 7;
+                    if (modrm >> 6) == 3 || (sub != 2 && sub != 3) {
+                        return vex_unimplemented(saved_rip);
+                    }
+                    let addr = resolve_modrm64_with_op(modrm, v_rex, addr_size_67, seg_override)?;
+                    let user = *cpl == 3;
+                    if sub == 3 {
+                        write_u32_vaddr_with_user(addr, *crate::cpu::global_pointers::mxcsr as u32, user)?;
+                    }
+                    else {
+                        let v = read_u32_vaddr_with_user(addr, user)?;
+                        if v & !(crate::cpu::cpu::MXCSR_MASK as u32) != 0 {
+                            trigger_gp(0);
+                            return Err(());
+                        }
+                        *crate::cpu::global_pointers::mxcsr = v as i32;
+                    }
                     Ok(true)
                 },
                 (1, 0xD8 | 0xD9 | 0xDC | 0xDD | 0xE0 | 0xE3 | 0xF6) if vex_pp == 1 => {
@@ -8000,6 +8365,37 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
             let op2 = fetch_u8_rip()?;
             set_cur_opcode(1, op2);
             match op2 {
+                0xC4 if op_size_66 => {
+                    // PINSRW xmm, r32/m16, imm8 (SSE2)
+                    let modrm = fetch_u8_rip()?;
+                    let dst = rex.extend_reg(((modrm >> 3) & 7) as u32) as usize;
+                    let v = if (modrm >> 6) == 3 {
+                        CPU64.read_reg16(rex.extend_rm((modrm & 7) as u32))
+                    }
+                    else {
+                        let addr = resolve_modrm64_with_op(modrm, rex, addr_size_67, seg_override)?;
+                        read_u16_vaddr_with_user(addr, *cpl == 3)?
+                    };
+                    let imm = fetch_u8_rip()? as usize & 7;
+                    unsafe {
+                        CPU64.reg_xmm[dst].u16[imm] = v;
+                    }
+                    Ok(true)
+                },
+                0xC5 if op_size_66 => {
+                    // PEXTRW r32/64, xmm, imm8 (SSE2, solo registro)
+                    let modrm = fetch_u8_rip()?;
+                    if (modrm >> 6) != 3 {
+                        crate::cpu::cpu::trigger_ud();
+                        return Err(());
+                    }
+                    let dst = rex.extend_reg(((modrm >> 3) & 7) as u32);
+                    let src = rex.extend_rm((modrm & 7) as u32) as usize;
+                    let imm = fetch_u8_rip()? as usize & 7;
+                    let v = unsafe { CPU64.reg_xmm[src].u16[imm] };
+                    CPU64.write_reg64(dst, v as u64);
+                    Ok(true)
+                },
                 0x00 => {
                     // Group 6: SLDT(/0), STR(/1), LTR(/3)
                     let modrm = fetch_u8_rip()?;
@@ -11635,41 +12031,21 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                     }
                     Ok(true)
                 },
-                0x2C if rep_f2 || rep_f3 => {
-                    // CVTTSD2SI (F2) / CVTTSS2SI (F3) r64/32, xmm/m
+                0x2C | 0x2D if rep_f2 || rep_f3 => {
+                    // CVT(T)SD2SI (F2) / CVT(T)SS2SI (F3) r64/32, xmm/m
                     let modrm = fetch_u8_rip()?;
                     let dst = rex.extend_reg(((modrm >> 3) & 7) as u32);
                     let user = *cpl == 3;
-                    if rep_f2 {
+                    let v = if rep_f2 {
                         let src_bits = if (modrm >> 6) == 3 {
                             let rm = rex.extend_rm((modrm & 7) as u32);
-                            (CPU64.reg_xmm[rm as usize].i32[0] as u32 as u64)
-                                | ((CPU64.reg_xmm[rm as usize].i32[1] as u32 as u64) << 32)
+                            xmm_q(&CPU64.reg_xmm[rm as usize], 0)
                         }
                         else {
-                            let addr =
-                                resolve_modrm64_with_op(modrm, rex, addr_size_67, seg_override)?;
+                            let addr = resolve_modrm64_with_op(modrm, rex, addr_size_67, seg_override)?;
                             read_u64_vaddr_with_user(addr, user)?
                         };
-                        let v = f64::from_bits(src_bits);
-                        if rex.w {
-                            let out = if v.is_nan() || v >= 9223372036854775808.0 || v < -9223372036854775808.0 {
-                                i64::MIN as u64
-                            }
-                            else {
-                                (v as i64) as u64
-                            };
-                            CPU64.write_reg64(dst, out);
-                        }
-                        else {
-                            let out = if v.is_nan() || v >= 2147483648.0 || v < -2147483648.0 {
-                                i32::MIN as u32
-                            }
-                            else {
-                                (v as i32) as u32
-                            };
-                            CPU64.write_reg32(dst, out);
-                        }
+                        f64::from_bits(src_bits)
                     }
                     else {
                         let src_bits = if (modrm >> 6) == 3 {
@@ -11677,30 +12053,15 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                             CPU64.reg_xmm[rm as usize].i32[0] as u32
                         }
                         else {
-                            let addr =
-                                resolve_modrm64_with_op(modrm, rex, addr_size_67, seg_override)?;
+                            let addr = resolve_modrm64_with_op(modrm, rex, addr_size_67, seg_override)?;
                             read_u32_vaddr_with_user(addr, user)?
                         };
-                        let v = f32::from_bits(src_bits) as f64;
-                        if rex.w {
-                            let out = if v.is_nan() || v >= 9223372036854775808.0 || v < -9223372036854775808.0 {
-                                i64::MIN as u64
-                            }
-                            else {
-                                (v as i64) as u64
-                            };
-                            CPU64.write_reg64(dst, out);
-                        }
-                        else {
-                            let out = if v.is_nan() || v >= 2147483648.0 || v < -2147483648.0 {
-                                i32::MIN as u32
-                            }
-                            else {
-                                (v as i32) as u32
-                            };
-                            CPU64.write_reg32(dst, out);
-                        }
-                    }
+                        f32::from_bits(src_bits) as f64
+                    };
+                    let mxcsr = *crate::cpu::global_pointers::mxcsr as u32;
+                    let mode = if op2 == 0x2C { 3 } else { 4 };
+                    if rex.w { CPU64.write_reg64(dst, f64_to_i64_x86(v, mode, mxcsr)); }
+                    else { CPU64.write_reg32(dst, f64_to_i32_x86(v, mode, mxcsr)); }
                     Ok(true)
                 },
                 0x40..=0x4F if !op_size_66 => {
@@ -12629,6 +12990,35 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                         full != (full as i32) as i64
                     };
                     set_mul_flags(overflow);
+                    Ok(true)
+                },
+                0xB6 | 0xB7 | 0xBE | 0xBF if op_size_66 && !rex.w => {
+                    // MOVZX/MOVSX r16, r/m8 (B6/BE) o r16, r/m16 (B7/BF): escritura de 16 bits
+                    let modrm = fetch_u8_rip()?;
+                    let dst = rex.extend_reg(((modrm >> 3) & 7) as u32);
+                    let byte_src = op2 == 0xB6 || op2 == 0xBE;
+                    let v: u16 = if (modrm >> 6) == 3 {
+                        let rm = rex.extend_rm((modrm & 7) as u32);
+                        if byte_src {
+                            let b = CPU64.read_reg8(rm, rex.present);
+                            if op2 == 0xBE { b as i8 as i16 as u16 } else { b as u16 }
+                        }
+                        else {
+                            CPU64.read_reg16(rm)
+                        }
+                    }
+                    else {
+                        let addr = resolve_modrm64_with_op(modrm, rex, addr_size_67, seg_override)?;
+                        if byte_src {
+                            let p = translate_address_vaddr(addr, false, *cpl == 3, false, true, false)?;
+                            let b = memory::read8(p) as u8;
+                            if op2 == 0xBE { b as i8 as i16 as u16 } else { b as u16 }
+                        }
+                        else {
+                            read_u16_vaddr_with_user(addr, *cpl == 3)?
+                        }
+                    };
+                    CPU64.write_reg16(dst, v);
                     Ok(true)
                 },
                 0xB6 | 0xB7 | 0xBE | 0xBF if !op_size_66 => {

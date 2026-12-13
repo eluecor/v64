@@ -351,6 +351,69 @@ for name, ins in (("vpermq_0x1b", "vpermq $0x1b, %%ymm1, %%ymm0"), ("vpermq_0x8d
     }}"""
     tests.append((name, body))
 
+# VEX escalares y de 128 bits (camino de libm con FMA/AVX2)
+vex3 = """vaddsd vsubsd vmulsd vdivsd vminsd vmaxsd vsqrtsd vaddss vsubss vmulss vdivss vminss vmaxss vsqrtss
+vandpd vandnpd vorpd vxorpd vandps vandnps vorps vxorps vunpcklpd vunpckhpd vmovsd vmovss vcvtsd2ss vcvtss2sd
+vfmadd132sd vfmadd213sd vfmadd231sd vfmsub132sd vfmsub213sd vfmsub231sd vfnmadd132sd vfnmadd213sd vfnmadd231sd
+vfnmsub132sd vfnmsub213sd vfnmsub231sd vfmadd132ss vfmadd213ss vfmadd231ss vfmsub231ss vfnmadd213ss vfnmsub231ss
+vfmadd231pd vfmadd213ps vfmsub231pd vfnmadd231pd vaddpd vmulpd vsubpd vdivpd vminpd vmaxpd vpaddq vpsubq
+vpcmpeqq vpcmpgtq vpand vpor vpxor vpandn vpunpcklqdq vpunpckhqdq vpaddd vpsubd vpmuludq vpmulld""".split()
+for mn in vex3:
+    for fm in ("", "_fma"):
+        if fm and not mn.startswith("vf"):
+            continue
+    body = f"""
+    for (int i = 0; i < ITER; i++) {{
+        V16 a, b, c, r; fillf(&a, i); fillf(&b, i + 3); fillf(&c, i + 6);
+        __asm__ volatile("vmovdqu %1, %%xmm0; vmovdqu %2, %%xmm1; vmovdqu %3, %%xmm2; {mn} %%xmm2, %%xmm1, %%xmm0; vmovdqu %%xmm0, %0"
+            : "=m"(r) : "m"(c), "m"(a), "m"(b) : "xmm0", "xmm1", "xmm2");
+        mixv(&r, 16);
+    }}"""
+    tests.append((mn + "_x", body))
+for name, ins in (("vroundsd_9", "vroundsd $9, %%xmm2, %%xmm1, %%xmm0"), ("vroundsd_10", "vroundsd $10, %%xmm2, %%xmm1, %%xmm0"),
+                  ("vroundsd_11", "vroundsd $11, %%xmm2, %%xmm1, %%xmm0"), ("vroundsd_4", "vroundsd $4, %%xmm2, %%xmm1, %%xmm0"),
+                  ("vroundss_9", "vroundss $9, %%xmm2, %%xmm1, %%xmm0"), ("vroundpd_1", "vroundpd $1, %%xmm2, %%xmm0"),
+                  ("vshufpd_1", "vshufpd $1, %%xmm2, %%xmm1, %%xmm0"), ("vblendvpd", "vblendvpd %%xmm2, %%xmm1, %%xmm0, %%xmm0"),
+                  ("vpsrlq_52", "vpsrlq $52, %%xmm2, %%xmm0"), ("vpsllq_52", "vpsllq $52, %%xmm2, %%xmm0"),
+                  ("vpsrad_31", "vpsrad $31, %%xmm2, %%xmm0"), ("vpshufd_x", "vpshufd $0x4e, %%xmm2, %%xmm0"),
+                  ("vmovddup", "vmovddup %%xmm2, %%xmm0"), ("vmovhlps", "vmovhlps %%xmm2, %%xmm1, %%xmm0"),
+                  ("vmovlhps", "vmovlhps %%xmm2, %%xmm1, %%xmm0"), ("vcvtdq2pd_x", "vcvtdq2pd %%xmm2, %%xmm0"),
+                  ("vcvttpd2dq_x", "vcvttpd2dq %%xmm2, %%xmm0"), ("vpermilpd", "vpermilpd $1, %%xmm2, %%xmm0"),
+                  ("vinsertps", "vinsertps $0x1c, %%xmm2, %%xmm1, %%xmm0"), ("vmovsd_mem", "vmovsd %3, %%xmm0"),
+                  ("vmovq_mem", "vmovq %3, %%xmm0"), ("vmovlpd_mem", "vmovlpd %3, %%xmm1, %%xmm0"),
+                  ("vmovhpd_mem", "vmovhpd %3, %%xmm1, %%xmm0"), ("vaddsd_mem", "vaddsd %3, %%xmm1, %%xmm0"),
+                  ("vfmadd231sd_mem", "vfmadd231sd %3, %%xmm1, %%xmm0"), ("vmulsd_mem", "vmulsd %3, %%xmm1, %%xmm0")):
+    body = f"""
+    for (int i = 0; i < ITER; i++) {{
+        V16 a, b, c, r; fillf(&a, i); fillf(&b, i + 3); fillf(&c, i + 6);
+        __asm__ volatile("vmovdqu %1, %%xmm0; vmovdqu %2, %%xmm1; vmovdqu %3, %%xmm2; {ins}; vmovdqu %%xmm0, %0"
+            : "=m"(r) : "m"(c), "m"(a), "m"(b) : "xmm0", "xmm1", "xmm2");
+        mixv(&r, 16);
+    }}"""
+    tests.append((name, body))
+for name, ins, fl in (("vcvttsd2si_q", "vcvttsd2si %%xmm1, %%rax", 0), ("vcvtsd2si_q", "vcvtsd2si %%xmm1, %%rax", 0),
+                      ("vcvttss2si_l", "vcvttss2si %%xmm1, %%eax", 0), ("vcvtsi2sdq", "vcvtsi2sdq %%rcx, %%xmm1, %%xmm0; vmovq %%xmm0, %%rax", 0),
+                      ("vcvtsi2sdl", "vcvtsi2sdl %%ecx, %%xmm1, %%xmm0; vmovq %%xmm0, %%rax", 0),
+                      ("vmovq_to_gpr", "vmovq %%xmm1, %%rax", 0), ("vmovd_to_gpr", "vmovd %%xmm1, %%eax", 0),
+                      ("vmovq_from_gpr", "vmovq %%rcx, %%xmm0; vpextrq $1, %%xmm0, %%rdx; vmovq %%xmm0, %%rax", 0),
+                      ("vpextrq_1", "vpextrq $1, %%xmm1, %%rax", 0), ("vpinsrq_1", "vpinsrq $1, %%rcx, %%xmm1, %%xmm0; vpextrq $1, %%xmm0, %%rax", 0),
+                      ("vmovmskpd_x", "vmovmskpd %%xmm1, %%eax", 0),
+                      ("vucomisd", "vucomisd %%xmm2, %%xmm1; pushfq; pop %%rax; and $0x8d5, %%eax", 0),
+                      ("vcomisd", "vcomisd %%xmm2, %%xmm1; pushfq; pop %%rax; and $0x8d5, %%eax", 0),
+                      ("vucomiss", "vucomiss %%xmm2, %%xmm1; pushfq; pop %%rax; and $0x8d5, %%eax", 0),
+                      ("ucomisd_sse", "ucomisd %%xmm2, %%xmm1; pushfq; pop %%rax; and $0x8d5, %%eax", 0),
+                      ("comisd_sse", "comisd %%xmm2, %%xmm1; pushfq; pop %%rax; and $0x8d5, %%eax", 0),
+                      ("vptest_x", "vptest %%xmm2, %%xmm1; pushfq; pop %%rax; and $0x8d5, %%eax", 0)):
+    body = f"""
+    for (int i = 0; i < ITER; i++) {{
+        V16 a, b; fillf(&a, i); fillf(&b, i + 3); uint64_t x = rnd_edge(i), r = 0, d = 0;
+        if (i % 6 == 0) memcpy(&b, &a, 16);
+        __asm__ volatile("vmovdqu %2, %%xmm1; vmovdqu %3, %%xmm2; mov %4, %%rcx; xor %%eax, %%eax; xor %%edx, %%edx; {ins}; mov %%rax, %0; mov %%rdx, %1"
+            : "=r"(r), "=r"(d) : "m"(a), "m"(b), "r"(x) : "rax", "rcx", "rdx", "xmm0", "xmm1", "xmm2", "cc");
+        mix(r); mix(d);
+    }}"""
+    tests.append((name, body))
+
 # Cargas/almacenamientos que cruzan pagina
 for name, ins, n in (("movdqu_cross_load", "movdqu (%1), %%xmm0; movdqu %%xmm0, %0", 16),
                      ("vmovdqu_cross_load", "vmovdqu (%1), %%ymm0; vmovdqu %%ymm0, %0; vzeroupper", 32),
@@ -396,6 +459,24 @@ for name, code in (
     ("x87_basic", "for (int i = 1; i < 60; i++) { volatile long double a = i * 1.37L, b = 3.0L / i; long double c = a * b + a / (b + 1) - sqrtl(a); mix((uint64_t)(c * 1e6)); }"),
     ("x87_fisttp", "for (int i = 1; i < 200; i++) { volatile long double a = (i - 100) * 12345.678L; long long v = (long long)a; int w = (int)(a / 7); short h = (short)(a / 999); mix((uint64_t)v); mix((uint64_t)w); mix((uint64_t)h); }"),
     ("x87_fenv", "for (int i = 0; i < 20; i++) { fenv_t e; fegetenv(&e); volatile long double z = i ? 1.0L / i : 0; fesetround(i % 2 ? FE_DOWNWARD : FE_TONEAREST); volatile long double q = 10.0L / 3.0L + z; fesetenv(&e); mix((uint64_t)(q * 1e15L)); mix(fegetround()); }"),
+    ("libm_sin_cos", "for (int i = -400; i < 400; i++) { volatile double x = i * 0.0731 + 0.001; mix(dbits(sin(x))); mix(dbits(cos(x))); }"),
+    ("libm_tan_atan2", "for (int i = -300; i < 300; i++) { volatile double x = i * 0.0317 + 0.0003; mix(dbits(tan(x))); mix(dbits(atan2(x, 1.5 - x))); mix(dbits(atan(x))); }"),
+    ("libm_exp_log", "for (int i = 1; i < 500; i++) { volatile double x = i * 0.137; mix(dbits(exp(x / 10))); mix(dbits(log(x))); mix(dbits(log2(x))); mix(dbits(log10(x))); }"),
+    ("libm_pow_sqrt", "for (int i = 1; i < 400; i++) { volatile double x = i * 0.53; mix(dbits(pow(x, 1.7))); mix(dbits(sqrt(x))); mix(dbits(cbrt(x))); mix(dbits(hypot(x, 3.0))); }"),
+    ("libm_float", "for (int i = -300; i < 300; i++) { volatile float x = i * 0.0731f + 0.001f; mix(fbits(sinf(x))); mix(fbits(cosf(x))); mix(fbits(expf(x / 30))); mix(fbits(logf(fabsf(x) + 1))); mix(fbits(powf(fabsf(x) + 1, 1.3f))); }"),
+    ("libm_round", "for (int i = -300; i < 300; i++) { volatile double x = i * 0.37; mix(dbits(floor(x))); mix(dbits(ceil(x))); mix(dbits(round(x))); mix(dbits(trunc(x))); mix((uint64_t)lrint(x)); mix(dbits(fmod(x, 1.3))); }"),
+    ("libm_floor", "for (int i = -300; i < 300; i++) { volatile double x = i * 0.37; mix(dbits(floor(x))); }"),
+    ("libm_ceil", "for (int i = -300; i < 300; i++) { volatile double x = i * 0.37; mix(dbits(ceil(x))); }"),
+    ("libm_round1", "for (int i = -300; i < 300; i++) { volatile double x = i * 0.37; mix(dbits(round(x))); }"),
+    ("libm_trunc", "for (int i = -300; i < 300; i++) { volatile double x = i * 0.37; mix(dbits(trunc(x))); }"),
+    ("libm_lrint", "for (int i = -300; i < 300; i++) { volatile double x = i * 0.37; mix((uint64_t)lrint(x)); }"),
+    ("libm_fmod", "for (int i = -300; i < 300; i++) { volatile double x = i * 0.37; mix(dbits(fmod(x, 1.3))); }"),
+    ("libm_rint", "for (int i = -300; i < 300; i++) { volatile double x = i * 0.37; mix(dbits(rint(x))); }"),
+    ("libm_nearbyint", "for (int i = -300; i < 300; i++) { volatile double x = i * 0.37; mix(dbits(nearbyint(x))); }"),
+    ("xchg8_mem", "for (int i = 0; i < 200; i++) { uint8_t m = (uint8_t)rnd(); uint64_t a = rnd(); __asm__ volatile(\"xchgb %%al, %1\" : \"+a\"(a), \"+m\"(m)); mix(a); mix(m); }"),
+    ("movsbw_movzbw_mem", "for (int i = 0; i < 200; i++) { uint8_t m = (uint8_t)rnd(); uint64_t a = rnd(), b = rnd(); __asm__ volatile(\"movsbw %2, %%ax; movzbw %2, %%cx\" : \"+a\"(a), \"+c\"(b) : \"m\"(m)); mix(a); mix(b); }"),
+    ("pinsrw_mem", "for (int i = 0; i < ITER; i++) { V16 a, r; fill16(&a, i); uint16_t w = (uint16_t)rnd(); __asm__ volatile(\"movdqu %1, %%xmm0; pinsrw $3, %2, %%xmm0; movdqu %%xmm0, %0\" : \"=m\"(r) : \"m\"(a), \"m\"(w) : \"xmm0\"); mixv(&r, 16); }"),
+    ("vmovntdq_vstmxcsr", "for (int i = 0; i < ITER; i++) { V32 a, r; uint32_t cs; fill32(&a, i); __asm__ volatile(\"vmovdqu %2, %%ymm0; vmovntdq %%ymm0, %0; vstmxcsr %1; sfence; vzeroupper\" : \"=m\"(r), \"=m\"(cs) : \"m\"(a) : \"xmm0\"); mixv(&r, 32); mix(cs); }"),
     ("double_math", "for (int i = 1; i < 80; i++) { volatile double a = i * 0.731, b = 1.0 / i; double c = a * b + a / (b + 3) - __builtin_sqrt(a) + (double)(long)(a * 100) ; mix((uint64_t)(int64_t)(c * 1e9)); }"),
 ):
     tests.append((name, "\n    " + code))
@@ -412,6 +493,8 @@ HEADER = r'''
 #include <signal.h>
 #include <setjmp.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #define ITER @ITER@
 typedef struct { uint8_t b[16]; } __attribute__((aligned(16))) V16;
@@ -431,6 +514,18 @@ static void mixbuf(const uint8_t *p, size_t n) { for (size_t i = 0; i < n; i++) 
 static void mixv(const void *p, size_t n) { mixbuf((const uint8_t *)p, n); }
 static void fill16(V16 *v, int i) { for (int k = 0; k < 16; k++) v->b[k] = (uint8_t)rnd(); if (i % 5 == 0) v->b[i % 16] = 0x80; if (i % 7 == 0) memset(v, 0xff, 8); }
 static void fill32(V32 *v, int i) { for (int k = 0; k < 32; k++) v->b[k] = (uint8_t)rnd(); if (i % 5 == 0) v->b[i % 32] = 0; if (i % 9 == 0) memset(v->b + 16, 0x7f, 16); }
+static uint64_t dbits(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
+static uint64_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static void fillf(V16 *v, int i) {
+    /* Dobles/floats "razonables" construidos solo con operaciones enteras (sin depender
+       de conversiones de coma flotante emuladas). */
+    if (i % 3 == 0) { fill16(v, i); return; }
+    uint64_t d[2]; uint32_t f[4];
+    for (int k = 0; k < 2; k++) d[k] = (rnd() & 0x800fffffffffffffull) | ((uint64_t)(1023 - 20 + rnd() % 40) << 52);
+    if (i % 3 == 1) { memcpy(v, d, 16); return; }
+    for (int k = 0; k < 4; k++) f[k] = ((uint32_t)rnd() & 0x807fffffu) | ((uint32_t)(127 - 10 + rnd() % 20) << 23);
+    memcpy(v, f, 16);
+}
 static int cmpu64(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
 static void on_sig(int s) { sig = s; siglongjmp(jb, 1); }
 '''
@@ -455,12 +550,21 @@ int main(int argc, char **argv) {
     printf("DIFFTEST-BEGIN %zu\n", sizeof T / sizeof T[0]);
     for (size_t k = 0; k < sizeof T / sizeof T[0]; k++) {
         if (only && !strstr(T[k].n, only)) continue;
-        H = 0xcbf29ce484222325ull; S = 0x9e3779b97f4a7c15ull ^ (k * 0x1234567);
-        sig = 0;
-        if (sigsetjmp(jb, 1) == 0) T[k].f();
-        if (sig) printf("%s SIG%d\n", T[k].n, sig);
-        else printf("%s %016llx\n", T[k].n, (unsigned long long)H);
         fflush(stdout);
+        pid_t pid = fork();
+        if (pid == 0) {
+            /* Cada prueba en un proceso hijo: una corrupcion o un abort no tumba el resto. */
+            H = 0xcbf29ce484222325ull; S = 0x9e3779b97f4a7c15ull ^ (k * 0x1234567);
+            sig = 0;
+            if (sigsetjmp(jb, 1) == 0) T[k].f();
+            if (sig) printf("%s SIG%d\n", T[k].n, sig);
+            else printf("%s %016llx\n", T[k].n, (unsigned long long)H);
+            fflush(stdout);
+            _exit(0);
+        }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        if (WIFSIGNALED(st)) { printf("%s MUERTO%d\n", T[k].n, WTERMSIG(st)); fflush(stdout); }
     }
     printf("DIFFTEST-END\n");
     return 0;

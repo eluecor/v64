@@ -2759,6 +2759,11 @@ pub unsafe fn trigger_pagefault(
     }
     profiler::stat_increment(stat::PAGE_FAULT);
     *cr.offset(2) = addr;
+    // En Long Mode el kernel lee CR2 de TLB64_CR2 (64 bits): mantenerlo coherente.
+    #[cfg(feature = "x86_64")]
+    if is_long_mode_active() && !is_64bit_mode() {
+        crate::paging::mmu64::TLB64_CR2 = addr as u32 as u64;
+    }
     // invalidate tlb entry
     let page = ((addr as u32) >> 12) as i32;
     clear_tlb_code(page);
@@ -3522,8 +3527,9 @@ unsafe fn run_legacy_fallback_in_64bit_mode() {
         }
         crate::cpu::x86_64::FALLBACK_OSIZE16 = has66;
     }
-    if DEBUG {
-        // Registrar una vez cada opcode (y 0F xx) que cae a la via clasica en modo 64.
+    {
+        // Registrar una vez cada opcode (y 0F xx) que cae a la via clasica en modo 64
+        // (tambien en release: estas instrucciones pueden calcular mal direcciones).
         static mut SEEN: [u64; 16] = [0; 16];
         let rip = crate::cpu::x86_64::CPU64.rip;
         let rd = |va: u64| match crate::paging::mmu64::translate_address64(va, false, false, false, false, false) {
@@ -3550,7 +3556,7 @@ unsafe fn run_legacy_fallback_in_64bit_mode() {
             for (j, x) in b.iter_mut().enumerate() {
                 *x = rd(rip + j as u64) & 0xFF;
             }
-            dbg_log!(
+            console_log!(
                 "64-bit via clasica: opcode {}{}{:#04x} (rip={:#x}) bytes={:02x?}",
                 if key & 512 != 0 { "66 " } else { "" },
                 if key & 256 != 0 { "0F " } else { "" },

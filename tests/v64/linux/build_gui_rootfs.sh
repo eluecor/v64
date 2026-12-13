@@ -30,7 +30,11 @@ copy() {  # copia un fichero en su ruta canonica (directorio resuelto), conserva
         local d; d=$(readlink -f "$(dirname "$f")")
         mkdir -p "$R$d"
         [ -e "$R$d/$(basename "$f")" ] || cp -a "$f" "$R$d/"
-        if [ -L "$f" ]; then copy "$(readlink -f "$f")"; fi
+        if [ -L "$f" ]; then  # seguir la cadena de enlaces paso a paso (enlaces intermedios incluidos)
+            local t; t=$(readlink "$f")
+            case "$t" in /*) ;; *) t="$(dirname "$f")/$t" ;; esac
+            copy "$t"
+        fi
     done
 }
 copy_libs() {  # copia las bibliotecas compartidas de los ficheros ELF indicados
@@ -47,7 +51,8 @@ copy /lib64/ld-linux-x86-64.so.2
 MODS=$(find /usr/lib/xorg/modules -name '*.so')
 copy $MODS
 copy_libs $MODS
-cp -a /usr/share/X11 "$R/usr/share/" 2>/dev/null || true
+mkdir -p "$R/usr/share"
+cp -a /usr/share/X11 "$R/usr/share/"
 mkdir -p "$R/usr/share/fonts/X11"
 cp -a /usr/share/fonts/X11/misc "$R/usr/share/fonts/X11/"
 copy /etc/X11/twm/system.twmrc /usr/share/X11/twm/system.twmrc
