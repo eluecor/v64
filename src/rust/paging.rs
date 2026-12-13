@@ -518,7 +518,10 @@ pub mod mmu64 {
             if allow_user {
                 perms |= TLB64_USER_OK;
             }
-            if allow_write && (for_writing || !is_mmio) {
+            // Solo se concede escritura en la TLB si la PTE ya tiene el bit Dirty (o si este
+            // acceso es una escritura, que lo acaba de marcar). Si no, una escritura posterior
+            // no pasaria por el recorrido de tablas y el bit Dirty nunca se activaria.
+            if allow_write && (for_writing || (!is_mmio && leaf_pte & PAGE_TABLE_DIRTY_MASK as u64 != 0)) {
                 perms |= TLB64_WRITE_OK;
             }
             if !(no_exec && nxe) && !(smep && allow_user) {

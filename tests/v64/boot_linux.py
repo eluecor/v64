@@ -109,6 +109,10 @@ with sync_playwright() as p:
                 typed = True
         if seen_at and time.time() - seen_at > a.after:
             break
+        if "end Kernel panic" in s:
+            pg.wait_for_timeout(2000)
+            logf.write(f"{time.time()-t0:7.1f} [harness] kernel panic: fin de la prueba\n")
+            break
         if "Run /init" in s and getattr(a, "_init_mark", None) is None:
             try:
                 a._init_mark = pg.evaluate("window.__log.length")

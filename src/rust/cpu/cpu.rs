@@ -881,6 +881,49 @@ unsafe fn trace64_record(fallback: bool) {
     }
 }
 
+/// Punto de vigilancia de depuracion (config::DEBUG_WATCH_VADDR): tras cada instruccion
+/// en modo usuario, registra cualquier cambio del valor de 64 bits en esa direccion.
+#[cfg(feature = "x86_64")]
+static mut WATCH_LAST: Option<u64> = None;
+
+#[cfg(feature = "x86_64")]
+#[inline(always)]
+unsafe fn watch64_check(rip_before: u64) {
+    if !DEBUG || *cpl != 3 {
+        return;
+    }
+    if rip_before >= crate::config::DEBUG_TRACE_RIP_START && rip_before < crate::config::DEBUG_TRACE_RIP_END {
+        let c = &crate::cpu::x86_64::CPU64;
+        dbg_log!(
+            "TRAZA rip={:#x} -> {:#x} rsi={:#x} rdi={:#x} rdx={:#x} fs_base={:#x} ymm0={:08x?}{:08x?} ymm1={:08x?}{:08x?}",
+            rip_before, c.rip, c.reg64[6], c.reg64[7], c.reg64[2], c.fs_base,
+            c.reg_xmm[0].u32, c.reg_ymm_hi[0].u32, c.reg_xmm[1].u32, c.reg_ymm_hi[1].u32
+        );
+    }
+    if crate::config::DEBUG_WATCH_VADDR == 0 {
+        return;
+    }
+    let va = crate::config::DEBUG_WATCH_VADDR;
+    let v = match crate::paging::mmu64::translate_address64(va, false, true, false, false, false) {
+        Ok(pa) => Some(memory::read64s(pa) as u64),
+        Err(()) => None,
+    };
+    if v != WATCH_LAST {
+        let mut b = [0u8; 10];
+        for (j, x) in b.iter_mut().enumerate() {
+            *x = match crate::paging::mmu64::translate_address64(rip_before + j as u64, false, true, false, false, false) {
+                Ok(pa) => memory::read8(pa) as u8,
+                Err(()) => 0xEE,
+            };
+        }
+        dbg_log!(
+            "WATCH {:#x}: {:x?} -> {:x?} tras rip={:#x} bytes={:02x?}",
+            va, WATCH_LAST, v, rip_before, b
+        );
+        WATCH_LAST = v;
+    }
+}
+
 #[cfg(feature = "x86_64")]
 pub unsafe fn trace64_dump() {
     if !DEBUG || TRACE64_POS == 0 {
@@ -3514,6 +3557,9 @@ pub unsafe fn cycle_internal() {
             TRACE64[i] = (__rip_before, __rsp_before, fb);
             TRACE64_POS = TRACE64_POS.wrapping_add(1);
         }
+        if DEBUG && !matches!(__r, Ok(false)) {
+            watch64_check(__rip_before);
+        }
         match __r {
             Ok(true) => {
                 *instruction_counter = (*instruction_counter).wrapping_add(1);
@@ -3888,6 +3934,9 @@ pub unsafe fn do_many_cycles_native() {
                 let i = TRACE64_POS % 64;
                 TRACE64[i] = (cur_rip, __rsp_before, matches!(__r, Ok(false)));
                 TRACE64_POS = TRACE64_POS.wrapping_add(1);
+            }
+            if DEBUG && !matches!(__r, Ok(false)) {
+                watch64_check(cur_rip);
             }
             match __r {
                 Ok(true) => {
