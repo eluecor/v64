@@ -25,11 +25,13 @@ ap.add_argument("--log-out", default="/tmp/v64_console.txt")
 ap.add_argument("--shot", default="/tmp/v64_shot.png")
 ap.add_argument("--type", default=None, help="texto a escribir por el puerto serie tras el marcador")
 ap.add_argument("--after", type=float, default=5, help="segundos a esperar tras el marcador")
+ap.add_argument("--kbd", default=None, help="texto a teclear con el teclado emulado")
+ap.add_argument("--kbd-after", type=float, default=60, help="segundos tras los que se teclea --kbd")
 ap.add_argument("--frames", default=None, help="carpeta para capturas periodicas de la pantalla")
 ap.add_argument("--every", type=float, default=10, help="segundos entre capturas")
 a = ap.parse_args()
 
-NOISE = re.compile(r"\[(PCI |IO  |RTC |DMA |PIT |VGA |PS2 )\]|cpuid: unimplemented")
+NOISE = re.compile(r"\[(PCI |IO  |RTC |DMA |PIT |VGA )\]|cpuid: unimplemented")
 
 page_js = r"""
 async ([wasm, bz, rd, cmdline, extra]) => {
@@ -102,6 +104,9 @@ with sync_playwright() as p:
         open(a.serial_out, "w").write(s)
         if len(s) != last_len:
             last_len, last_change = len(s), time.time()
+        if a.kbd and not getattr(a, "_kbd_done", False) and time.time() - t0 > a.kbd_after:
+            pg.evaluate("t => window.__emu.keyboard_send_text(t)", a.kbd + "\n")
+            a._kbd_done = True
         if seen_at is None and a.marker in s:
             seen_at = time.time()
             if a.type:

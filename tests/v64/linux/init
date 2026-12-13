@@ -2,6 +2,7 @@
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sys /sys
 /bin/busybox mount -t devtmpfs dev /dev 2>/dev/null
+/bin/busybox mkdir -p /usr/bin /usr/sbin
 /bin/busybox --install -s
 echo
 echo "=============================================="
