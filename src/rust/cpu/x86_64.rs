@@ -7503,7 +7503,8 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
             lahf64();
             Ok(true)
         },
-        0xB8..=0xBF if rex.w && !op_size_66 => {
+        0xB8..=0xBF if rex.w => {
+            // REX.W tiene prioridad sobre 0x66 (Intel SDM vol. 2, 2.2.1.2)
             // MOV r64, imm64
             let reg = rex.extend_rm((opcode - 0xB8) as u32);
             let imm = fetch_u64_rip()?;
@@ -12332,6 +12333,13 @@ pub unsafe fn call_interrupt_vector64(
     is_software_int: bool,
     error_code: Option<u64>,
 ) -> OrPageFault<()> {
+    if crate::config::DEBUG_INT64_TRACE && !is_software_int {
+        dbg_log!(
+            "int64 vec={:#x} err={:?} rip={:#x} fault_rip={:#x} cr2={:#x} rsp={:#x}",
+            interrupt_nr, error_code, CPU64.rip, CPU64.fault_rip,
+            crate::paging::mmu64::TLB64_CR2, CPU64.reg64[4]
+        );
+    }
     let idt_entry_addr = CPU64.idtr_base.wrapping_add((interrupt_nr as u64) << 4);
     let low = read_u64_vaddr(idt_entry_addr)?;
     let high = read_u64_vaddr(idt_entry_addr.wrapping_add(8))?;
