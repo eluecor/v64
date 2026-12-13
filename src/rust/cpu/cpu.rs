@@ -3551,7 +3551,7 @@ unsafe fn run_legacy_fallback_in_64bit_mode() {
         // (tambien en release: estas instrucciones pueden calcular mal direcciones).
         static mut SEEN: [u64; 16] = [0; 16];
         let rip = crate::cpu::x86_64::CPU64.rip;
-        let rd = |va: u64| match crate::paging::mmu64::translate_address64(va, false, false, false, false, false) {
+        let rd = |va: u64| match crate::paging::mmu64::translate_address64(va, false, *cpl == 3, false, false, false) {
             Ok(pa) => memory::read8(pa) as usize,
             Err(()) => 0xFFFF,
         };

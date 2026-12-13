@@ -527,8 +527,8 @@ pub unsafe fn cmpxchg16b64(vaddr: u64, user: bool) -> OrPageFault<bool> {
     if mem_lo == CPU64.read_reg64(RAX) && mem_hi == CPU64.read_reg64(RDX) {
         let new_lo = CPU64.read_reg64(crate::regs::RBX);
         let new_hi = CPU64.read_reg64(RCX);
-        memory::write64_no_mmap_or_dirty_check(phys_lo, new_lo);
-        memory::write64_no_mmap_or_dirty_check(phys_hi, new_hi);
+        mem64_write64(phys_lo, new_lo);
+        mem64_write64(phys_hi, new_hi);
         CPU64.rflags |= 1 << 6; // ZF = 1
         Ok(true)
     }
@@ -550,7 +550,7 @@ pub unsafe fn fxsave64(vaddr: u64, user: bool) -> OrPageFault<()> {
     }
     let write_u64 = |off: u64, val: u64| -> OrPageFault<()> {
         let phys = translate_address_vaddr(vaddr.wrapping_add(off), true, user, false, true, false)?;
-        memory::write64_no_mmap_or_dirty_check(phys, val);
+        mem64_write64(phys, val);
         Ok(())
     };
 
@@ -709,7 +709,7 @@ unsafe fn push64_user(val: u64) -> OrPageFault<()> {
     let new_rsp = CPU64.read_reg64(RSP).wrapping_sub(8);
     if (new_rsp & 0xFFF) <= 0xFF8 {
         let phys = stack_phys_fast(new_rsp, true)?;
-        memory::write64_no_mmap_or_dirty_check(phys, val);
+        mem64_write64(phys, val);
     }
     else {
         write_u64_vaddr_with_user(new_rsp, val, *cpl == 3)?;
@@ -1472,7 +1472,7 @@ unsafe fn read_u128_vaddr(addr: u64, user: bool) -> OrPageFault<reg128> {
 unsafe fn write_u128_vaddr(addr: u64, v: reg128, user: bool) -> OrPageFault<()> {
     if (addr & 0xFFF) <= 0xFF0 {
         let p = translate_address_vaddr(addr, true, user, false, true, false)?;
-        memory::write128_no_mmap_or_dirty_check(p, v);
+        mem64_write128(p, v);
     }
     else {
         translate_address_vaddr(addr, true, user, false, true, false)?;
@@ -2123,7 +2123,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                             if k_idx == 0 {
                                 for l in 0..n128 {
                                     let p = translate_address_vaddr(addr.wrapping_add((l as u64) * 16), true, user, false, true, false)?;
-                                    memory::write128_no_mmap_or_dirty_check(p, s[l]);
+                                    mem64_write128(p, s[l]);
                                 }
                             }
                             else if evex_w {
@@ -2568,7 +2568,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                     else {
                         let addr = mem_addr;
                         let p = translate_address_vaddr(addr, true, user, false, true, false)?;
-                        memory::write128_no_mmap_or_dirty_check(p, lane);
+                        mem64_write128(p, lane);
                     }
                     Ok(true)
                 },
@@ -5014,7 +5014,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                     else {
                         let addr = mem_addr;
                         let phys = translate_address_vaddr(addr, true, *cpl == 3, false, true, false)?;
-                        memory::write128_no_mmap_or_dirty_check(phys, lane);
+                        mem64_write128(phys, lane);
                     }
                     Ok(true)
                 },
@@ -5244,7 +5244,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                         let user = *cpl == 3;
                         if vex_l {
                             let p0 = translate_address_vaddr(addr, true, user, false, true, false)?;
-                            memory::write128_no_mmap_or_dirty_check(p0, bytes_to_reg128(out));
+                            mem64_write128(p0, bytes_to_reg128(out));
                         }
                         else {
                             let q = u64::from_le_bytes(out[0..8].try_into().unwrap());
@@ -7218,8 +7218,8 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
             }
             Ok(true)
         },
-        0x8D if !op_size_66 => {
-            // LEA r64/r32, m
+        0x8D => {
+            // LEA r64/r32/r16, m (REX.W manda sobre 0x66: secuencia TLS "data16 lea rdi, x@tlsgd(%rip)")
             let modrm = fetch_u8_rip()?;
             if (modrm >> 6) == 3 {
                 crate::cpu::cpu::trigger_ud();
@@ -7229,6 +7229,9 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
             let addr = resolve_modrm64_with_op(modrm, rex, addr_size_67, None)?;
             if rex.w {
                 CPU64.write_reg64(dst, addr);
+            }
+            else if op_size_66 {
+                CPU64.write_reg16(dst, addr as u16);
             }
             else {
                 CPU64.write_reg32(dst, addr as u32);
@@ -7468,7 +7471,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                 if rex.w {
                     let mem_val = memory::read64s(phys) as u64;
                     let reg_val = CPU64.read_reg64(reg);
-                    memory::write64_no_mmap_or_dirty_check(phys, reg_val);
+                    mem64_write64(phys, reg_val);
                     CPU64.write_reg64(reg, mem_val);
                 }
                 else {
@@ -7596,6 +7599,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                             },
                         };
                         if !memory::in_mapped_range(p_dst & !0xFFF) {
+                            crate::jit::jit_dirty_page(crate::page::Page::page_of(p_dst));
                             if is_stos {
                                 let byte_len = (chunk * elem_size) as usize;
                                 if elem_size == 1 {
@@ -7628,7 +7632,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                                 }
                                 else {
                                     for i in 0..chunk {
-                                        memory::write64_no_mmap_or_dirty_check(
+                                        mem64_write64(
                                             p_dst + (i as u32) * 8,
                                             rax_val,
                                         );
@@ -9005,7 +9009,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                                     true,
                                     false,
                                 )?;
-                                memory::write64_no_mmap_or_dirty_check(p_base, base);
+                                mem64_write64(p_base, base);
                             }
                             else if *cpl != 0 {
                                 trigger_gp(0);
@@ -9297,7 +9301,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                             false,
                         )?;
                         if is_store {
-                            memory::write128_no_mmap_or_dirty_check(
+                            mem64_write128(
                                 phys,
                                 CPU64.reg_xmm[reg as usize],
                             );
@@ -9483,7 +9487,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                         return Ok(true);
                     }
                     let phys = translate_address_vaddr(addr, true, *cpl == 3, false, true, false)?;
-                    memory::write128_no_mmap_or_dirty_check(phys, CPU64.reg_xmm[src]);
+                    mem64_write128(phys, CPU64.reg_xmm[src]);
                     Ok(true)
                 },
                 0x5A if !rep_f2 && !rep_f3 => {
@@ -12386,7 +12390,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                         alu_op_val(7, acc, cur, rex.w);
                         if acc == cur {
                             if rex.w {
-                                memory::write64_no_mmap_or_dirty_check(phys, new_v);
+                                mem64_write64(phys, new_v);
                             }
                             else {
                                 memory::write32(phys, new_v as i32);
@@ -13360,7 +13364,7 @@ unsafe fn read_u64_vaddr_with_user(vaddr: u64, user: bool) -> OrPageFault<u64> {
 unsafe fn write_u64_vaddr_with_user(vaddr: u64, val: u64, user: bool) -> OrPageFault<()> {
     if (vaddr & 0xFFF) <= 0xFF8 {
         let phys = data_phys_fast(vaddr, true, user)?;
-        memory::write64_no_mmap_or_dirty_check(phys, val);
+        mem64_write64(phys, val);
     }
     else {
         for i in 0..8u64 {
@@ -13925,7 +13929,7 @@ pub unsafe extern "C" fn safe_write64_tlb_slow_jit(
     };
     if (vaddr & 0xFFF) <= 0x1000 - 8 && !memory::in_mapped_range(phys0) {
         crate::jit::jit_dirty_page(crate::page::Page::page_of(phys0));
-        memory::write64_no_mmap_or_dirty_check(phys0, value);
+        mem64_write64(phys0, value);
         return 0;
     }
     for i in 0..8u64 {
@@ -13975,4 +13979,29 @@ pub unsafe extern "C" fn jit64_eval_cc(cc: u32) -> i32 {
         _ => !zf && (sf == of),
     };
     if cond { 1 } else { 0 }
+}
+
+
+/// Escritura fisica de 64 bits desde la ruta de 64 bits: respeta MMIO (framebuffer, APIC...)
+/// y marca paginas con codigo JIT como sucias.
+#[inline(always)]
+pub unsafe fn mem64_write64(addr: u32, value: u64) {
+    if memory::in_mapped_range(addr) {
+        memory::mmap_write64(addr, value);
+    }
+    else {
+        crate::jit::jit_dirty_page(crate::page::Page::page_of(addr));
+        memory::write64_no_mmap_or_dirty_check(addr, value);
+    }
+}
+
+#[inline(always)]
+pub unsafe fn mem64_write128(addr: u32, value: reg128) {
+    if memory::in_mapped_range(addr) {
+        memory::mmap_write128(addr, value.u64[0], value.u64[1]);
+    }
+    else {
+        crate::jit::jit_dirty_page(crate::page::Page::page_of(addr));
+        memory::write128_no_mmap_or_dirty_check(addr, value);
+    }
 }

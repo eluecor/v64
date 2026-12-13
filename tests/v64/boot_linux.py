@@ -73,6 +73,7 @@ t0 = time.time()
 with sync_playwright() as p:
     b = p.chromium.launch(executable_path="/usr/bin/google-chrome")
     pg = b.new_page(viewport={"width": 900, "height": 600})
+    pg.on("crash", lambda *_: print("PAGE CRASH (renderer murio)", flush=True))
     logf = open(a.log_out, "w")
     def on_console(m):
         if not NOISE.search(m.text):
