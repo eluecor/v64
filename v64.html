@@ -432,7 +432,7 @@
     <div class="screen-wrap" id="screen_wrap">
       <div id="empty_hint" class="empty-hint">
         <strong>Selecciona una ISO o disco duro y pulsa Iniciar</strong>
-        <span>Se cargará `build/v86-debug.wasm` con el perfil de 64 bits seleccionado.</span>
+        <span>Se cargará el núcleo x86-64 <code>build/v86_64.wasm</code> (añade <code>?debug</code> a la URL para usar <code>build/v86_64-debug.wasm</code>).</span>
       </div>
       <div id="screen_container">
         <div></div>
@@ -494,7 +494,8 @@ $("btn_start").addEventListener("click", () => {
   if(emulator) return;
 
   const opts = {
-    wasm_path: "build/v86-debug.wasm",
+    // Nucleo x86-64 (cargo --features x86_64). ?debug carga la version con dbg_log/asserts.
+    wasm_path: new URLSearchParams(location.search).has("debug") ? "build/v86_64-debug.wasm" : "build/v86_64.wasm",
     screen_container: $("screen_container"),
     memory_size: (parseInt($("opt_ram").value, 10) || 512) * 1024 * 1024,
     vga_memory_size: (parseInt($("opt_vram").value, 10) || 16) * 1024 * 1024,

@@ -12,6 +12,9 @@ images/
 *.wasm
 *.o
 *.bin
+# BIOS necesarias para v64.html (SeaBIOS + VGA BIOS, LGPL; ver bios/COPYING.LESSER)
+!bios/seabios.bin
+!bios/vgabios.bin
 *.img
 *.fixture
 *.fuse_hidden*
