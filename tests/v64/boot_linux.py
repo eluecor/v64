@@ -67,6 +67,9 @@ async ([wasm, bz, rd, cmdline, extra]) => {
   const emu = new V86(opts);
   emu.add_listener('serial0-output-byte', b => { window.__serial += String.fromCharCode(b); });
   window.__emu = emu;
+  if (extra && extra.jit64_verify) {
+    emu.add_listener('emulator-ready', () => emu.v86.cpu.wm.exports.jit64_set_verify(1));
+  }
 }
 """
 

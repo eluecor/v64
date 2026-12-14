@@ -3956,9 +3956,103 @@ unsafe fn cycle_64bit_fallback() {
     };
     *eip_phys = (phys_rip ^ prev_eip as u32) as i32;
     *last_virt_eip = prev_eip & !0xFFF;
+    IN_64BIT_FALLBACK = true;
     run_legacy_fallback_in_64bit_mode();
+    IN_64BIT_FALLBACK = false;
     *instruction_counter = (*instruction_counter).wrapping_add(1);
     crate::cpu::x86_64::sync_legacy_step_to_x64(prev_eip, &prev_reg32);
+}
+
+#[cfg(feature = "x86_64")]
+#[derive(Clone, Copy)]
+struct Snap64 {
+    reg: [u64; 16],
+    rip: u64,
+    rflags: u64,
+    xmm: [reg128; 16],
+    ymm_hi: [reg128; 16],
+}
+
+#[cfg(feature = "x86_64")]
+unsafe fn snap64() -> Snap64 {
+    let c = &mut crate::cpu::x86_64::CPU64;
+    let fl = c.lazy_flags.materialize_into_rflags(c.rflags);
+    Snap64 { reg: c.reg64, rip: c.rip, rflags: fl, xmm: c.reg_xmm, ymm_hi: c.reg_ymm_hi }
+}
+
+#[cfg(feature = "x86_64")]
+unsafe fn restore64(s: &Snap64) {
+    let c = &mut crate::cpu::x86_64::CPU64;
+    c.reg64 = s.reg;
+    c.rip = s.rip;
+    c.rflags = s.rflags;
+    c.lazy_flags.set_materialized(s.rflags);
+    c.reg_xmm = s.xmm;
+    c.reg_ymm_hi = s.ymm_hi;
+    crate::cpu::x86_64::invalidate_rip_cache();
+}
+
+/// Ejecuta el bloque JIT64, luego repite las mismas instrucciones con el interprete desde el
+/// estado inicial y compara. Se queda con el resultado del interprete.
+#[cfg(feature = "x86_64")]
+unsafe fn jit64_verify_dispatch(cur_rip: u64, is_user: bool) -> bool {
+    static mut REPORTED: u32 = 0;
+    let pre = snap64();
+    let ic0 = *instruction_counter;
+    if !crate::jit::jit64_try_dispatch(cur_rip, is_user) {
+        return false;
+    }
+    let idx = crate::jit::JIT64_LAST_INDEX as usize;
+    let count = crate::jit::JIT64_BLOCK_COUNT[idx];
+    let post_jit = snap64();
+    let ic_jit = *instruction_counter;
+    restore64(&pre);
+    let mut steps = 0;
+    while steps < count + 2 {
+        if crate::cpu::x86_64::CPU64.rip == post_jit.rip && steps > 0 {
+            break;
+        }
+        match crate::cpu::x86_64::step64_exclusive_opcode() {
+            Ok(true) => {},
+            Ok(false) => cycle_64bit_fallback(),
+            Err(()) => break,
+        }
+        steps += 1;
+    }
+    *instruction_counter = ic0.wrapping_add(steps);
+    let post_int = snap64();
+    let mut diff = String::new();
+    use std::fmt::Write;
+    if post_int.rip != post_jit.rip {
+        let _ = write!(diff, " rip int={:#x} jit={:#x}", post_int.rip, post_jit.rip);
+    }
+    for r in 0..16 {
+        if post_int.reg[r] != post_jit.reg[r] {
+            let _ = write!(diff, " r{}: int={:#x} jit={:#x}", r, post_int.reg[r], post_jit.reg[r]);
+        }
+    }
+    if (post_int.rflags ^ post_jit.rflags) & 0x8D5 != 0 {
+        let _ = write!(diff, " flags int={:#x} jit={:#x}", post_int.rflags & 0x8D5, post_jit.rflags & 0x8D5);
+    }
+    for r in 0..16 {
+        if post_int.xmm[r].u64 != post_jit.xmm[r].u64 {
+            let _ = write!(diff, " xmm{}: int={:x?} jit={:x?}", r, post_int.xmm[r].u64, post_jit.xmm[r].u64);
+        }
+    }
+    if !diff.is_empty() && REPORTED < 60 {
+        REPORTED += 1;
+        let mut bytes = String::new();
+        if let Ok(p) = crate::paging::mmu64::translate_address64(cur_rip, false, is_user, false, false, false) {
+            for k in 0..24u32 {
+                let _ = write!(bytes, "{:02x} ", memory::read8(p + k));
+            }
+        }
+        console_log!(
+            "JIT64-VERIFY bloque rip={:#x} n={} pasos={} ic_jit={} pre_rflags={:#x}{} | bytes: {}",
+            cur_rip, count, steps, ic_jit.wrapping_sub(ic0), pre.rflags, diff, bytes
+        );
+    }
+    true
 }
 
 pub unsafe fn do_many_cycles_native() {
@@ -3967,16 +4061,39 @@ pub unsafe fn do_many_cycles_native() {
     let initial_instruction_counter = *instruction_counter;
     #[cfg(feature = "x86_64")]
     if is_64bit_mode() {
+        let mut irq_poll_counter: u32 = 0;
         while (*instruction_counter).wrapping_sub(initial_instruction_counter) < LOOP_COUNTER as u32
             && !*in_hlt
         {
+            // Entregar IRQ pendientes con frecuencia: si solo se hace entre lotes (tras
+            // run_hardware_timers), la IRQ0 del PIT siempre esta pendiente en ese momento y,
+            // por prioridad, las del PIC esclavo (disco IRQ14) nunca llegan a entregarse.
+            irq_poll_counter = irq_poll_counter.wrapping_add(1);
+            if irq_poll_counter & 0x1FF == 0 {
+                IRQ_CHECK_PENDING = true;
+            }
+            if IRQ_CHECK_PENDING {
+                IRQ_CHECK_PENDING = false;
+                if is_64bit_mode() {
+                    crate::cpu::x86_64::sync_x64_if_to_legacy_pub();
+                }
+                handle_irqs();
+                if *in_hlt {
+                    break;
+                }
+            }
             if !is_64bit_mode() {
                 cycle_internal();
                 continue;
             }
             let cur_rip = crate::cpu::x86_64::CPU64.rip;
             let is_user = *cpl == 3;
-            if crate::jit::jit64_try_dispatch(cur_rip, is_user) {
+            if crate::jit::JIT64_VERIFY {
+                if jit64_verify_dispatch(cur_rip, is_user) {
+                    continue;
+                }
+            }
+            else if crate::jit::jit64_try_dispatch(cur_rip, is_user) {
                 if DEBUG {
                     // Bloque JIT64 ejecutado: se marca con rsp = u64::MAX
                     let i = TRACE64_POS % 64;
@@ -5258,6 +5375,8 @@ pub unsafe fn handle_irqs_not_in_jit() {
 }
 
 unsafe fn pic_call_irq(interrupt_nr: u8) {
+    #[cfg(feature = "x86_64")]
+    if interrupt_nr & 7 >= 6 && interrupt_nr >= 0x28 { irq_ring_add(b'D', interrupt_nr); }
     *previous_ip = *instruction_pointer; // XXX: What if called after instruction (port IO)
     if *in_hlt {
         js::stop_idling();
@@ -5266,22 +5385,111 @@ unsafe fn pic_call_irq(interrupt_nr: u8) {
     call_interrupt_vector(interrupt_nr as i32, false, None);
 }
 
+/// En modo 64 bits una IRQ no puede entregarse en mitad de una instruccion (p. ej. dentro
+/// de un IN/OUT o de un REP INS, o durante la via clasica, cuya sincronizacion posterior
+/// sobrescribiria RIP/RSP y perderia la interrupcion). Se aplaza al limite de instruccion.
+#[cfg(feature = "x86_64")]
+pub static mut IRQ_CHECK_PENDING: bool = false;
+#[cfg(feature = "x86_64")]
+pub static mut IN_64BIT_FALLBACK: bool = false;
+
+/// Anillo de diagnostico de eventos de IRQ 14/15 (disco): (tipo, irq, rip, IF, estado PIC)
+#[cfg(feature = "x86_64")]
+pub static mut IRQ_RING: [(u8, u8, u64, u8, [u8; 8], u32); 256] = [(0, 0, 0, 0, [0; 8], 0); 256];
+#[cfg(feature = "x86_64")]
+pub static mut IRQ_RING_FROZEN: bool = false;
+#[cfg(feature = "x86_64")]
+pub static mut IRQ_RING_POS: usize = 0;
+
+#[cfg(feature = "x86_64")]
+pub unsafe fn irq_ring_add(kind: u8, irq: u8) {
+    if IRQ_RING_FROZEN { return; }
+    let i = IRQ_RING_POS % 256;
+    IRQ_RING[i] = (
+        kind,
+        irq,
+        crate::cpu::x86_64::CPU64.rip,
+        ((*flags & FLAG_INTERRUPT) != 0) as u8 | ((crate::cpu::x86_64::CPU64.rflags as i32 & FLAG_INTERRUPT != 0) as u8) << 1
+            | (crate::cpu::x86_64::CPU64.in_instruction as u8) << 2 | (*in_hlt as u8) << 3,
+        pic::debug_state(),
+        *instruction_counter,
+    );
+    IRQ_RING_POS += 1;
+}
+
+#[cfg(feature = "x86_64")]
+static mut IRQ_RING_TEXT: Vec<u8> = Vec::new();
+
+/// Devuelve un puntero a [len: u32][texto] con el contenido del anillo (para el arnes)
 #[no_mangle]
-unsafe fn device_raise_irq(i: u8) {
-    pic::set_irq(i);
-    if *acpi_enabled {
-        ioapic::set_irq(i);
+#[cfg(feature = "x86_64")]
+pub unsafe fn irq_ring_text() -> u32 {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "IRQ-RING total={}", IRQ_RING_POS);
+    for k in 0..256 {
+        let idx = (IRQ_RING_POS + k) % 256;
+        let (kind, irq, rip, fl, st, ic) = IRQ_RING[idx];
+        if kind == 0 { continue; }
+        let _ = writeln!(out,
+            "IRQ-EV {} irq={:#x} rip={:#x} IF(leg/64/ininst/hlt)={:04b} M[irr={:02x} isr={:02x} imr={:02x} val={:02x}] S[irr={:02x} isr={:02x} imr={:02x} val={:02x}] ic={}",
+            kind as char, irq, rip, fl, st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], ic
+        );
+    }
+    #[allow(static_mut_refs)]
+    {
+        IRQ_RING_TEXT.clear();
+        IRQ_RING_TEXT.extend_from_slice(&(out.len() as u32).to_le_bytes());
+        IRQ_RING_TEXT.extend_from_slice(out.as_bytes());
+        IRQ_RING_TEXT.as_ptr() as u32
+    }
+}
+
+#[no_mangle]
+#[cfg(feature = "x86_64")]
+pub unsafe fn irq_ring_dump() {
+    console_log!("IRQ-RING total={}", IRQ_RING_POS);
+    for k in 0..256 {
+        let idx = (IRQ_RING_POS + k) % 256;
+        let (kind, irq, rip, fl, st, ic) = IRQ_RING[idx];
+        if kind == 0 { continue; }
+        console_log!(
+            "IRQ-EV {} irq={} rip={:#x} IF(leg/64/ininst/hlt)={:04b} M[irr={:02x} isr={:02x} imr={:02x} val={:02x}] S[irr={:02x} isr={:02x} imr={:02x} val={:02x}] ic={}",
+            kind as char, irq, rip, fl, st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], ic
+        );
+    }
+}
+
+#[inline(always)]
+unsafe fn device_irq_changed() {
+    #[cfg(feature = "x86_64")]
+    if is_long_mode_active() && (crate::cpu::x86_64::CPU64.in_instruction || IN_64BIT_FALLBACK) {
+        IRQ_CHECK_PENDING = true;
+        return;
     }
     handle_irqs()
 }
 
 #[no_mangle]
+unsafe fn device_raise_irq(i: u8) {
+    #[cfg(feature = "x86_64")]
+    if i >= 14 { irq_ring_add(b'R', i); }
+    pic::set_irq(i);
+    if *acpi_enabled {
+        ioapic::set_irq(i);
+    }
+    device_irq_changed()
+}
+
+#[no_mangle]
 unsafe fn device_lower_irq(i: u8) {
+    #[cfg(feature = "x86_64")]
+    if i >= 14 { irq_ring_add(b'L', i); }
     pic::clear_irq(i);
     if *acpi_enabled {
         ioapic::clear_irq(i);
     }
-    handle_irqs()
+    device_irq_changed()
 }
 
 pub fn io_port_read8(port: i32) -> i32 {
@@ -5302,13 +5510,37 @@ pub fn io_port_read32(port: i32) -> i32 { unsafe { js::io_port_read32(port) } }
 
 pub fn io_port_write8(port: i32, value: i32) {
     unsafe {
+        #[cfg(feature = "x86_64")]
+        match port {
+            0x1F7 => irq_ring_add(b'C', value as u8),
+            0xC020 => irq_ring_add(b'B', value as u8),
+            0x3F6 => {
+                irq_ring_add(b'S', value as u8);
+                // el primer SRST en modo largo es el sondeo normal de libata; el segundo, la
+                // recuperacion de errores tras el timeout: congelar el anillo ahi
+                static mut SRST_LM: u32 = 0;
+                if value & 4 != 0 && is_long_mode_active() {
+                    SRST_LM += 1;
+                    if SRST_LM >= 2 { IRQ_RING_FROZEN = true; }
+                }
+            },
+            _ => {},
+        }
         match port {
             0x20 | 0x21 | 0xA0 | 0xA1 | 0x4D0 | 0x4D1 => {
                 match port {
                     0x20 => pic::port20_write(value as u8),
                     0x21 => pic::port21_write(value as u8),
-                    0xA0 => pic::portA0_write(value as u8),
-                    0xA1 => pic::portA1_write(value as u8),
+                    0xA0 => {
+                        pic::portA0_write(value as u8);
+                        #[cfg(feature = "x86_64")]
+                        irq_ring_add(b'E', value as u8);
+                    },
+                    0xA1 => {
+                        pic::portA1_write(value as u8);
+                        #[cfg(feature = "x86_64")]
+                        irq_ring_add(b'M', value as u8);
+                    },
                     0x4D0 => pic::port4D0_write(value as u8),
                     0x4D1 => pic::port4D1_write(value as u8),
                     _ => dbg_assert!(false),

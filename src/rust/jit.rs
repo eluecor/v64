@@ -97,6 +97,24 @@ pub fn jit64_lookup_cached(phys_addr: u32, is_user: bool) -> Option<u32> {
     get_jit64().lookup_block(page, offset, mode)
 }
 
+/// RIP virtual para el que se compilo cada bloque JIT64: el codigo generado incrusta RIP
+/// absolutos, asi que una misma pagina fisica mapeada en otra direccion virtual (otra
+/// instancia de una biblioteca, codigo reubicado) no puede reutilizar el bloque.
+#[cfg(feature = "x86_64")]
+pub static mut JIT64_BLOCK_COUNT: [u32; WASM_TABLE_SIZE as usize] = [0; WASM_TABLE_SIZE as usize];
+/// Modo verificacion: cada bloque JIT64 se compara con el interprete (lento; solo depuracion)
+#[cfg(feature = "x86_64")]
+pub static mut JIT64_VERIFY: bool = false;
+#[cfg(feature = "x86_64")]
+pub static mut JIT64_LAST_INDEX: u32 = 0;
+
+#[no_mangle]
+#[cfg(feature = "x86_64")]
+pub unsafe fn jit64_set_verify(on: bool) { JIT64_VERIFY = on; }
+
+#[cfg(feature = "x86_64")]
+pub static mut JIT64_BLOCK_RIP: [u64; WASM_TABLE_SIZE as usize] = [u64::MAX; WASM_TABLE_SIZE as usize];
+
 #[cfg(feature = "x86_64")]
 pub unsafe fn jit64_try_dispatch(rip: u64, is_user: bool) -> bool {
     if JIT_DISABLED {
@@ -109,6 +127,10 @@ pub unsafe fn jit64_try_dispatch(rip: u64, is_user: bool) -> bool {
         Err(()) => return false,
     };
     if let Some(wasm_table_index) = jit64_lookup_cached(phys_addr, is_user) {
+        if JIT64_BLOCK_RIP[wasm_table_index as usize] != rip {
+            return false;
+        }
+        JIT64_LAST_INDEX = wasm_table_index;
         cpu::wasm::call_indirect1(
             wasm_table_index as i32 + cpu::WASM_TABLE_OFFSET as i32,
             0,
@@ -153,6 +175,8 @@ pub unsafe fn jit64_record_hotness(rip: u64, is_user: bool) {
     }
     JIT_COMPILATIONS_THIS_TICK += 1;
     let wasm_table_index = ctx.wasm_table_index_free_list.pop().unwrap();
+    JIT64_BLOCK_RIP[wasm_table_index.to_u16() as usize] = rip;
+    JIT64_BLOCK_COUNT[wasm_table_index.to_u16() as usize] = count;
     let state_flags = CachedStateFlags::of_u32((1 << 4) | if is_user { 1 << 2 } else { 0 });
     let mut page_info = HashMap::new();
     page_info.insert(
@@ -1265,9 +1289,21 @@ pub fn codegen_finalize_finished(
         }
     }
 
+    // Los bloques JIT64 son uno por punto de entrada y siguen registrados en la cache de
+    // modo de 64 bits aunque la pagina tenga ya otro modulo principal: no se pueden liberar
+    // aqui (se liberan, como indices ocultos, cuando la pagina se ensucia).
     let unused: Vec<&WasmTableIndex> = check_for_unused_wasm_table_index
         .iter()
         .filter(|&&i| ctx.pages.values().all(|page| page.wasm_table_index != i))
+        .filter(|&&i| {
+            #[cfg(feature = "x86_64")]
+            unsafe {
+                if JIT64_BLOCK_RIP[i.to_u16() as usize] != u64::MAX {
+                    return false;
+                }
+            }
+            true
+        })
         .collect();
 
     for &index in unused {
@@ -2312,6 +2348,10 @@ fn free_wasm_table_index(ctx: &mut JitState, wasm_table_index: WasmTableIndex) {
     #[cfg(debug_assertions)]
     ctx.wasm_table_index_to_page.remove(&wasm_table_index);
 
+    #[cfg(feature = "x86_64")]
+    unsafe {
+        JIT64_BLOCK_RIP[wasm_table_index.to_u16() as usize] = u64::MAX;
+    }
     ctx.wasm_table_index_free_list.push(wasm_table_index);
 
     // It is not strictly necessary to clear the function, but it will fail more predictably if we

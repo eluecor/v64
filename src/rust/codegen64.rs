@@ -45,19 +45,18 @@ impl LazyRegLocals64 {
     /// Writes a 64-bit value from the top of the Wasm stack into `reg64[idx]`.
     pub unsafe fn set_i64(&mut self, builder: &mut WasmBuilder, idx: u32) {
         let i = (idx & 0xF) as usize;
-        let local = if let Some(ref l) = self.locals[i] {
-            l.unsafe_clone()
+        // Nota: el local pertenece a self.locals hasta flush_and_free; liberarlo aqui (como
+        // se hacia antes) devolvia su indice al conjunto libre y el siguiente temporal lo
+        // reutilizaba, mezclando el valor del registro con el temporal (p. ej. LEA rsi,[rcx+1]).
+        if let Some(ref l) = self.locals[i] {
+            let local = l.unsafe_clone();
+            builder.set_local_i64(&local);
+            std::mem::forget(local);
         }
         else {
             let l = builder.set_new_local_i64();
-            let ret = l.unsafe_clone();
             self.locals[i] = Some(l);
-            self.dirty[i] = true;
-            builder.free_local_i64(ret);
-            return;
-        };
-        builder.set_local_i64(&local);
-        builder.free_local_i64(local);
+        }
         self.dirty[i] = true;
     }
 
@@ -1127,6 +1126,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 builder.and_i64();
                 let cnt_loc = builder.set_new_local_i64();
                 builder.get_local_i64(&cnt_loc);
+                builder.wrap_i64_to_i32(); // la condicion de `if` en Wasm es i32
                 builder.if_i64();
                 builder.const_i32((&CPU64.lazy_flags.op1 as *const u64) as i32);
                 builder.get_local_i64(&dst_loc);

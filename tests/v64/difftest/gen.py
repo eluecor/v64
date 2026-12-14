@@ -520,7 +520,7 @@ tests.append(("mmx_movq_store_loop", """
 tests.append(("lea_data16_rexw", """
     for (int i = 0; i < 20; i++) { uint64_t r = rnd(), q = rnd();
         __asm__ volatile(".byte 0x66, 0x48, 0x8d, 0x05; .long 0x100; .byte 0x66, 0x8d, 0x0c, 0x08" : "+a"(r), "+c"(q));
-        mix(r - (uint64_t)&main); mix(q); }"""))
+        mix(r); mix(q); }"""))
 
 # Cargas/almacenamientos que cruzan pagina
 for name, ins, n in (("movdqu_cross_load", "movdqu (%1), %%xmm0; movdqu %%xmm0, %0", 16),

@@ -8649,6 +8649,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                     }
                     if op2 == 0x34 {
                         CPU64.rflags &= !(crate::cpu::cpu::FLAG_INTERRUPT as u64);
+                        sync_x64_if_to_legacy();
                         *crate::cpu::global_pointers::cpl = 0;
                         *sreg.offset(crate::cpu::cpu::CS as isize) = cs_base;
                         *sreg.offset(crate::cpu::cpu::SS as isize) = cs_base.wrapping_add(8);
@@ -13758,6 +13759,8 @@ pub unsafe fn iretq64() -> OrPageFault<()> {
     }
     Ok(())
 }
+
+pub unsafe fn sync_x64_if_to_legacy_pub() { sync_x64_if_to_legacy() }
 
 #[inline(always)]
 unsafe fn sync_x64_if_to_legacy() {

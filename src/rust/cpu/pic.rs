@@ -93,6 +93,12 @@ static PIC: Mutex<Pic> = Mutex::new(Pic {
 
 fn get_pic() -> MutexGuard<'static, Pic> { PIC.try_lock().unwrap() }
 
+/// Estado compacto para diagnostico: (irr, isr, imr, irq_value) de maestro y esclavo
+pub fn debug_state() -> [u8; 8] {
+    let p = get_pic();
+    [p.master.irr, p.master.isr, p.master.irq_mask, p.master.irq_value, p.slave.irr, p.slave.isr, p.slave.irq_mask, p.slave.irq_value]
+}
+
 // called from javascript for saving/restoring state
 #[no_mangle]
 pub fn get_pic_addr_master() -> u32 { &raw mut get_pic().master as u32 }
