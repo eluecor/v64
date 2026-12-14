@@ -5573,7 +5573,7 @@ pub unsafe fn dbg_cpu_text() -> u32 {
         for k in 0..8u32 { let _ = write!(out, " {:02x}", memory::read8(p + k)); }
     }
     let st = crate::jit::JIT64_STATS;
-    let _ = write!(out, " jit64[bloques={} compil={} rip_mal={} instr_bloques={} lect_lentas={} escr_lentas={} eval_cc={} interp={}]", st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]);
+    let _ = write!(out, " jit64[bloques={} compil={} rip_mal={} instr_bloques={} lect_lentas={} escr_lentas={} eval_cc={} interp={}] lentas_por={:?}", st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], crate::cpu::x86_64::JIT64_SLOWWHY);
     let _ = write!(out, " regs:");
     for r in 0..16 { let _ = write!(out, " {:x}", crate::cpu::x86_64::CPU64.reg64[r]); }
     #[allow(static_mut_refs)]

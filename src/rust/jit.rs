@@ -151,18 +151,64 @@ unsafe fn jit64_rip_phys(rip: u64, is_user: bool) -> Option<u32> {
 }
 
 #[cfg(feature = "x86_64")]
+/// Cache de despacho por RIP virtual (directa): evita traducir RIP, mirar el mapa de bits
+/// de paginas y buscar en la tabla hash fisica en cada bloque. Una entrada vale mientras no
+/// cambie la traduccion (JIT64_DC_EPOCH sube con cada invalidacion de TLB, salvo cambios de
+/// CR3 con PCID sin vaciado: las entradas de usuario guardan el CR3) y el bloque no se libere
+/// (JIT64_BLOCK_SERIAL).
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Jit64Dc {
+    rip: u64,
+    cr3: u64,
+    epoch: u32,
+    serial: u32,
+    idx: u32,
+    user: u32,
+}
+pub const JIT64_DC_SIZE: usize = 1 << 14;
+pub static mut JIT64_DC: [Jit64Dc; JIT64_DC_SIZE] =
+    [Jit64Dc { rip: u64::MAX, cr3: 0, epoch: 0, serial: 0, idx: 0, user: 0 }; JIT64_DC_SIZE];
+pub static mut JIT64_DC_EPOCH: u32 = 1;
+pub static mut JIT64_BLOCK_SERIAL: [u32; WASM_TABLE_SIZE as usize] = [0; WASM_TABLE_SIZE as usize];
+
 pub unsafe fn jit64_try_dispatch(rip: u64, is_user: bool) -> bool {
     if JIT_DISABLED {
         return false;
     }
-    let phys_addr = match jit64_rip_phys(rip, is_user) {
-        Some(p) => p,
-        None => return false,
-    };
-    if !jit64_page_bit(phys_addr >> 12) {
-        return false;
+    let h = ((rip ^ (rip >> 13)) as usize) & (JIT64_DC_SIZE - 1);
+    let cr3k = if (rip as i64) < 0 { 0 } else { crate::paging::mmu64::TLB64_CR3 };
+    let e = JIT64_DC[h];
+    let hit = e.rip == rip
+        && e.epoch == JIT64_DC_EPOCH
+        && e.user == is_user as u32
+        && e.cr3 == cr3k
+        && e.serial == JIT64_BLOCK_SERIAL[e.idx as usize];
+    let found = if hit {
+        Some(e.idx)
     }
-    if let Some(wasm_table_index) = jit64_lookup_cached(phys_addr, is_user) {
+    else {
+        let phys_addr = match jit64_rip_phys(rip, is_user) {
+            Some(p) => p,
+            None => return false,
+        };
+        if !jit64_page_bit(phys_addr >> 12) {
+            return false;
+        }
+        let r = jit64_lookup_cached(phys_addr, is_user);
+        if let Some(i) = r {
+            JIT64_DC[h] = Jit64Dc {
+                rip,
+                cr3: cr3k,
+                epoch: JIT64_DC_EPOCH,
+                serial: JIT64_BLOCK_SERIAL[i as usize],
+                idx: i as u32,
+                user: is_user as u32,
+            };
+        }
+        r
+    };
+    if let Some(wasm_table_index) = found {
         // el codigo generado es relativo a RIP: vale para cualquier direccion virtual
         JIT64_LAST_INDEX = wasm_table_index;
         JIT64_STATS[0] += 1;
@@ -2489,6 +2535,8 @@ fn free_wasm_table_index(ctx: &mut JitState, wasm_table_index: WasmTableIndex) {
     #[cfg(feature = "x86_64")]
     unsafe {
         JIT64_BLOCK_RIP[wasm_table_index.to_u16() as usize] = u64::MAX;
+        JIT64_BLOCK_SERIAL[wasm_table_index.to_u16() as usize] =
+            JIT64_BLOCK_SERIAL[wasm_table_index.to_u16() as usize].wrapping_add(1);
     }
     ctx.wasm_table_index_free_list.push(wasm_table_index);
 
@@ -2667,6 +2715,10 @@ fn jit_clear_cache(ctx: &mut JitState) {
     #[allow(static_mut_refs)]
     if unsafe { JIT64.is_some() } {
         get_jit64().cache.clear();
+    }
+    #[cfg(feature = "x86_64")]
+    unsafe {
+        JIT64_DC_EPOCH = JIT64_DC_EPOCH.wrapping_add(1);
     }
     let mut pages_with_code = HashSet::new();
 

@@ -103,7 +103,7 @@ pub mod mmu64 {
     /// When `pcide` is true and bit 63 (`NO_FLUSH`) is set, existing TLB entries
     /// for other PCIDs are preserved without flushing.
     pub unsafe fn tlb64_set_cr3(new_cr3: u64, pcide: bool) {
-        crate::cpu::x86_64::invalidate_rip_cache();
+        crate::cpu::x86_64::invalidate_rip_cache_keep_dc();
         if pcide {
             let new_pcid = (new_cr3 & 0xFFF) as u16;
             let no_flush = (new_cr3 & (1u64 << 63)) != 0;
@@ -179,6 +179,7 @@ pub mod mmu64 {
     }
 
     pub unsafe fn tlb64_invlpg(vaddr: u64) {
+        crate::cpu::x86_64::JIT64_SLOWWHY[7] += 1;
         crate::cpu::x86_64::invalidate_rip_cache();
         let idx = tlb64_index(vaddr);
         if (TLB64[idx].tag_and_perms & !0xFFF) == (vaddr & !0xFFF) {
@@ -213,6 +214,7 @@ pub mod mmu64 {
     }
 
     pub unsafe fn tlb64_clear_all() {
+        crate::cpu::x86_64::JIT64_SLOWWHY[6] += 1;
         crate::cpu::x86_64::invalidate_rip_cache();
         TLB64_NONGLOBAL_GEN = 1;
         for entry in TLB64.iter_mut() {
@@ -529,7 +531,19 @@ pub mod mmu64 {
             }
         }
 
-        if side_effects && !(smap && allow_user && !user) && !(pke && allow_user && crate::cpu::x86_64::CPU64.pkru != 0) {
+        // Claves de proteccion: la entrada de TLB se cachea si la clave de la pagina permite
+        // leer (sin escritura si WD esta activo). WRPKRU vacia la TLB, asi que la entrada
+        // nunca sobrevive a un cambio de PKRU. Antes no se cacheaba ninguna pagina de usuario
+        // con PKRU != 0, que es lo normal en Linux: todo acceso en modo usuario recorria tablas.
+        let (pk_ad, pk_wd) = if pke && allow_user {
+            let key = ((leaf_pte >> 59) & 0xF) as u32;
+            let pkru = crate::cpu::x86_64::CPU64.pkru;
+            (((pkru >> (key * 2)) & 1) != 0, ((pkru >> (key * 2 + 1)) & 1) != 0)
+        }
+        else {
+            (false, false)
+        };
+        if side_effects && !(smap && allow_user && !user) && !pk_ad {
             let is_mmio = memory::in_mapped_range(phys_page_base);
             let has_code = !is_mmio && jit::jit_page_has_code(Page::page_of(phys_page_base));
             let mut perms = TLB64_VALID;
@@ -539,7 +553,10 @@ pub mod mmu64 {
             // Solo se concede escritura en la TLB si la PTE ya tiene el bit Dirty (o si este
             // acceso es una escritura, que lo acaba de marcar). Si no, una escritura posterior
             // no pasaria por el recorrido de tablas y el bit Dirty nunca se activaria.
-            if allow_write && (for_writing || (!is_mmio && leaf_pte & PAGE_TABLE_DIRTY_MASK as u64 != 0)) {
+            if allow_write
+                && !pk_wd
+                && (for_writing || (!is_mmio && leaf_pte & PAGE_TABLE_DIRTY_MASK as u64 != 0))
+            {
                 perms |= TLB64_WRITE_OK;
             }
             if !(no_exec && nxe) && !(smep && allow_user) {

@@ -603,6 +603,13 @@ pub unsafe fn fxrstor64(vaddr: u64, user: bool) -> OrPageFault<()> {
 
 #[inline(always)]
 pub unsafe fn invalidate_rip_cache() {
+    crate::jit::JIT64_DC_EPOCH = crate::jit::JIT64_DC_EPOCH.wrapping_add(1);
+    invalidate_rip_cache_keep_dc();
+}
+
+/// Como invalidate_rip_cache pero sin invalidar la cache de despacho del JIT64 (cambio de
+/// CR3 con PCID sin vaciado: las traducciones no cambian, las entradas de usuario llevan CR3).
+pub unsafe fn invalidate_rip_cache_keep_dc() {
     CPU64.rip_cache_valid = false;
     CPU64.stack_cache_valid = false;
     CPU64.data_read_cache_valid = false;
@@ -13908,11 +13915,40 @@ unsafe fn jit64_translate(vaddr: u64, write: bool, user: bool) -> Option<u32> {
     }
 }
 
+/// Diagnostico: por que un acceso del JIT fue por la via lenta.
+/// 0 entrada de otra pagina, 1 permisos, 2 generacion, 3 PCID, 4 cruza pagina, 5 deberia acertar
+pub static mut JIT64_SLOWWHY: [u64; 8] = [0; 8];
+unsafe fn jit64_slow_classify(vaddr: u64, req: u64, size: u64) {
+    use crate::paging::mmu64::*;
+    let e = &TLB64[tlb64_index(vaddr)];
+    let why = if (vaddr & 0xFFF) + size > 0x1000 {
+        4
+    } else if (e.tag_and_perms & !0xFFF) != (vaddr & !0xFFF) {
+        0
+    } else if e.tag_and_perms & req != req {
+        1
+    } else {
+        let g = e.tag_and_perms & TLB64_GLOBAL != 0;
+        if !g && ((e.tag_and_perms & TLB64_GEN_MASK) >> TLB64_GEN_SHIFT) != TLB64_NONGLOBAL_GEN {
+            2
+        } else if !g && (e.phys_page_addr & 0xFFF) != TLB64_PCID as u32 {
+            3
+        } else {
+            5
+        }
+    };
+    JIT64_SLOWWHY[why] += 1;
+}
+
 /// Slow-path trampoline for JIT 64-bit memory reads via `TLB64` / PML4.
 #[no_mangle]
 pub unsafe extern "C" fn safe_read64_tlb_slow_jit(vaddr: u64, cpl3: i32) -> u64 {
     crate::jit::JIT64_STATS[4] += 1;
     let user = cpl3 != 0;
+    {
+        use crate::paging::mmu64::*;
+        jit64_slow_classify(vaddr, TLB64_VALID | TLB64_NOT_MMIO | if user { TLB64_USER_OK } else { 0 }, 8);
+    }
     let Some(phys0) = jit64_translate(vaddr, false, user) else { return 0 };
     if (vaddr & 0xFFF) <= 0x1000 - 8 {
         return memory::read64s(phys0) as u64;
