@@ -368,7 +368,8 @@ pub mod mmu64 {
 
         if (pdpte as i32 & PAGE_TABLE_PSE_MASK) != 0 {
             // 1 GB huge page
-            if (pdpte & 0x3FFF_F000) != 0 {
+            if (pdpte & 0x3FFF_E000) != 0 {
+                // bit 12 = PAT (no reservado)
                 return pf64(vaddr, true, for_writing, user, jit, is_instruction_fetch, true, side_effects);
             }
             if !check_perms(
@@ -419,7 +420,8 @@ pub mod mmu64 {
 
             if (pde as i32 & PAGE_TABLE_PSE_MASK) != 0 {
                 // 2 MB huge page
-                if (pde & 0x1F_F000) != 0 {
+                if (pde & 0x1F_E000) != 0 {
+                    // bit 12 = PAT (no reservado)
                     return pf64(vaddr, true, for_writing, user, jit, is_instruction_fetch, true, side_effects);
                 }
                 if !check_perms(

@@ -25,6 +25,7 @@ ap.add_argument("--log-out", default="/tmp/v64_console.txt")
 ap.add_argument("--shot", default="/tmp/v64_shot.png")
 ap.add_argument("--type", default=None, help="texto a escribir por el puerto serie tras el marcador")
 ap.add_argument("--after", type=float, default=5, help="segundos a esperar tras el marcador")
+ap.add_argument("--eval", default=None, help="expresion JS a evaluar al final (se imprime)")
 ap.add_argument("--stop-on", default=None, help="detener la prueba al ver este texto en la salida serie")
 ap.add_argument("--kbd", default=None, help="texto a teclear con el teclado emulado")
 ap.add_argument("--kbd-after", type=float, default=60, help="segundos tras los que se teclea --kbd")
@@ -165,6 +166,8 @@ with sync_playwright() as p:
         s = pg.evaluate("window.__serial")
         open(a.serial_out, "w").write(s)
         pg.screenshot(path=a.shot, timeout=20000)
+        if a.eval:
+            print("EVAL:", pg.evaluate(a.eval), flush=True)
     except Exception as e:
         logf.write(f"[harness] final: {e}\n")
     logf.close()
