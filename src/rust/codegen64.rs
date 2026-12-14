@@ -200,7 +200,7 @@ unsafe fn gen_vec_ptr(
         (*CUR_REGS).emit_store_all(builder);
     }
     builder.const_i32((&CPU64.rip as *const u64) as i32);
-    builder.const_i64(CUR_INSTR_RIP as i64);
+    emit_rip(builder, CUR_INSTR_RIP);
     builder.store_aligned_i64(0);
     builder.const_i32((&raw const crate::cpu::x86_64::JIT64_FAULT) as i32);
     builder.const_i32(1);
@@ -448,6 +448,23 @@ unsafe fn compile_vex(
 /// Contexto de compilacion para las salidas por fallo de pagina en los accesos a memoria.
 static mut CUR_REGS: *const LazyRegLocals64 = std::ptr::null();
 static mut CUR_INSTR_RIP: u64 = 0;
+/// RIP con el que se compilo el bloque y local con el RIP real a la entrada: todas las
+/// direcciones de instruccion se emiten relativas (rip_entrada + (x - BLOCK_RIP0)), asi un
+/// bloque sirve para cualquier direccion virtual que mapee la misma pagina fisica (las
+/// bibliotecas compartidas estan en direcciones distintas en cada proceso por ASLR).
+static mut BLOCK_RIP0: u64 = 0;
+static mut RIP_BASE: Option<WasmLocalI64> = None;
+
+#[allow(static_mut_refs)]
+unsafe fn emit_rip(builder: &mut WasmBuilder, rip: u64) {
+    let l = RIP_BASE.as_ref().unwrap();
+    builder.get_local_i64(l);
+    let d = rip.wrapping_sub(BLOCK_RIP0) as i64;
+    if d != 0 {
+        builder.const_i64(d);
+        builder.add_i64();
+    }
+}
 
 /// Tras un acceso lento: si JIT64_FAULT, guarda todos los registros cacheados, deja RIP en
 /// la instruccion actual (sin completar) y sale del bloque.
@@ -459,7 +476,7 @@ unsafe fn emit_fault_exit(builder: &mut WasmBuilder) {
         (*CUR_REGS).emit_store_all(builder);
     }
     builder.const_i32((&CPU64.rip as *const u64) as i32);
-    builder.const_i64(CUR_INSTR_RIP as i64);
+    emit_rip(builder, CUR_INSTR_RIP);
     builder.store_aligned_i64(0);
     builder.return_();
     builder.block_end();
@@ -835,7 +852,7 @@ unsafe fn gen_mem64_ea(
         let disp = memory::read32s(page_base | *off) as i64;
         *off += 4;
         let next_rip = cur_rip.wrapping_add((*off).wrapping_sub(page_off) as u64);
-        builder.const_i64(next_rip.wrapping_add(disp as u64) as i64);
+        emit_rip(builder, next_rip.wrapping_add(disp as u64));
         return Some(builder.set_new_local_i64());
     }
 
@@ -936,6 +953,9 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
     CUR_REGS = &regs as *const LazyRegLocals64;
 
     builder.reset();
+    BLOCK_RIP0 = rip;
+    builder.load_fixed_i64((&CPU64.rip as *const u64) as u32);
+    RIP_BASE = Some(builder.set_new_local_i64());
 
     let mut n_interp = 0u32;
     'outer: while count + n_interp < 160 && page_off < 0xFF0 {
@@ -1267,7 +1287,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 // instruccion (antes se la saltaba)
                 regs.emit_store_all(builder);
                 builder.const_i32((&CPU64.rip as *const u64) as i32);
-                builder.const_i64(CUR_INSTR_RIP as i64);
+                emit_rip(builder, CUR_INSTR_RIP);
                 builder.store_aligned_i64(0);
                 builder.const_i32((&raw const crate::cpu::x86_64::JIT64_FAULT) as i32);
                 builder.const_i32(1);
@@ -1804,7 +1824,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 builder.const_i64(8);
                 builder.sub_i64();
                 let new_rsp = builder.set_new_local_i64();
-                builder.const_i64(next_rip as i64);
+                emit_rip(builder, next_rip);
                 let ret_loc = builder.set_new_local_i64();
                 gen_safe_write64_tlb(builder, &new_rsp, &ret_loc, cpl3);
                 builder.get_local_i64(&new_rsp);
@@ -1826,9 +1846,9 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 builder.const_i32((op - 0x70) as i32);
                 builder.call_fn1_ret("jit64_eval_cc");
                 builder.if_i64();
-                builder.const_i64(taken_rip as i64);
+                emit_rip(builder, taken_rip);
                 builder.else_();
-                builder.const_i64(next_rip as i64);
+                emit_rip(builder, next_rip);
                 builder.block_end();
                 builder.store_aligned_i64(0);
                 rip_already_written = true;
@@ -1851,9 +1871,9 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                     builder.const_i32((op2 - 0x80) as i32);
                     builder.call_fn1_ret("jit64_eval_cc");
                     builder.if_i64();
-                    builder.const_i64(taken_rip as i64);
+                    emit_rip(builder, taken_rip);
                     builder.else_();
-                    builder.const_i64(next_rip as i64);
+                    emit_rip(builder, next_rip);
                     builder.block_end();
                     builder.store_aligned_i64(0);
                     rip_already_written = true;
@@ -2369,9 +2389,10 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
         regs.flush_and_free(builder);
         let rip_addr = (&CPU64.rip as *const u64) as u32;
         builder.const_i32(rip_addr as i32);
-        builder.const_i64(cur_rip as i64);
+        emit_rip(builder, cur_rip);
         builder.store_aligned_i64(0);
-        builder.const_i32(next_rip as u32 as i32);
+        emit_rip(builder, next_rip);
+        builder.wrap_i64_to_i32();
         builder.call_fn1_ret("jit64_step_one");
         n_interp += 1;
         if ends {
@@ -2411,7 +2432,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
         // Update CPU64.rip = cur_rip
         let rip_addr = (&CPU64.rip as *const u64) as u32;
         builder.const_i32(rip_addr as i32);
-        builder.const_i64(cur_rip as i64);
+        emit_rip(builder, cur_rip);
         builder.store_aligned_i64(0);
     }
 
@@ -2424,6 +2445,10 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
     builder.store_aligned_i32(0);
 
     builder.return_();
+    #[allow(static_mut_refs)]
+    if let Some(l) = RIP_BASE.take() {
+        builder.free_local_i64(l);
+    }
     let _ = builder.finish();
     count + n_interp
 }

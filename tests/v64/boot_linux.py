@@ -114,6 +114,7 @@ with sync_playwright() as p:
         for sid in prof.get("samples", []):
             n = nodes[sid]
             key = n["callFrame"]["functionName"] or "(anon)"
+            if key.startswith("wasm-function") and not n["callFrame"]["url"].split("/")[-1].startswith("v86"): key = "JIT-GENERADO"; counts[key] = counts.get(key, 0) + 1; continue
             key += " " + n["callFrame"]["url"].split("/")[-1][:30]
             counts[key] = counts.get(key, 0) + 1
         tot = sum(counts.values()) or 1

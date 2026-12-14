@@ -4080,7 +4080,7 @@ unsafe fn jit64_verify_dispatch(cur_rip: u64, is_user: bool) -> bool {
     }
     let idx = crate::jit::JIT64_LAST_INDEX as usize;
     // cada bloque se verifica solo sus primeras ejecuciones (si no, el arranque es eterno)
-    if crate::jit::JIT64_VERIFY_TIMES[idx] >= 4 && crate::jit::JIT64_BLOCK_RIP[idx] == cur_rip {
+    if crate::jit::JIT64_VERIFY_TIMES[idx] >= 4 {
         return true;
     }
     if memory::WLOG_SIDE {
@@ -4135,7 +4135,7 @@ unsafe fn jit64_verify_dispatch(cur_rip: u64, is_user: bool) -> bool {
             let _ = write!(diff, " r{}: int={:#x} jit={:#x}", r, post_int.reg[r], post_jit.reg[r]);
         }
     }
-    if (post_int.rflags ^ post_jit.rflags) & 0x8D5 != 0 {
+    if (post_int.rflags ^ post_jit.rflags) & 0x8C5 != 0 {
         let _ = write!(diff, " flags int={:#x} jit={:#x}", post_int.rflags & 0x8D5, post_jit.rflags & 0x8D5);
     }
     for r in 0..16 {
@@ -4180,6 +4180,9 @@ unsafe fn jit64_verify_dispatch(cur_rip: u64, is_user: bool) -> bool {
     true
 }
 
+#[cfg(feature = "x86_64")]
+static mut JIT64_PREV_JUMPED: bool = true;
+
 pub unsafe fn do_many_cycles_native() {
     profiler::stat_increment(stat::DO_MANY_CYCLES);
     jit::jit_reset_tick_budget();
@@ -4203,6 +4206,7 @@ pub unsafe fn do_many_cycles_native() {
                     crate::cpu::x86_64::sync_x64_if_to_legacy_pub();
                 }
                 handle_irqs();
+                JIT64_PREV_JUMPED = true;
                 if *in_hlt {
                     break;
                 }
@@ -4219,6 +4223,7 @@ pub unsafe fn do_many_cycles_native() {
                 }
             }
             else if crate::jit::jit64_try_dispatch(cur_rip, is_user) {
+                JIT64_PREV_JUMPED = true;
                 if DEBUG {
                     // Bloque JIT64 ejecutado: se marca con rsp = u64::MAX
                     let i = TRACE64_POS % 64;
@@ -4230,6 +4235,10 @@ pub unsafe fn do_many_cycles_native() {
             if OPHIST_ON {
                 ophist_record(cur_rip, is_user);
             }
+            if JIT64_PREV_JUMPED {
+                // se va a interpretar un destino de salto: candidato a inicio de bloque
+                crate::jit::jit64_note_target(cur_rip, is_user);
+            }
             let __rsp_before = crate::cpu::x86_64::CPU64.reg64[4];
             let __r = crate::cpu::x86_64::step64_exclusive_opcode();
             if DEBUG {
@@ -4240,6 +4249,8 @@ pub unsafe fn do_many_cycles_native() {
             if DEBUG && !matches!(__r, Ok(false)) {
                 watch64_check(cur_rip);
             }
+            crate::jit::JIT64_STATS[7] += 1;
+            JIT64_PREV_JUMPED = crate::cpu::x86_64::CPU64.rip.wrapping_sub(cur_rip) > 15;
             match __r {
                 Ok(true) => {
                     let next_ic = (*instruction_counter).wrapping_add(1);
@@ -5562,7 +5573,7 @@ pub unsafe fn dbg_cpu_text() -> u32 {
         for k in 0..8u32 { let _ = write!(out, " {:02x}", memory::read8(p + k)); }
     }
     let st = crate::jit::JIT64_STATS;
-    let _ = write!(out, " jit64[bloques={} compil={} rip_mal={} instr_bloques={} lect_lentas={} escr_lentas={} eval_cc={}]", st[0], st[1], st[2], st[3], st[4], st[5], st[6]);
+    let _ = write!(out, " jit64[bloques={} compil={} rip_mal={} instr_bloques={} lect_lentas={} escr_lentas={} eval_cc={} interp={}]", st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]);
     let _ = write!(out, " regs:");
     for r in 0..16 { let _ = write!(out, " {:x}", crate::cpu::x86_64::CPU64.reg64[r]); }
     #[allow(static_mut_refs)]

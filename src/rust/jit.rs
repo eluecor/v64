@@ -163,10 +163,7 @@ pub unsafe fn jit64_try_dispatch(rip: u64, is_user: bool) -> bool {
         return false;
     }
     if let Some(wasm_table_index) = jit64_lookup_cached(phys_addr, is_user) {
-        if JIT64_BLOCK_RIP[wasm_table_index as usize] != rip {
-            JIT64_STATS[2] += 1;
-            return false;
-        }
+        // el codigo generado es relativo a RIP: vale para cualquier direccion virtual
         JIT64_LAST_INDEX = wasm_table_index;
         JIT64_STATS[0] += 1;
         JIT64_STATS[3] += JIT64_BLOCK_COUNT[wasm_table_index as usize] as u64;
@@ -200,16 +197,15 @@ pub unsafe fn jit64_record_hotness(rip: u64, is_user: bool) {
     }
     // ya compilado para este RIP: no recompilar (antes se recompilaba cada ~200k
     // instrucciones, y compilar un modulo Wasm cuesta milisegundos)
-    if let Some(idx) = jit64_lookup_cached(phys_addr, is_user) {
-        if JIT64_BLOCK_RIP[idx as usize] == rip {
-            return;
-        }
+    if jit64_lookup_cached(phys_addr, is_user).is_some() {
+        return;
     }
     let mut ctx = get_jit_state();
     if ctx.compiling.is_some() || ctx.wasm_table_index_free_list.is_empty() {
         return;
     }
     let page = Page::page_of(phys_addr);
+    jit_code_bit_set(page);
     let (hotness, _) = ctx.entry_points.entry(page).or_insert_with(|| {
         cpu::tlb_set_has_code(page, true);
         // Las entradas TLB64 ya existentes de esta pagina fisica tienen NOT_CODE: las
@@ -222,7 +218,85 @@ pub unsafe fn jit64_record_hotness(rip: u64, is_user: bool) {
         return;
     }
     *hotness = 0;
+    jit64_compile_at(ctx, phys_addr, rip, is_user);
+}
 
+/// Contadores de destinos de salto (direccion fisica -> ejecuciones), para compilar
+/// bloques que empiezan donde de verdad entra el flujo de control. Antes solo habia un
+/// contador por pagina (200k instrucciones por bloque compilado): en Ubuntu casi nada
+/// llegaba a compilarse y el despacho del JIT era coste puro.
+#[cfg(feature = "x86_64")]
+static mut HOT64_TAG: [u32; 1 << 16] = [u32::MAX; 1 << 16];
+#[cfg(feature = "x86_64")]
+static mut HOT64_CNT: [u16; 1 << 16] = [0; 1 << 16];
+#[cfg(feature = "x86_64")]
+pub const JIT64_TARGET_THRESHOLD: u16 = 50;
+
+#[cfg(feature = "x86_64")]
+pub unsafe fn jit64_note_target(rip: u64, is_user: bool) {
+    if JIT_DISABLED {
+        return;
+    }
+    let phys_addr = match jit64_rip_phys(rip, is_user) {
+        Some(p) => p,
+        None => return,
+    };
+    let key = phys_addr ^ (is_user as u32) << 31;
+    let h = ((key.wrapping_mul(0x9E37_79B1)) >> 16) as usize;
+    if HOT64_TAG[h] != key {
+        HOT64_TAG[h] = key;
+        HOT64_CNT[h] = 1;
+        return;
+    }
+    HOT64_CNT[h] += 1;
+    if HOT64_CNT[h] < JIT64_TARGET_THRESHOLD {
+        return;
+    }
+    if JIT_COMPILATIONS_THIS_TICK >= MAX_JIT_COMPILATIONS_PER_TICK
+        || memory::in_mapped_range(phys_addr)
+    {
+        HOT64_CNT[h] = JIT64_TARGET_THRESHOLD - 1;
+        return;
+    }
+    if jit64_lookup_cached(phys_addr, is_user).is_some() {
+        return;
+    }
+    let mut ctx = get_jit_state();
+    if ctx.compiling.is_some() || ctx.wasm_table_index_free_list.is_empty() {
+        // reintentar en la siguiente ejecucion
+        HOT64_CNT[h] = JIT64_TARGET_THRESHOLD - 1;
+        return;
+    }
+    HOT64_CNT[h] = 0;
+    let page = Page::page_of(phys_addr);
+    ctx.entry_points.entry(page).or_insert_with(|| {
+        cpu::tlb_set_has_code(page, true);
+        crate::paging::mmu64::tlb64_drop_phys_page(page.to_u32() << 12);
+        (0, HashSet::new())
+    });
+    jit_code_bit_set(page);
+    jit64_compile_at(ctx, phys_addr, rip, is_user);
+}
+
+/// Mapa de bits de paginas fisicas que pueden tener codigo (entry_points o pages): las
+/// escrituras a paginas sin el bit no buscan en los HashMap (era ~9% del tiempo).
+pub static mut JIT_CODE_BITS: [u64; 16384] = [0; 16384];
+#[inline(always)]
+pub fn jit_code_bit_set(page: Page) {
+    let p = page.to_u32() as usize;
+    if p < 16384 * 64 {
+        unsafe { JIT_CODE_BITS[p >> 6] |= 1u64 << (p & 63) };
+    }
+}
+#[inline(always)]
+pub fn jit_code_bit_maybe(page: Page) -> bool {
+    let p = page.to_u32() as usize;
+    p >= 16384 * 64 || unsafe { JIT_CODE_BITS[p >> 6] & (1u64 << (p & 63)) != 0 }
+}
+
+#[cfg(feature = "x86_64")]
+unsafe fn jit64_compile_at(mut ctx: JitStateRef, phys_addr: u32, rip: u64, is_user: bool) {
+    let page = Page::page_of(phys_addr);
     let count = crate::codegen64::compile_block64(&mut ctx.wasm_builder, phys_addr, rip);
     if count == 0 {
         return;
@@ -269,7 +343,7 @@ pub const JIT_THRESHOLD: u32 = 200 * 1000;
 pub const BRTABLE_CUTOFF: usize = 10;
 
 // needs to be synced to const.js
-pub const WASM_TABLE_SIZE: u32 = 900;
+pub const WASM_TABLE_SIZE: u32 = 8000;
 
 pub const CHECK_JIT_STATE_INVARIANTS: bool = false;
 
@@ -1335,6 +1409,7 @@ pub fn codegen_finalize_finished(
                 .push(old_entry.wasm_table_index);
             check_for_unused_wasm_table_index.insert(old_entry.wasm_table_index);
         }
+        jit_code_bit_set(page);
         ctx.pages.insert(page, info);
     }
 
@@ -2336,6 +2411,7 @@ pub fn jit_increase_hotness_and_maybe_compile(
     let mut ctx = get_jit_state();
     let is_compiling = ctx.compiling.is_some();
     let page = Page::page_of(phys_address);
+    jit_code_bit_set(page);
     let (hotness, entry_points) = ctx.entry_points.entry(page).or_insert_with(|| {
         cpu::tlb_set_has_code(page, true);
         profiler::stat_increment(stat::RUN_INTERPRETED_NEW_PAGE);
@@ -2423,6 +2499,9 @@ fn free_wasm_table_index(ctx: &mut JitState, wasm_table_index: WasmTableIndex) {
 
 /// Register a write in this page: Delete all present code
 fn jit_dirty_page_ctx(ctx: &mut JitState, page: Page) {
+    if !jit_code_bit_maybe(page) {
+        return;
+    }
     #[cfg(feature = "x86_64")]
     #[allow(static_mut_refs)]
     if unsafe { JIT64.is_some() } {
@@ -2527,6 +2606,13 @@ fn jit_dirty_page_ctx(ctx: &mut JitState, page: Page) {
         _ => {},
     }
 
+    {
+        let p = page.to_u32() as usize;
+        if p < 16384 * 64 {
+            unsafe { JIT_CODE_BITS[p >> 6] &= !(1u64 << (p & 63)) };
+        }
+    }
+
     check_jit_state_invariants(ctx);
 
     dbg_assert!(!jit_page_has_code_ctx(ctx, page));
@@ -2599,6 +2685,9 @@ fn jit_clear_cache(ctx: &mut JitState) {
 pub fn jit_page_has_code(page: Page) -> bool { jit_page_has_code_ctx(&mut get_jit_state(), page) }
 
 fn jit_page_has_code_ctx(ctx: &mut JitState, page: Page) -> bool {
+    if !jit_code_bit_maybe(page) {
+        return false;
+    }
     ctx.pages.contains_key(&page) || ctx.entry_points.contains_key(&page)
 }
 

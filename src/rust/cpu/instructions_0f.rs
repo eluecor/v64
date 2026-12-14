@@ -1638,6 +1638,13 @@ pub unsafe fn instr_0F32() {
         MSR_AMD64_LS_CFG => {},    // linux 5.19
         MSR_AMD64_DE_CFG => {},    // linux 6.1
         0x1B0 => { low = 6; },
+        #[cfg(feature = "x86_64")]
+        0x10A => {
+            // IA32_ARCH_CAPABILITIES: RDCL_NO, SKIP_L1DFL_VMENTRY, MDS_NO, TAA_NO,
+            // SBDR_SSDP_NO, FBSDP_NO, PSDP_NO, BHI_NO, PBRSB_NO, GDS_NO, RFDS_NO
+            low = (1 << 0) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 13) | (1 << 14) | (1 << 15)
+                | (1 << 20) | (1 << 24) | (1 << 26) | (1 << 27);
+        },
         0x10A | 0x1D9 | -1073676267i32 => {}, // 0xC0010015 MSR_K7_HWCR
         _ => {
             dbg_log!("Unknown msr: {:x}", index);
@@ -3715,6 +3722,14 @@ pub unsafe fn instr_0FA2() {
                     }
                 }
                 edx = 0;
+                #[cfg(feature = "x86_64")]
+                {
+                    // IA32_ARCH_CAPABILITIES: se declara una CPU no vulnerable a Meltdown/MDS/
+                    // TAA... Sin esto Linux (y Windows con KVA shadow) activan el aislamiento de
+                    // tablas de paginas: dos cambios de CR3 por cada syscall e interrupcion,
+                    // que en un emulador vacian TLB y cache de despacho del JIT.
+                    edx |= 1 << 29;
+                }
             }
         },
 
