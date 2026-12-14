@@ -12,6 +12,439 @@ pub const OPSIZE_64: i32 = 64;
 
 /// Lazy register allocator for x86-64 `RAX..R15` (`i64` locals).
 /// Only allocates Wasm `i64` locals for registers actually referenced in the compiled module.
+/// Longitud de una instruccion x86-64 y si termina el bloque (cambia el flujo de control
+/// o el modo). `rd(i)` lee el byte i desde el inicio; None si no se reconoce.
+pub fn insn_info64(rd: &dyn Fn(u32) -> u8) -> Option<(u32, bool)> {
+    let mut i = 0u32;
+    let mut osize16 = false;
+    let mut asize32 = false;
+    let mut rex_w = false;
+    loop {
+        let b = rd(i);
+        match b {
+            0x66 => osize16 = true,
+            0x67 => asize32 = true,
+            0xF0 | 0xF2 | 0xF3 | 0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 => {},
+            _ => break,
+        }
+        i += 1;
+        if i > 14 {
+            return None;
+        }
+    }
+    let mut b = rd(i);
+    if (0x40..=0x4F).contains(&b) {
+        rex_w = b & 8 != 0;
+        i += 1;
+        b = rd(i);
+    }
+    let _ = asize32;
+    // ModRM (+SIB +desplazamiento); devuelve bytes consumidos desde la ModRM
+    let modrm_len = |at: u32| -> u32 {
+        let m = rd(at);
+        let md = m >> 6;
+        let rm = m & 7;
+        let mut n = 1;
+        if md != 3 && rm == 4 {
+            let sib = rd(at + 1);
+            n += 1;
+            if md == 0 && (sib & 7) == 5 {
+                n += 4;
+            }
+        }
+        match md {
+            0 => {
+                if rm == 5 {
+                    n += 4
+                }
+            },
+            1 => n += 1,
+            2 => n += 4,
+            _ => {},
+        }
+        n
+    };
+    let imm_z = if osize16 { 2 } else { 4 };
+    // VEX / EVEX
+    if b == 0xC4 || b == 0xC5 || b == 0x62 {
+        let (map, op_at) = match b {
+            0xC5 => (1, i + 2),
+            0xC4 => (rd(i + 1) & 0x1F, i + 3),
+            _ => (rd(i + 1) & 0x07, i + 4),
+        };
+        let op = rd(op_at);
+        if b == 0xC5 || b == 0xC4 {
+            if map == 1 && op == 0x77 {
+                return Some((op_at + 1, false)); // VZEROUPPER/VZEROALL
+            }
+        }
+        let mut len = op_at + 1 + modrm_len(op_at + 1);
+        let has_imm = match map {
+            3 => true,
+            1 => matches!(op, 0x70..=0x73 | 0xC2 | 0xC4 | 0xC5 | 0xC6),
+            2 | 5 | 6 => false,
+            _ => return None,
+        };
+        if has_imm {
+            len += 1;
+        }
+        return Some((len, false));
+    }
+    if b == 0x0F {
+        let op = rd(i + 1);
+        let at = i + 2;
+        return match op {
+            0x38 => Some((at + 1 + modrm_len(at + 1), false)),
+            0x3A => Some((at + 1 + modrm_len(at + 1) + 1, false)),
+            0x05 | 0x07 | 0x0B | 0x34 | 0x35 | 0xAA => Some((at, true)),
+            0x06 | 0x08 | 0x09 | 0x0E | 0x31 | 0x33 | 0x37 | 0x77 | 0xA0 | 0xA1 | 0xA8 | 0xA9 | 0xC8..=0xCF => Some((at, false)),
+            // CPUID, WRMSR, RDMSR: pueden cambiar mucho estado; terminan el bloque
+            0xA2 | 0x30 | 0x32 => Some((at, true)),
+            0x80..=0x8F => Some((at + 4, true)),
+            // MOV CRn/DRn, LGDT/LIDT/INVLPG/SWAPGS, LLDT/LTR: terminan el bloque
+            0x00 | 0x01 | 0x20..=0x23 => Some((at + modrm_len(at), true)),
+            0x0F => Some((at + modrm_len(at) + 1, false)),
+            0x70..=0x73 | 0xA4 | 0xAC | 0xBA | 0xC2 | 0xC4 | 0xC5 | 0xC6 => Some((at + modrm_len(at) + 1, false)),
+            0x04 | 0x0A | 0x0C | 0x24..=0x27 | 0x36 | 0x39 | 0x3B..=0x3F | 0x7A | 0x7B | 0xFF => None,
+            _ => Some((at + modrm_len(at), false)),
+        };
+    }
+    let at = i + 1;
+    let r = match b {
+        0x00..=0x3F => match b & 7 {
+            0..=3 => (at + modrm_len(at), false),
+            4 => (at + 1, false),
+            5 => (at + imm_z, false),
+            _ => return None,
+        },
+        0x50..=0x5F | 0x90..=0x99 | 0x9B..=0x9F | 0xA4..=0xA7 | 0xAA..=0xAF | 0xC9 | 0xD7 | 0xEC..=0xEF | 0xF5 | 0xF8..=0xFD => (at, false),
+        0x9D => (at, false),
+        0x63 | 0x84..=0x8C | 0x8E | 0x8F | 0xD0..=0xD3 | 0xD8..=0xDF | 0xFE => {
+            // MOV Sreg (8E) termina el bloque
+            (at + modrm_len(at), b == 0x8E)
+        },
+        0x8D => (at + modrm_len(at), false),
+        0x68 => (at + imm_z, false),
+        0x6A => (at + 1, false),
+        0x69 => (at + modrm_len(at) + imm_z, false),
+        0x6B | 0x80 | 0x83 | 0xC0 | 0xC1 | 0xC6 => (at + modrm_len(at) + 1, false),
+        0x81 | 0xC7 => (at + modrm_len(at) + imm_z, false),
+        0x6C..=0x6F => (at, false),
+        0x70..=0x7F | 0xE0..=0xE3 | 0xEB => (at + 1, true),
+        0xE8 | 0xE9 => (at + 4, true),
+        0xA0..=0xA3 => (at + if asize32 { 4 } else { 8 }, false),
+        0xA8 | 0xB0..=0xB7 | 0xE4..=0xE7 => (at + 1, false),
+        0xA9 => (at + imm_z, false),
+        0xB8..=0xBF => (at + if rex_w { 8 } else { imm_z }, false),
+        0xC2 | 0xCA => (at + 2, true),
+        0xC3 | 0xCB | 0xCC | 0xCF | 0xF1 | 0xF4 => (at, true),
+        0xC8 => (at + 3, false),
+        0xCD => (at + 1, true),
+        0xF6 => {
+            let reg = (rd(at) >> 3) & 7;
+            (at + modrm_len(at) + if reg < 2 { 1 } else { 0 }, false)
+        },
+        0xF7 => {
+            let reg = (rd(at) >> 3) & 7;
+            (at + modrm_len(at) + if reg < 2 { imm_z } else { 0 }, false)
+        },
+        0xFF => {
+            let reg = (rd(at) >> 3) & 7;
+            (at + modrm_len(at), (2..=5).contains(&reg))
+        },
+        // CLI/STI/POPF pueden habilitar interrupciones: terminan el bloque para entregarlas pronto
+        0xFA | 0xFB => (at, true),
+        _ => return None,
+    };
+    Some(r)
+}
+
+/// Puntero (i32, dentro de la memoria Wasm) a `size` bytes de memoria invitada en `vaddr`,
+/// sin cruzar pagina ni tocar MMIO. Si no es posible (fallo de pagina, cruce, MMIO), sale
+/// del bloque dejando que el interprete ejecute la instruccion actual.
+unsafe fn gen_vec_ptr(
+    builder: &mut WasmBuilder,
+    vaddr_local: &WasmLocalI64,
+    size: u32,
+    write: bool,
+    cpl3: bool,
+) -> crate::wasmgen::wasm_builder::WasmLocal {
+    let mut required_perms = TLB64_VALID | TLB64_NOT_MMIO | if cpl3 { TLB64_USER_OK } else { 0 };
+    if write {
+        required_perms |= TLB64_WRITE_OK | TLB64_NOT_CODE;
+    }
+    let tlb_base = (&TLB64[0] as *const _) as u32;
+    emit_tlb64_index(builder, vaddr_local);
+    builder.const_i32(4);
+    builder.shl_i32();
+    let entry_ptr_local = builder.set_new_local();
+    emit_tlb64_fast_check_sz(builder, &entry_ptr_local, vaddr_local, tlb_base, required_perms, size);
+    builder.if_i32();
+    builder.get_local(&entry_ptr_local);
+    builder.load_aligned_i32(tlb_base + 12);
+    builder.get_local_i64(vaddr_local);
+    builder.wrap_i64_to_i32();
+    builder.const_i32(0xFFF);
+    builder.and_i32();
+    builder.add_i32();
+    builder.else_();
+    builder.get_local_i64(vaddr_local);
+    builder.const_i32((size as i32) | if write { 0x100 } else { 0 } | if cpl3 { 0x200 } else { 0 });
+    builder.call_fn2_i64_i32_ret("jit64_vec_ptr_slow");
+    builder.block_end();
+    builder.free_local(entry_ptr_local);
+    let ptr = builder.tee_new_local();
+    builder.eqz_i32();
+    builder.if_void();
+    if !CUR_REGS.is_null() {
+        (*CUR_REGS).emit_store_all(builder);
+    }
+    builder.const_i32((&CPU64.rip as *const u64) as i32);
+    builder.const_i64(CUR_INSTR_RIP as i64);
+    builder.store_aligned_i64(0);
+    builder.const_i32((&raw const crate::cpu::x86_64::JIT64_FAULT) as i32);
+    builder.const_i32(1);
+    builder.store_aligned_i32(0);
+    builder.return_();
+    builder.block_end();
+    ptr
+}
+
+/// Direccion de la mitad baja (XMM) o alta (YMM[255:128]) de un registro vectorial.
+unsafe fn vreg_addr(r: u32, hi: bool) -> u32 {
+    if hi {
+        (&CPU64.reg_ymm_hi[(r & 15) as usize] as *const crate::cpu::cpu::reg128) as u32
+    }
+    else {
+        (&CPU64.reg_xmm[(r & 15) as usize] as *const crate::cpu::cpu::reg128) as u32
+    }
+}
+
+/// Instrucciones VEX compiladas de forma nativa con WebAssembly SIMD. Devuelve None (sin
+/// emitir nada) si la instruccion no esta soportada; el llamador la interpreta.
+unsafe fn compile_vex(
+    builder: &mut WasmBuilder,
+    regs: &mut LazyRegLocals64,
+    page_base: u32,
+    off: &mut u32,
+    cur_rip: u64,
+    page_off: u32,
+    cpl3: bool,
+    first: u8,
+) -> Option<()> {
+    use crate::cpu::memory;
+    use crate::cpu::x86_64::RexPrefix;
+    let rd = |o: u32| -> u8 { if o < 0x1000 { memory::read8(page_base | o) as u8 } else { 0 } };
+    let o = *off; // apunta al byte siguiente a C4/C5
+    if o + 3 >= 0x1000 {
+        return None;
+    }
+    let (r, x, b, map, w, vvvv, l, pp, op_at) = if first == 0xC5 {
+        let b1 = rd(o);
+        (b1 & 0x80 == 0, false, false, 1u8, false, ((!b1 >> 3) & 15) as u32, b1 & 4 != 0, b1 & 3, o + 1)
+    }
+    else {
+        let b1 = rd(o);
+        let b2 = rd(o + 1);
+        (b1 & 0x80 == 0, b1 & 0x40 == 0, b1 & 0x20 == 0, b1 & 0x1F, b2 & 0x80 != 0, ((!b2 >> 3) & 15) as u32, b2 & 4 != 0, b2 & 3, o + 2)
+    };
+    let op = rd(op_at);
+    let rex = RexPrefix { present: true, w, r, x, b };
+    let size = if l { 32 } else { 16 };
+
+    let dis = crate::jit::JIT64_DISABLE_MASK;
+    // VZEROUPPER
+    if map == 1 && op == 0x77 {
+        if l || dis & (1 << 22) != 0 {
+            return None;
+        }
+        for i in 0..16 {
+            builder.const_i32(vreg_addr(i, true) as i32);
+            builder.v128_const_zero();
+            builder.v128_store(0);
+        }
+        *off = op_at + 1;
+        return Some(());
+    }
+
+    #[derive(PartialEq, Clone, Copy)]
+    enum K { Load, Store, Bin(u8), Movmsk, Bcast, MovdTo }
+    let kind = match (map, pp, op) {
+        (1, 1 | 2, 0x6F) | (1, 0 | 1, 0x10 | 0x28) => K::Load,
+        (1, 1 | 2, 0x7F) | (1, 0 | 1, 0x11 | 0x29) => K::Store,
+        (1, 1, 0x74 | 0x75 | 0x76 | 0xDA | 0xDE | 0xEB | 0xDB | 0xDF | 0xEF | 0xF8 | 0xFC | 0xD4 | 0xFE | 0xFA | 0xFB | 0x64) => K::Bin(op),
+        (1, 0, 0x57 | 0x54 | 0x56 | 0x55) => K::Bin(op),
+        (1, 1, 0xD7) => K::Movmsk,
+        (2, 1, 0x78) => K::Bcast,
+        (1, 1, 0x6E) => K::MovdTo,
+        _ => return None,
+    };
+    let kbit = match kind { K::Load => 16, K::Store => 17, K::Bin(_) => 18, K::Movmsk => 19, K::Bcast => 20, K::MovdTo => 21 };
+    if dis & (1 << kbit) != 0 {
+        return None;
+    }
+    if op_at + 1 >= 0x1000 {
+        return None;
+    }
+    let modrm = rd(op_at + 1);
+    let is_reg = (modrm >> 6) == 3;
+    let reg = rex.extend_reg(((modrm >> 3) & 7) as u32);
+    let rm = rex.extend_rm((modrm & 7) as u32);
+    if matches!(kind, K::Movmsk | K::Bcast) && !is_reg {
+        return None;
+    }
+    if kind == K::MovdTo && (l || !is_reg) {
+        return None;
+    }
+    let mut p = op_at + 2;
+    // operando de memoria
+    let mem = if !is_reg {
+        let ea = gen_mem64_ea(builder, regs, page_base, &mut p, &rex, modrm, cur_rip, page_off)?;
+        let ptr = gen_vec_ptr(builder, &ea, size, kind == K::Store, cpl3);
+        builder.free_local_i64(ea);
+        Some(ptr)
+    }
+    else {
+        None
+    };
+    // empuja la direccion (i32) de la mitad `hi` del operando r/m
+    let push_rm = |builder: &mut WasmBuilder, hi: bool| {
+        match &mem {
+            Some(ptr) => {
+                builder.get_local(ptr);
+                if hi {
+                    builder.const_i32(16);
+                    builder.add_i32();
+                }
+            },
+            None => builder.const_i32(vreg_addr(rm, hi) as i32),
+        }
+    };
+    let halves: &[bool] = if l { &[false, true] } else { &[false] };
+    match kind {
+        K::Load => {
+            for &hi in halves {
+                builder.const_i32(vreg_addr(reg, hi) as i32);
+                push_rm(builder, hi);
+                builder.v128_load(0);
+                builder.v128_store(0);
+            }
+            if !l {
+                builder.const_i32(vreg_addr(reg, true) as i32);
+                builder.v128_const_zero();
+                builder.v128_store(0);
+            }
+        },
+        K::Store => {
+            for &hi in halves {
+                push_rm(builder, hi);
+                builder.const_i32(vreg_addr(reg, hi) as i32);
+                builder.v128_load(0);
+                builder.v128_store(0);
+            }
+            if !l && mem.is_none() {
+                builder.const_i32(vreg_addr(rm, true) as i32);
+                builder.v128_const_zero();
+                builder.v128_store(0);
+            }
+        },
+        K::Bin(o) => {
+            for &hi in halves {
+                builder.const_i32(vreg_addr(reg, hi) as i32);
+                if o == 0xDF || o == 0x55 {
+                    // ANDN: (~vvvv) & rm  ==  andnot(rm, vvvv)
+                    push_rm(builder, hi);
+                    builder.v128_load(0);
+                    builder.const_i32(vreg_addr(vvvv, hi) as i32);
+                    builder.v128_load(0);
+                    builder.v128_andnot();
+                }
+                else {
+                    builder.const_i32(vreg_addr(vvvv, hi) as i32);
+                    builder.v128_load(0);
+                    push_rm(builder, hi);
+                    builder.v128_load(0);
+                    match o {
+                        0x74 => builder.i8x16_eq(),
+                        0x75 => builder.i16x8_eq(),
+                        0x76 => builder.i32x4_eq(),
+                        0x64 => builder.i8x16_gt_s(),
+                        0xDA => builder.i8x16_min_u(),
+                        0xDE => builder.i8x16_max_u(),
+                        0xEB | 0x56 => builder.v128_or(),
+                        0xDB | 0x54 => builder.v128_and(),
+                        0xEF | 0x57 => builder.v128_xor(),
+                        0xF8 => builder.i8x16_sub(),
+                        0xFC => builder.i8x16_add(),
+                        0xFE => builder.i32x4_add(),
+                        0xFA => builder.i32x4_sub(),
+                        0xFB => builder.i64x2_sub(),
+                        _ => builder.i64x2_add(), // 0xD4
+                    }
+                }
+                builder.v128_store(0);
+            }
+            if !l {
+                builder.const_i32(vreg_addr(reg, true) as i32);
+                builder.v128_const_zero();
+                builder.v128_store(0);
+            }
+        },
+        K::Movmsk => {
+            builder.const_i32(vreg_addr(rm, false) as i32);
+            builder.v128_load(0);
+            builder.i8x16_bitmask();
+            if l {
+                builder.const_i32(vreg_addr(rm, true) as i32);
+                builder.v128_load(0);
+                builder.i8x16_bitmask();
+                builder.const_i32(16);
+                builder.shl_i32();
+                builder.or_i32();
+            }
+            regs.set_i32_zero_ext(builder, reg);
+        },
+        K::Bcast => {
+            builder.const_i32(vreg_addr(rm, false) as i32);
+            builder.load_aligned_i32(0);
+            let v = builder.set_new_local();
+            for &hi in &[false, true] {
+                builder.const_i32(vreg_addr(reg, hi) as i32);
+                if hi && !l {
+                    builder.v128_const_zero();
+                }
+                else {
+                    builder.get_local(&v);
+                    builder.i8x16_splat();
+                }
+                builder.v128_store(0);
+            }
+            builder.free_local(v);
+        },
+        K::MovdTo => {
+            let src = regs.get(builder, rm);
+            builder.const_i32(vreg_addr(reg, false) as i32);
+            builder.get_local_i64(&src);
+            if !w {
+                builder.const_i64(0xFFFF_FFFF);
+                builder.and_i64();
+            }
+            builder.store_aligned_i64(0);
+            builder.const_i32((vreg_addr(reg, false) + 8) as i32);
+            builder.const_i64(0);
+            builder.store_aligned_i64(0);
+            builder.const_i32(vreg_addr(reg, true) as i32);
+            builder.v128_const_zero();
+            builder.v128_store(0);
+        },
+    }
+    if let Some(ptr) = mem {
+        builder.free_local(ptr);
+    }
+    *off = p;
+    Some(())
+}
+
 /// Contexto de compilacion para las salidas por fallo de pagina en los accesos a memoria.
 static mut CUR_REGS: *const LazyRegLocals64 = std::ptr::null();
 static mut CUR_INSTR_RIP: u64 = 0;
@@ -215,7 +648,23 @@ unsafe fn emit_tlb64_fast_check(
     tlb_base: u32,
     required_perms: u64,
 ) {
+    emit_tlb64_fast_check_sz(builder, entry_ptr_local, vaddr_local, tlb_base, required_perms, 8)
+}
+
+unsafe fn emit_tlb64_fast_check_sz(
+    builder: &mut WasmBuilder,
+    entry_ptr_local: &crate::wasmgen::wasm_builder::WasmLocal,
+    vaddr_local: &WasmLocalI64,
+    tlb_base: u32,
+    required_perms: u64,
+    size: u32,
+) {
     let gen_addr = (&TLB64_NONGLOBAL_GEN as *const u64) as u32;
+    if crate::jit::JIT64_VERIFY && required_perms & TLB64_WRITE_OK != 0 {
+        // verificacion: todas las escrituras por la via lenta (para registrarlas)
+        builder.const_i32(0);
+        return;
+    }
 
     // Load entry.tag_and_perms
     builder.get_local(entry_ptr_local);
@@ -246,6 +695,16 @@ unsafe fn emit_tlb64_fast_check(
     builder.shr_u_i64();
     builder.load_fixed_i64(gen_addr);
     builder.eq_i64();
+    // Entradas no globales: el PCID de la entrada (bits 0..11 de phys_page_addr) debe ser
+    // el actual. Sin esto, con CR4.PCIDE y escrituras de CR3 sin vaciado (bit 63), el codigo
+    // generado usaba traducciones de otro proceso y escribia en paginas fisicas ajenas.
+    builder.get_local(entry_ptr_local);
+    builder.load_aligned_i32(tlb_base + 8);
+    builder.const_i32(0xFFF);
+    builder.and_i32();
+    builder.load_fixed_i32((&crate::paging::mmu64::TLB64_PCID32 as *const u32) as u32);
+    builder.eq_i32();
+    builder.and_i32();
     builder.or_i32();
     builder.and_i32();
 
@@ -254,7 +713,7 @@ unsafe fn emit_tlb64_fast_check(
     builder.wrap_i64_to_i32();
     builder.const_i32(0xFFF);
     builder.and_i32();
-    builder.const_i32(0x1000 - 8);
+    builder.const_i32((0x1000 - size) as i32);
     builder.leu_i32();
     builder.and_i32();
 
@@ -478,8 +937,14 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
 
     builder.reset();
 
-    while count < 64 && page_off < 0xFF0 {
+    let mut n_interp = 0u32;
+    'outer: while count + n_interp < 160 && page_off < 0xFF0 {
         CUR_INSTR_RIP = cur_rip;
+        let count_before = count;
+        let mut normal = false;
+        let insn_start = page_off;
+        #[allow(unreachable_code)]
+        loop {
         let mut off = page_off;
         let mut b0 = memory::read8(page_base | off) as u8;
         let mut has_66 = false;
@@ -537,6 +1002,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 0x0F if matches!(op2, 0x57 | 0xEF | 0x58 | 0x59 | 0x5C | 0x5E) => 11,
                 0x0F => 1,
                 0x50..=0x5F | 0xE8 | 0xC3 => 2,
+                0xC4 | 0xC5 => 12,
                 0xA5 | 0xAB => 3,
                 0x89 | 0x8B | 0x8D => 4,
                 0x03 | 0x0B | 0x23 | 0x2B | 0x33 | 0x3B => 5,
@@ -549,6 +1015,14 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
         }
 
         match op {
+            0xC4 | 0xC5 if !has_66 && !has_f2 && !has_f3 && !rex.present => {
+                if compile_vex(builder, &mut regs, page_base, &mut off, cur_rip, page_off, cpl3, op).is_none() {
+                    break;
+                }
+                cur_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
+                page_off = off;
+                count += 1;
+            },
             0x90 if !rex.b => {
                 // NOP
                 cur_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
@@ -789,7 +1263,16 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                     regs.set_i64(builder, 6);
                 }
                 builder.else_();
-                // DF != 0: fall back at next instruction boundary if needed (no-op exit)
+                // DF = 1: no soportado; salir del bloque y que el interprete ejecute esta
+                // instruccion (antes se la saltaba)
+                regs.emit_store_all(builder);
+                builder.const_i32((&CPU64.rip as *const u64) as i32);
+                builder.const_i64(CUR_INSTR_RIP as i64);
+                builder.store_aligned_i64(0);
+                builder.const_i32((&raw const crate::cpu::x86_64::JIT64_FAULT) as i32);
+                builder.const_i32(1);
+                builder.store_aligned_i32(0);
+                builder.return_();
                 builder.block_end();
                 cur_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
                 page_off = off;
@@ -1763,15 +2246,11 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                     builder.shr_u_i64();
                     builder.const_i64(1);
                     builder.and_i64();
-                    let cf_loc = builder.set_new_local_i64();
-                    builder.const_i32((&CPU64.rflags as *const u64) as i32);
-                    builder.load_fixed_i64((&CPU64.rflags as *const u64) as u32);
-                    builder.const_i64(!1i64);
-                    builder.and_i64();
-                    builder.get_local_i64(&cf_loc);
-                    builder.or_i64();
-                    builder.store_aligned_i64(0);
-                    builder.free_local_i64(cf_loc);
+                    // Materializar los flags perezosos y fijar CF (antes solo se tocaba rflags
+                    // y jcc/pushf seguian viendo el CF de lazy_flags: `bt eax,9; jc` tras pushf
+                    // fallaba y el kernel hacia STI con las interrupciones deshabilitadas)
+                    builder.wrap_i64_to_i32();
+                    builder.call_fn1("jit64_set_cf");
 
                     let kind = if op2 == 0xBA { subop } else { match op2 { 0xA3 => 4, 0xAB => 5, 0xB3 => 6, _ => 7 } };
                     if kind != 4 {
@@ -1863,10 +2342,66 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
             },
             _ => break,
         }
+        normal = true;
+        break;
+        }
+        if normal {
+            continue 'outer;
+        }
+        if count > count_before {
+            // instruccion nativa que termina el bloque
+            break 'outer;
+        }
+        // Instruccion no compilada de forma nativa: llamar al interprete para ella y seguir
+        // con el bloque si el flujo continua de forma secuencial.
+        let rd = |k: u32| -> u8 {
+            let a = insn_start + k;
+            if a < 0x1000 { memory::read8(page_base | a) as u8 } else { 0xFF }
+        };
+        if crate::jit::JIT64_DISABLE_MASK & (1 << 13) != 0 {
+            break 'outer;
+        }
+        let Some((len, ends)) = insn_info64(&rd) else { break 'outer };
+        if insn_start + len > 0x1000 || len == 0 || len > 15 {
+            break 'outer;
+        }
+        let next_rip = cur_rip.wrapping_add(len as u64);
+        regs.flush_and_free(builder);
+        let rip_addr = (&CPU64.rip as *const u64) as u32;
+        builder.const_i32(rip_addr as i32);
+        builder.const_i64(cur_rip as i64);
+        builder.store_aligned_i64(0);
+        builder.const_i32(next_rip as u32 as i32);
+        builder.call_fn1_ret("jit64_step_one");
+        n_interp += 1;
+        if ends {
+            builder.drop_();
+            rip_already_written = true;
+            break 'outer;
+        }
+        builder.eqz_i32();
+        builder.if_void();
+        {
+            // salida anticipada: contar las instrucciones nativas ya ejecutadas
+            let ic_addr = instruction_counter as u32;
+            builder.const_i32(ic_addr as i32);
+            builder.load_fixed_i32(ic_addr);
+            builder.const_i32(count as i32);
+            builder.add_i32();
+            builder.store_aligned_i32(0);
+            builder.return_();
+        }
+        builder.block_end();
+        cur_rip = next_rip;
+        page_off = insn_start + len;
     }
 
     CUR_REGS = std::ptr::null();
-    if count == 0 {
+    if count == 0 && n_interp == 0 {
+        return 0;
+    }
+    if count == 0 && n_interp == 1 && rip_already_written {
+        // un bloque de una sola instruccion interpretada no aporta nada
         return 0;
     }
 
@@ -1890,5 +2425,5 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
 
     builder.return_();
     let _ = builder.finish();
-    count
+    count + n_interp
 }

@@ -129,6 +129,8 @@ pub static mut JIT64_BLOCK_RIP: [u64; WASM_TABLE_SIZE as usize] = [u64::MAX; WAS
 #[cfg(feature = "x86_64")]
 pub static mut JIT64_STATS: [u64; 8] = [0; 8]; // [bloques ejecutados, compilaciones, fallos de rip, instr en bloques]
 #[cfg(feature = "x86_64")]
+pub static mut JIT64_INVALIDATIONS: u64 = 0;
+#[cfg(feature = "x86_64")]
 pub static mut JIT64_PAGE_BITS: [u64; 16384] = [0; 16384];
 
 #[cfg(feature = "x86_64")]
@@ -210,6 +212,9 @@ pub unsafe fn jit64_record_hotness(rip: u64, is_user: bool) {
     let page = Page::page_of(phys_addr);
     let (hotness, _) = ctx.entry_points.entry(page).or_insert_with(|| {
         cpu::tlb_set_has_code(page, true);
+        // Las entradas TLB64 ya existentes de esta pagina fisica tienen NOT_CODE: las
+        // escrituras por la via rapida no invalidarian el codigo compilado. Quitarlas.
+        crate::paging::mmu64::tlb64_drop_phys_page(page.to_u32() << 12);
         (0, HashSet::new())
     });
     *hotness = hotness.saturating_add(64);
@@ -2427,6 +2432,7 @@ fn jit_dirty_page_ctx(ctx: &mut JitState, page: Page) {
         unsafe {
             if p < 16384 * 64 && JIT64_PAGE_BITS[p >> 6] & (1u64 << (p & 63)) != 0 {
                 JIT64_PAGE_BITS[p >> 6] &= !(1u64 << (p & 63));
+                JIT64_INVALIDATIONS += 1;
                 get_jit64().invalidate_page(crate::addr::PhysPage::from_u32(page.to_u32()));
             }
         }

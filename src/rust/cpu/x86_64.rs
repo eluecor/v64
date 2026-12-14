@@ -7600,6 +7600,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                         };
                         if !memory::in_mapped_range(p_dst & !0xFFF) {
                             crate::jit::jit_dirty_page(crate::page::Page::page_of(p_dst));
+                            memory::wlog(p_dst, (chunk * elem_size) as u32);
                             if is_stos {
                                 let byte_len = (chunk * elem_size) as usize;
                                 if elem_size == 1 {
@@ -13953,6 +13954,66 @@ pub unsafe extern "C" fn safe_write64_tlb_slow_jit(
         memory::write8(phys, ((value >> (i * 8)) & 0xFF) as i32);
     }
     0
+}
+
+/// Ejecuta con el interprete la instruccion en RIP desde dentro de un bloque JIT64.
+/// Devuelve 1 si la ejecucion sigue de forma secuencial en `next_lo` (32 bits bajos de RIP).
+#[no_mangle]
+pub unsafe extern "C" fn jit64_step_one(next_lo: i32) -> i32 {
+    let inval = crate::jit::JIT64_INVALIDATIONS;
+    if crate::cpu::cpu::OPHIST_ON {
+        crate::cpu::cpu::ophist_record_pub(CPU64.rip, *cpl == 3);
+    }
+    match step64_exclusive_opcode() {
+        Ok(true) => {},
+        Ok(false) => crate::cpu::cpu::cycle_64bit_fallback_pub(),
+        Err(()) => {
+            *crate::cpu::global_pointers::instruction_counter += 1;
+            return 0;
+        },
+    }
+    *crate::cpu::global_pointers::instruction_counter += 1;
+    if crate::jit::JIT64_INVALIDATIONS != inval
+        || crate::cpu::cpu::IRQ_CHECK_PENDING
+        || *crate::cpu::global_pointers::in_hlt
+        || !crate::cpu::cpu::is_64bit_mode()
+    {
+        return 0;
+    }
+    (CPU64.rip as u32 == next_lo as u32) as i32
+}
+
+/// Via lenta de `gen_vec_ptr`: puntero a la memoria invitada para un acceso vectorial de
+/// `flags & 0xFF` bytes (bit 8: escritura, bit 9: CPL3). 0 si no es posible sin fallo ni cruce.
+#[no_mangle]
+pub unsafe extern "C" fn jit64_vec_ptr_slow(vaddr: u64, flags: i32) -> i32 {
+    let size = (flags & 0xFF) as u64;
+    let write = flags & 0x100 != 0;
+    let user = flags & 0x200 != 0;
+    if (vaddr & 0xFFF) + size > 0x1000 {
+        return 0;
+    }
+    if translate_address_vaddr(vaddr, write, user, true, false, false).is_err() {
+        return 0;
+    }
+    let Ok(phys) = translate_address_vaddr(vaddr, write, user, true, true, false) else { return 0 };
+    if memory::in_mapped_range(phys) {
+        return 0;
+    }
+    if write {
+        crate::jit::jit_dirty_page(crate::page::Page::page_of(phys));
+        memory::wlog(phys, size as u32);
+    }
+    (memory::mem8 as u32).wrapping_add(phys) as i32
+}
+
+/// Materializa los flags y fija CF (BT/BTS/BTR/BTC compilados por el JIT64).
+#[no_mangle]
+pub unsafe extern "C" fn jit64_set_cf(cf: i32) {
+    let f = CPU64.lazy_flags.materialize_into_rflags(CPU64.rflags);
+    let f = (f & !1) | (cf as u64 & 1);
+    CPU64.rflags = f;
+    CPU64.lazy_flags.set_materialized(f);
 }
 
 /// Guarda el CF actual en `saved_cf` (antes de un INC/DEC compilado por el JIT64).

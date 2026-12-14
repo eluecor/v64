@@ -3933,6 +3933,77 @@ pub unsafe fn main_loop() -> f64 {
     return 0.0;
 }
 
+/// Histograma de opcodes ejecutados por el interprete en modo 64 bits (diagnostico)
+#[cfg(feature = "x86_64")]
+pub static mut OPHIST_ON: bool = false;
+#[cfg(feature = "x86_64")]
+pub static mut OPHIST: [u32; 2048] = [0; 2048];
+
+#[no_mangle]
+#[cfg(feature = "x86_64")]
+pub unsafe fn ophist_enable(on: bool) { OPHIST_ON = on; }
+
+#[cfg(feature = "x86_64")]
+pub unsafe fn ophist_record_pub(rip: u64, is_user: bool) { ophist_record(rip, is_user) }
+
+#[cfg(feature = "x86_64")]
+unsafe fn ophist_record(rip: u64, is_user: bool) {
+    static mut N: u32 = 0;
+    N = N.wrapping_add(1);
+    if N & 31 != 0 { return; }
+    let _ = is_user;
+    let c = &crate::cpu::x86_64::CPU64;
+    if !(c.rip_cache_valid && c.rip_cache_page == rip & !0xFFF) { return; }
+    let p = c.rip_cache_phys_base | (rip as u32 & 0xFFF);
+    if (p & 0xFFF) > 0xFF0 { return; }
+    let mut i = 0;
+    let mut b = memory::read8(p) as u8;
+    let mut pfx = 0u32;
+    while matches!(b, 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3 | 0x2E | 0x3E | 0x26 | 0x36 | 0x64 | 0x65) && i < 6 {
+        if b == 0x66 { pfx = 1 } else if b == 0xF3 { pfx = 2 } else if b == 0xF2 { pfx = 3 }
+        i += 1;
+        b = memory::read8(p + i) as u8;
+    }
+    if (0x40..=0x4F).contains(&b) { i += 1; b = memory::read8(p + i) as u8; }
+    let key = if b == 0x0F {
+        let o = memory::read8(p + i + 1) as u32;
+        if o == 0x38 { 1280 + (memory::read8(p + i + 2) as u32) } else if o == 0x3A { 1536 + (memory::read8(p + i + 2) as u32) } else { 256 + o }
+    } else if b == 0xC5 {
+        512 + memory::read8(p + i + 2) as u32
+    } else if b == 0xC4 {
+        let map = memory::read8(p + i + 1) & 0x1F;
+        let o = memory::read8(p + i + 3) as u32;
+        match map { 1 => 512 + o, 2 => 768 + o, 3 => 1024 + o, _ => 1792 + o }
+    } else { b as u32 };
+    let _ = pfx;
+    OPHIST[(key & 2047) as usize] += 1;
+}
+
+#[no_mangle]
+#[cfg(feature = "x86_64")]
+pub unsafe fn ophist_text() -> u32 {
+    use std::fmt::Write;
+    let mut v: Vec<(u32, usize)> = (0..2048).map(|k| (OPHIST[k], k)).filter(|x| x.0 > 0).collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    let total: u64 = v.iter().map(|x| x.0 as u64).sum();
+    let mut out = String::new();
+    let _ = writeln!(out, "total {}", total);
+    for (n, k) in v.iter().take(70) {
+        let name = match k >> 8 { 0 => format!("{:02x}", k & 255), 1 => format!("0f {:02x}", k & 255), 2 => format!("VEX.0f {:02x}", k & 255), 3 => format!("VEX.0f38 {:02x}", k & 255), 4 => format!("VEX.0f3a {:02x}", k & 255), 5 => format!("0f38 {:02x}", k & 255), 6 => format!("0f3a {:02x}", k & 255), _ => format!("VEX.? {:02x}", k & 255) };
+        let _ = writeln!(out, "{:6.2}% {}", 100.0 * *n as f64 / total.max(1) as f64, name);
+    }
+    #[allow(static_mut_refs)]
+    {
+        IRQ_RING_TEXT.clear();
+        IRQ_RING_TEXT.extend_from_slice(&(out.len() as u32).to_le_bytes());
+        IRQ_RING_TEXT.extend_from_slice(out.as_bytes());
+        IRQ_RING_TEXT.as_ptr() as u32
+    }
+}
+
+#[cfg(feature = "x86_64")]
+pub unsafe fn cycle_64bit_fallback_pub() { cycle_64bit_fallback() }
+
 #[cfg(feature = "x86_64")]
 #[inline(never)]
 unsafe fn cycle_64bit_fallback() {
@@ -3999,30 +4070,58 @@ unsafe fn jit64_verify_dispatch(cur_rip: u64, is_user: bool) -> bool {
     static mut REPORTED: u32 = 0;
     let pre = snap64();
     let ic0 = *instruction_counter;
-    if !crate::jit::jit64_try_dispatch(cur_rip, is_user) {
+    memory::WLOG.clear();
+    memory::WLOG_SIDE = false;
+    memory::WLOG_ON = true;
+    let ok = crate::jit::jit64_try_dispatch(cur_rip, is_user);
+    memory::WLOG_ON = false;
+    if !ok {
         return false;
     }
     let idx = crate::jit::JIT64_LAST_INDEX as usize;
-    // cada bloque se verifica solo sus primeras 8 ejecuciones (si no, el arranque es eterno)
-    if crate::jit::JIT64_VERIFY_TIMES[idx] >= 8 && crate::jit::JIT64_BLOCK_RIP[idx] == cur_rip {
+    // cada bloque se verifica solo sus primeras ejecuciones (si no, el arranque es eterno)
+    if crate::jit::JIT64_VERIFY_TIMES[idx] >= 4 && crate::jit::JIT64_BLOCK_RIP[idx] == cur_rip {
+        return true;
+    }
+    if memory::WLOG_SIDE {
+        // E/S o MMIO: no se puede repetir con el interprete sin efectos dobles
         return true;
     }
     crate::jit::JIT64_VERIFY_TIMES[idx] = crate::jit::JIT64_VERIFY_TIMES[idx].saturating_add(1);
     let count = crate::jit::JIT64_BLOCK_COUNT[idx];
     let post_jit = snap64();
     let ic_jit = *instruction_counter;
+    // valores escritos por el JIT y deshacer sus escrituras
+    let jit_log = std::mem::take(&mut memory::WLOG);
+    let mut jit_vals: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
+    let mut orig: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
+    for &(a, _) in jit_log.iter() {
+        jit_vals.insert(a, *memory::mem8.offset(a as isize));
+    }
+    for &(a, old) in jit_log.iter().rev() {
+        *memory::mem8.offset(a as isize) = old;
+        orig.insert(a, old);
+    }
+    full_clear_tlb();
     restore64(&pre);
+    memory::WLOG.clear();
+    memory::WLOG_ON = true;
     let mut steps = 0;
-    while steps < count + 2 {
-        if crate::cpu::x86_64::CPU64.rip == post_jit.rip && steps > 0 {
-            break;
-        }
+    let target = ic_jit.wrapping_sub(ic0).min(count + 2).max(1);
+    while steps < target {
         match crate::cpu::x86_64::step64_exclusive_opcode() {
             Ok(true) => {},
             Ok(false) => cycle_64bit_fallback(),
             Err(()) => break,
         }
         steps += 1;
+    }
+    memory::WLOG_ON = false;
+    let int_log = std::mem::take(&mut memory::WLOG);
+    for &(a, old) in int_log.iter().rev() {
+        if !jit_vals.contains_key(&a) {
+            orig.insert(a, old);
+        }
     }
     *instruction_counter = ic0.wrapping_add(steps);
     let post_int = snap64();
@@ -4044,17 +4143,38 @@ unsafe fn jit64_verify_dispatch(cur_rip: u64, is_user: bool) -> bool {
             let _ = write!(diff, " xmm{}: int={:x?} jit={:x?}", r, post_int.xmm[r].u64, post_jit.xmm[r].u64);
         }
     }
+    for r in 0..16 {
+        if post_int.ymm_hi[r].u64 != post_jit.ymm_hi[r].u64 {
+            let _ = write!(diff, " ymmhi{}: int={:x?} jit={:x?}", r, post_int.ymm_hi[r].u64, post_jit.ymm_hi[r].u64);
+        }
+    }
+    let mut nmem = 0;
+    let mut addrs: Vec<u32> = orig.keys().copied().collect();
+    addrs.sort();
+    for a in addrs {
+        let iv = *memory::mem8.offset(a as isize);
+        let jv = *jit_vals.get(&a).unwrap_or(&orig[&a]);
+        if iv != jv {
+            if nmem < 8 {
+                let _ = write!(diff, " mem[{:#x}] int={:02x} jit={:02x} orig={:02x}", a, iv, jv, orig[&a]);
+            }
+            nmem += 1;
+        }
+    }
+    if nmem > 8 {
+        let _ = write!(diff, " (+{} bytes)", nmem - 8);
+    }
     if !diff.is_empty() && REPORTED < 60 {
         REPORTED += 1;
         let mut bytes = String::new();
         if let Ok(p) = crate::paging::mmu64::translate_address64(cur_rip, false, is_user, false, false, false) {
-            for k in 0..24u32 {
-                let _ = write!(bytes, "{:02x} ", memory::read8(p + k));
+            for k in 0..32u32 {
+                let _ = write!(bytes, "{:02x}", memory::read8(p + k));
             }
         }
         console_log!(
-            "JIT64-VERIFY bloque rip={:#x} n={} pasos={} ic_jit={} pre_rflags={:#x}{} | bytes: {}",
-            cur_rip, count, steps, ic_jit.wrapping_sub(ic0), pre.rflags, diff, bytes
+            "JIT64-VERIFY rip={:#x} n={} pasos={} ic_jit={} fl={:#x} bytes: {}|{}",
+            cur_rip, count, steps, ic_jit.wrapping_sub(ic0), pre.rflags, bytes, diff
         );
     }
     true
@@ -4106,6 +4226,9 @@ pub unsafe fn do_many_cycles_native() {
                     TRACE64_POS = TRACE64_POS.wrapping_add(1);
                 }
                 continue;
+            }
+            if OPHIST_ON {
+                ophist_record(cur_rip, is_user);
             }
             let __rsp_before = crate::cpu::x86_64::CPU64.reg64[4];
             let __r = crate::cpu::x86_64::step64_exclusive_opcode();
@@ -5524,6 +5647,7 @@ unsafe fn device_lower_irq(i: u8) {
 }
 
 pub fn io_port_read8(port: i32) -> i32 {
+    unsafe { memory::wlog_side() };
     unsafe {
         match port {
             0x20 => pic::port20_read() as i32,
@@ -5536,10 +5660,11 @@ pub fn io_port_read8(port: i32) -> i32 {
         }
     }
 }
-pub fn io_port_read16(port: i32) -> i32 { unsafe { js::io_port_read16(port) } }
-pub fn io_port_read32(port: i32) -> i32 { unsafe { js::io_port_read32(port) } }
+pub fn io_port_read16(port: i32) -> i32 { unsafe { memory::wlog_side(); js::io_port_read16(port) } }
+pub fn io_port_read32(port: i32) -> i32 { unsafe { memory::wlog_side(); js::io_port_read32(port) } }
 
 pub fn io_port_write8(port: i32, value: i32) {
+    unsafe { memory::wlog_side() };
     unsafe {
         #[cfg(feature = "x86_64")]
         match port {
@@ -5582,8 +5707,8 @@ pub fn io_port_write8(port: i32, value: i32) {
         }
     }
 }
-pub fn io_port_write16(port: i32, value: i32) { unsafe { js::io_port_write16(port, value) } }
-pub fn io_port_write32(port: i32, value: i32) { unsafe { js::io_port_write32(port, value) } }
+pub fn io_port_write16(port: i32, value: i32) { unsafe { memory::wlog_side(); js::io_port_write16(port, value) } }
+pub fn io_port_write32(port: i32, value: i32) { unsafe { memory::wlog_side(); js::io_port_write32(port, value) } }
 
 #[no_mangle]
 #[cfg(debug_assertions)]

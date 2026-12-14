@@ -72,6 +72,9 @@ async ([wasm, bz, rd, cmdline, extra]) => {
   if (extra && extra.jit64_disable) {
     emu.add_listener('emulator-ready', () => emu.v86.cpu.wm.exports.jit64_set_disable_mask(extra.jit64_disable));
   }
+  if (extra && extra.ophist) {
+    emu.add_listener('emulator-ready', () => emu.v86.cpu.wm.exports.ophist_enable(1));
+  }
   if (extra && extra.jit64_verify) {
     emu.add_listener('emulator-ready', () => emu.v86.cpu.wm.exports.jit64_set_verify(1));
   }
@@ -129,7 +132,7 @@ with sync_playwright() as p:
                 a._log_n = n0 + len(new)
                 for line in new:
                     if not NOISE.search(line):
-                        logf.write(line[:400] + "\n")
+                        logf.write(line[:1500] + "\n")
                 logf.flush()
             except Exception:
                 pass
@@ -183,7 +186,7 @@ with sync_playwright() as p:
     try:
         for line in pg.evaluate("n => window.__log.slice(n)", getattr(a, "_log_n", 0)):
             if not NOISE.search(line):
-                logf.write(line[:400] + "\n")
+                logf.write(line[:1500] + "\n")
         top = pg.evaluate("[...window.__logcount.entries()].sort((a,b)=>b[1]-a[1]).slice(0,15)")
         logf.write("---- mensajes mas repetidos ----\n")
         for k, n in top:
@@ -205,7 +208,7 @@ with sync_playwright() as p:
         pass
 
 el = time.time() - t0
-print(f"tiempo={el:.0f}s marcador={'SI' if a.marker in s else 'NO'} bytes_serie={len(s)} "
+print(f"tiempo={el:.0f}s marcador={'SI' if a.marker in s else 'NO'} t_marcador={(seen_at - t0) if seen_at else -1:.0f}s bytes_serie={len(s)} "
       f"sin_cambios_desde={time.time()-last_change:.0f}s")
 print("----- ultimas lineas serie -----")
 print("\n".join(s.replace("\r", "").splitlines()[-25:]))

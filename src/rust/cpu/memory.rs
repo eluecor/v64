@@ -123,7 +123,7 @@ pub fn read8(addr: PhysAddr) -> i32 {
                         & 0xFF
                 };
             }
-            unsafe { ext::mmap_read8(addr) }
+            unsafe { wlog_side(); ext::mmap_read8(addr) }
         }
     }
     else {
@@ -174,7 +174,7 @@ pub fn read32s(addr: PhysAddr) -> i32 {
                     crate::cpu::hpet::read32(addr - crate::cpu::hpet::HPET_MEM_ADDRESS) as i32
                 };
             }
-            unsafe { ext::mmap_read32(addr) }
+            unsafe { wlog_side(); ext::mmap_read32(addr) }
         }
     }
     else {
@@ -221,6 +221,35 @@ pub unsafe fn read128(addr: PhysAddr) -> reg128 {
 }
 
 #[no_mangle]
+/// Registro de escrituras (modo verificacion del JIT64): (direccion fisica, byte anterior).
+pub static mut WLOG_ON: bool = false;
+pub static mut WLOG_SIDE: bool = false;
+pub static mut WLOG: Vec<(u32, u8)> = Vec::new();
+
+#[inline(always)]
+pub unsafe fn wlog(addr: PhysAddr, len: u32) {
+    if WLOG_ON {
+        wlog_slow(addr, len)
+    }
+}
+#[inline(never)]
+#[allow(static_mut_refs)]
+pub unsafe fn wlog_slow(addr: PhysAddr, len: u32) {
+    if WLOG.len() > (1 << 20) {
+        WLOG_SIDE = true;
+        return;
+    }
+    for i in 0..len {
+        WLOG.push((addr + i, *mem8.offset((addr + i) as isize)));
+    }
+}
+#[inline(always)]
+pub unsafe fn wlog_side() {
+    if WLOG_ON {
+        WLOG_SIDE = true;
+    }
+}
+
 pub unsafe fn write8(addr: PhysAddr, value: i32) {
     if in_mapped_range(addr) {
         mmap_write8(addr, value & 0xFF);
@@ -232,6 +261,7 @@ pub unsafe fn write8(addr: PhysAddr, value: i32) {
 }
 
 pub unsafe fn write8_no_mmap_or_dirty_check(addr: PhysAddr, value: i32) {
+    wlog(addr, 1);
     *mem8.offset(addr as isize) = value as u8
 }
 
@@ -246,6 +276,7 @@ pub unsafe fn write16(addr: PhysAddr, value: i32) {
     };
 }
 pub unsafe fn write16_no_mmap_or_dirty_check(addr: PhysAddr, value: i32) {
+    wlog(addr, 2);
     ptr::write_unaligned(mem8.offset(addr as isize) as *mut u16, value as u16)
 }
 
@@ -261,22 +292,27 @@ pub unsafe fn write32(addr: PhysAddr, value: i32) {
 }
 
 pub unsafe fn write32_no_mmap_or_dirty_check(addr: PhysAddr, value: i32) {
+    wlog(addr, 4);
     ptr::write_unaligned(mem8.offset(addr as isize) as *mut i32, value)
 }
 
 pub unsafe fn write64_no_mmap_or_dirty_check(addr: PhysAddr, value: u64) {
+    wlog(addr, 8);
     ptr::write_unaligned(mem8.offset(addr as isize) as *mut u64, value)
 }
 
 pub unsafe fn write128_no_mmap_or_dirty_check(addr: PhysAddr, value: reg128) {
+    wlog(addr, 16);
     ptr::write_unaligned(mem8.offset(addr as isize) as *mut reg128, value)
 }
 
 pub unsafe fn memset_no_mmap_or_dirty_check(addr: PhysAddr, value: u8, count: u32) {
+    wlog(addr, count);
     ptr::write_bytes(mem8.offset(addr as isize), value, count as usize);
 }
 
 pub unsafe fn memcpy_no_mmap_or_dirty_check(src_addr: PhysAddr, dst_addr: PhysAddr, count: u32) {
+    wlog(dst_addr, count);
     dbg_assert!(src_addr < *memory_size);
     dbg_assert!(dst_addr < *memory_size);
     ptr::copy(
@@ -304,6 +340,7 @@ pub unsafe fn mmap_write8(addr: PhysAddr, value: i32) {
         *vga_mem8.offset((addr - VGA_LFB_ADDRESS) as isize) = value as u8
     }
     else {
+        wlog_side();
         ext::mmap_write8(addr, value)
     }
 }
@@ -316,6 +353,7 @@ pub unsafe fn mmap_write16(addr: PhysAddr, value: i32) {
         )
     }
     else {
+        wlog_side();
         ext::mmap_write16(addr, value)
     }
 }
@@ -341,6 +379,7 @@ pub unsafe fn mmap_write32(addr: PhysAddr, value: i32) {
             crate::cpu::hpet::write32(addr - crate::cpu::hpet::HPET_MEM_ADDRESS, value as u32);
             return;
         }
+        wlog_side();
         ext::mmap_write32(addr, value)
     }
 }
@@ -353,6 +392,7 @@ pub unsafe fn mmap_write64(addr: PhysAddr, value: u64) {
         )
     }
     else {
+        wlog_side();
         ext::mmap_write64(addr, value as i32, (value >> 32) as i32)
     }
 }
@@ -369,6 +409,7 @@ pub unsafe fn mmap_write128(addr: PhysAddr, v0: u64, v1: u64) {
         )
     }
     else {
+        wlog_side();
         ext::mmap_write128(
             addr,
             v0 as i32,

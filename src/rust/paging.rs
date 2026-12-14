@@ -94,6 +94,8 @@ pub mod mmu64 {
     pub static mut TLB64_CR3: u64 = 0;
     pub static mut TLB64_CR2: u64 = 0;
     pub static mut TLB64_PCID: u16 = 0;
+    /// Copia de `TLB64_PCID` como u32, leida por el codigo generado por el JIT64.
+    pub static mut TLB64_PCID32: u32 = 0;
     /// Current non-global TLB generation (1..=31) stored in `tag_and_perms` bits 7..11.
     pub static mut TLB64_NONGLOBAL_GEN: u64 = 1;
 
@@ -107,6 +109,7 @@ pub mod mmu64 {
             let no_flush = (new_cr3 & (1u64 << 63)) != 0;
             TLB64_CR3 = new_cr3 & !(1u64 << 63);
             TLB64_PCID = new_pcid;
+            TLB64_PCID32 = new_pcid as u32;
             if !no_flush {
                 tlb64_clear_pcid(new_pcid);
             }
@@ -114,6 +117,7 @@ pub mod mmu64 {
         else {
             TLB64_CR3 = new_cr3;
             TLB64_PCID = 0;
+            TLB64_PCID32 = 0;
             tlb64_clear_non_global();
         }
     }
@@ -191,6 +195,18 @@ pub mod mmu64 {
         TLB64_NONGLOBAL_GEN = 1;
         for entry in TLB64.iter_mut() {
             if entry.tag_and_perms != 0 && (entry.tag_and_perms & TLB64_GLOBAL) == 0 {
+                *entry = TlbEntry64::INVALID;
+            }
+        }
+    }
+
+    /// Invalida las entradas TLB64 que apuntan a la pagina fisica `phys` (la pagina pasa a
+    /// contener codigo compilado y hay que recalcular NOT_CODE).
+    pub unsafe fn tlb64_drop_phys_page(phys: u32) {
+        crate::cpu::x86_64::invalidate_rip_cache();
+        let target = phys & !0xFFF;
+        for entry in TLB64.iter_mut() {
+            if entry.tag_and_perms != 0 && (entry.phys_page_addr & !0xFFF) == target {
                 *entry = TlbEntry64::INVALID;
             }
         }
