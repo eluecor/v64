@@ -13887,31 +13887,39 @@ unsafe fn sync_legacy_rax_rdx_to_x64() {
     CPU64.reg64[2] = (*reg32.add(2) as u32) as u64;
 }
 
+/// 1 si un acceso a memoria de un bloque JIT64 habria provocado un fallo de pagina: el
+/// bloque sale sin completar la instruccion y el interprete la reejecuta (y entrega el fallo).
+pub static mut JIT64_FAULT: i32 = 0;
+
+#[inline(always)]
+unsafe fn jit64_translate(vaddr: u64, write: bool, user: bool) -> Option<u32> {
+    // primero sin efectos (no entrega #PF); si es valida, otra vez con efectos (bits A/D)
+    if translate_address_vaddr(vaddr, write, user, true, false, false).is_err() {
+        JIT64_FAULT = 1;
+        return None;
+    }
+    match translate_address_vaddr(vaddr, write, user, true, true, false) {
+        Ok(p) => Some(p),
+        Err(()) => {
+            JIT64_FAULT = 1;
+            None
+        },
+    }
+}
+
 /// Slow-path trampoline for JIT 64-bit memory reads via `TLB64` / PML4.
 #[no_mangle]
 pub unsafe extern "C" fn safe_read64_tlb_slow_jit(vaddr: u64, cpl3: i32) -> u64 {
+    crate::jit::JIT64_STATS[4] += 1;
     let user = cpl3 != 0;
-    let phys0 = match translate_address_vaddr(vaddr, false, user, true, true, false) {
-        Ok(p) => p,
-        Err(()) => return 0,
-    };
+    let Some(phys0) = jit64_translate(vaddr, false, user) else { return 0 };
     if (vaddr & 0xFFF) <= 0x1000 - 8 {
         return memory::read64s(phys0) as u64;
     }
     // Page-crossing 64-bit read
     let mut val = 0u64;
     for i in 0..8u64 {
-        let phys = match translate_address_vaddr(
-            vaddr.wrapping_add(i),
-            false,
-            user,
-            true,
-            true,
-            false,
-        ) {
-            Ok(p) => p,
-            Err(()) => return 0,
-        };
+        let Some(phys) = jit64_translate(vaddr.wrapping_add(i), false, user) else { return 0 };
         val |= ((memory::read8(phys) as u8) as u64) << (i * 8);
     }
     val
@@ -13925,36 +13933,38 @@ pub unsafe extern "C" fn safe_write64_tlb_slow_jit(
     value: u64,
     _reserved: i32,
 ) -> i32 {
+    crate::jit::JIT64_STATS[5] += 1;
     let user = cpl3 != 0;
-    let phys0 = match translate_address_vaddr(vaddr, true, user, true, true, false) {
-        Ok(p) => p,
-        Err(()) => return 1,
-    };
+    // comprobar ambas paginas antes de escribir nada
+    if jit64_translate(vaddr, true, user).is_none() {
+        return 1;
+    }
+    if (vaddr & 0xFFF) > 0x1000 - 8 && jit64_translate(vaddr.wrapping_add(7), true, user).is_none() {
+        return 1;
+    }
+    let phys0 = jit64_translate(vaddr, true, user).unwrap();
     if (vaddr & 0xFFF) <= 0x1000 - 8 && !memory::in_mapped_range(phys0) {
         crate::jit::jit_dirty_page(crate::page::Page::page_of(phys0));
         mem64_write64(phys0, value);
         return 0;
     }
     for i in 0..8u64 {
-        let phys = match translate_address_vaddr(
-            vaddr.wrapping_add(i),
-            true,
-            user,
-            true,
-            true,
-            false,
-        ) {
-            Ok(p) => p,
-            Err(()) => return 1,
-        };
+        let Some(phys) = jit64_translate(vaddr.wrapping_add(i), true, user) else { return 1 };
         memory::write8(phys, ((value >> (i * 8)) & 0xFF) as i32);
     }
     0
 }
 
+/// Guarda el CF actual en `saved_cf` (antes de un INC/DEC compilado por el JIT64).
+#[no_mangle]
+pub unsafe extern "C" fn jit64_save_cf() {
+    CPU64.lazy_flags.saved_cf = CPU64.lazy_flags.eval_cf() as u32;
+}
+
 /// Evaluates an x86-64 condition code `cc` (`0..=15`) against `CPU64.lazy_flags` / `CPU64.rflags`.
 #[no_mangle]
 pub unsafe extern "C" fn jit64_eval_cc(cc: u32) -> i32 {
+    crate::jit::JIT64_STATS[6] += 1;
     let f = CPU64.lazy_flags.materialize_into_rflags(CPU64.rflags);
     CPU64.rflags = f;
     CPU64.lazy_flags.set_materialized(f);

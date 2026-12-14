@@ -4003,6 +4003,11 @@ unsafe fn jit64_verify_dispatch(cur_rip: u64, is_user: bool) -> bool {
         return false;
     }
     let idx = crate::jit::JIT64_LAST_INDEX as usize;
+    // cada bloque se verifica solo sus primeras 8 ejecuciones (si no, el arranque es eterno)
+    if crate::jit::JIT64_VERIFY_TIMES[idx] >= 8 && crate::jit::JIT64_BLOCK_RIP[idx] == cur_rip {
+        return true;
+    }
+    crate::jit::JIT64_VERIFY_TIMES[idx] = crate::jit::JIT64_VERIFY_TIMES[idx].saturating_add(1);
     let count = crate::jit::JIT64_BLOCK_COUNT[idx];
     let post_jit = snap64();
     let ic_jit = *instruction_counter;
@@ -5419,6 +5424,32 @@ pub unsafe fn irq_ring_add(kind: u8, irq: u8) {
 
 #[cfg(feature = "x86_64")]
 static mut IRQ_RING_TEXT: Vec<u8> = Vec::new();
+
+/// Estado basico de la CPU como texto (para el arnes)
+#[no_mangle]
+#[cfg(feature = "x86_64")]
+pub unsafe fn dbg_cpu_text() -> u32 {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = write!(out, "lm={} m64={} rip={:#x} eip={:#x} cpl={} cr0={:#x} cr3={:#x} ic={} hlt={} IF={} pm={}",
+        is_long_mode_active(), is_64bit_mode(), crate::cpu::x86_64::CPU64.rip, *instruction_pointer,
+        *cpl, *cr, *cr.offset(3), *instruction_counter, *in_hlt, *flags & FLAG_INTERRUPT != 0, *protected_mode);
+    if let Ok(p) = crate::paging::mmu64::translate_address64(crate::cpu::x86_64::CPU64.rip, false, false, false, false, false) {
+        let _ = write!(out, " bytes:");
+        for k in 0..8u32 { let _ = write!(out, " {:02x}", memory::read8(p + k)); }
+    }
+    let st = crate::jit::JIT64_STATS;
+    let _ = write!(out, " jit64[bloques={} compil={} rip_mal={} instr_bloques={} lect_lentas={} escr_lentas={} eval_cc={}]", st[0], st[1], st[2], st[3], st[4], st[5], st[6]);
+    let _ = write!(out, " regs:");
+    for r in 0..16 { let _ = write!(out, " {:x}", crate::cpu::x86_64::CPU64.reg64[r]); }
+    #[allow(static_mut_refs)]
+    {
+        IRQ_RING_TEXT.clear();
+        IRQ_RING_TEXT.extend_from_slice(&(out.len() as u32).to_le_bytes());
+        IRQ_RING_TEXT.extend_from_slice(out.as_bytes());
+        IRQ_RING_TEXT.as_ptr() as u32
+    }
+}
 
 /// Devuelve un puntero a [len: u32][texto] con el contenido del anillo (para el arnes)
 #[no_mangle]

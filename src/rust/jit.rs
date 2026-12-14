@@ -107,34 +107,78 @@ pub static mut JIT64_BLOCK_COUNT: [u32; WASM_TABLE_SIZE as usize] = [0; WASM_TAB
 pub static mut JIT64_VERIFY: bool = false;
 #[cfg(feature = "x86_64")]
 pub static mut JIT64_LAST_INDEX: u32 = 0;
+#[cfg(feature = "x86_64")]
+pub static mut JIT64_VERIFY_TIMES: [u8; WASM_TABLE_SIZE as usize] = [0; WASM_TABLE_SIZE as usize];
 
 #[no_mangle]
 #[cfg(feature = "x86_64")]
 pub unsafe fn jit64_set_verify(on: bool) { JIT64_VERIFY = on; }
 
 #[cfg(feature = "x86_64")]
+pub static mut JIT64_DISABLE_MASK: u32 = 0;
+
+#[no_mangle]
+#[cfg(feature = "x86_64")]
+pub unsafe fn jit64_set_disable_mask(m: u32) { JIT64_DISABLE_MASK = m; }
+
+#[cfg(feature = "x86_64")]
 pub static mut JIT64_BLOCK_RIP: [u64; WASM_TABLE_SIZE as usize] = [u64::MAX; WASM_TABLE_SIZE as usize];
+
+/// Mapa de bits de paginas fisicas con algun bloque JIT64 registrado (evita traducir y
+/// buscar en la cache en cada instruccion de paginas sin codigo compilado).
+#[cfg(feature = "x86_64")]
+pub static mut JIT64_STATS: [u64; 8] = [0; 8]; // [bloques ejecutados, compilaciones, fallos de rip, instr en bloques]
+#[cfg(feature = "x86_64")]
+pub static mut JIT64_PAGE_BITS: [u64; 16384] = [0; 16384];
+
+#[cfg(feature = "x86_64")]
+#[inline(always)]
+pub unsafe fn jit64_page_bit(page: u32) -> bool {
+    let p = page as usize;
+    p < 16384 * 64 && JIT64_PAGE_BITS[p >> 6] & (1u64 << (p & 63)) != 0
+}
+
+#[cfg(feature = "x86_64")]
+#[inline(always)]
+unsafe fn jit64_rip_phys(rip: u64, is_user: bool) -> Option<u32> {
+    let c = &crate::cpu::x86_64::CPU64;
+    if c.rip_cache_valid && c.rip_cache_page == rip & !0xFFF && (c.rip_cache_cpl == 3) == is_user {
+        return Some(c.rip_cache_phys_base | (rip as u32 & 0xFFF));
+    }
+    crate::paging::mmu64::translate_address64(rip, false, is_user, true, false, true).ok()
+}
 
 #[cfg(feature = "x86_64")]
 pub unsafe fn jit64_try_dispatch(rip: u64, is_user: bool) -> bool {
     if JIT_DISABLED {
         return false;
     }
-    let phys_addr = match crate::paging::mmu64::translate_address64(
-        rip, false, is_user, true, false, true,
-    ) {
-        Ok(p) => p,
-        Err(()) => return false,
+    let phys_addr = match jit64_rip_phys(rip, is_user) {
+        Some(p) => p,
+        None => return false,
     };
+    if !jit64_page_bit(phys_addr >> 12) {
+        return false;
+    }
     if let Some(wasm_table_index) = jit64_lookup_cached(phys_addr, is_user) {
         if JIT64_BLOCK_RIP[wasm_table_index as usize] != rip {
+            JIT64_STATS[2] += 1;
             return false;
         }
         JIT64_LAST_INDEX = wasm_table_index;
+        JIT64_STATS[0] += 1;
+        JIT64_STATS[3] += JIT64_BLOCK_COUNT[wasm_table_index as usize] as u64;
+        crate::cpu::x86_64::JIT64_FAULT = 0;
         cpu::wasm::call_indirect1(
             wasm_table_index as i32 + cpu::WASM_TABLE_OFFSET as i32,
             0,
         );
+        if crate::cpu::x86_64::JIT64_FAULT != 0 {
+            // el bloque se detuvo en una instruccion que provoca fallo de pagina: que la
+            // ejecute el interprete (entregara el #PF correctamente)
+            crate::cpu::x86_64::JIT64_FAULT = 0;
+            return false;
+        }
         return true;
     }
     false
@@ -145,14 +189,19 @@ pub unsafe fn jit64_record_hotness(rip: u64, is_user: bool) {
     if JIT_DISABLED || JIT_COMPILATIONS_THIS_TICK >= MAX_JIT_COMPILATIONS_PER_TICK {
         return;
     }
-    let phys_addr = match crate::paging::mmu64::translate_address64(
-        rip, false, is_user, true, false, true,
-    ) {
-        Ok(p) => p,
-        Err(()) => return,
+    let phys_addr = match jit64_rip_phys(rip, is_user) {
+        Some(p) => p,
+        None => return,
     };
     if memory::in_mapped_range(phys_addr) {
         return;
+    }
+    // ya compilado para este RIP: no recompilar (antes se recompilaba cada ~200k
+    // instrucciones, y compilar un modulo Wasm cuesta milisegundos)
+    if let Some(idx) = jit64_lookup_cached(phys_addr, is_user) {
+        if JIT64_BLOCK_RIP[idx as usize] == rip {
+            return;
+        }
     }
     let mut ctx = get_jit_state();
     if ctx.compiling.is_some() || ctx.wasm_table_index_free_list.is_empty() {
@@ -177,6 +226,8 @@ pub unsafe fn jit64_record_hotness(rip: u64, is_user: bool) {
     let wasm_table_index = ctx.wasm_table_index_free_list.pop().unwrap();
     JIT64_BLOCK_RIP[wasm_table_index.to_u16() as usize] = rip;
     JIT64_BLOCK_COUNT[wasm_table_index.to_u16() as usize] = count;
+    JIT64_VERIFY_TIMES[wasm_table_index.to_u16() as usize] = 0;
+    JIT64_STATS[1] += 1;
     let state_flags = CachedStateFlags::of_u32((1 << 4) | if is_user { 1 << 2 } else { 0 });
     let mut page_info = HashMap::new();
     page_info.insert(
@@ -1248,6 +1299,12 @@ pub fn codegen_finalize_finished(
             true,
             false,
         );
+        unsafe {
+            let p = (phys_addr >> 12) as usize;
+            if p < 16384 * 64 {
+                JIT64_PAGE_BITS[p >> 6] |= 1u64 << (p & 63);
+            }
+        }
         get_jit64().register_block(
             crate::addr::PhysPage::from_u32(phys_addr >> 12),
             (phys_addr & 0xFFF) as u16,
@@ -2364,7 +2421,15 @@ fn jit_dirty_page_ctx(ctx: &mut JitState, page: Page) {
     #[cfg(feature = "x86_64")]
     #[allow(static_mut_refs)]
     if unsafe { JIT64.is_some() } {
-        get_jit64().invalidate_page(crate::addr::PhysPage::from_u32(page.to_u32()));
+        // Solo paginas con bloques JIT64 (antes se recorria toda la cache de 64 bits en CADA
+        // escritura a memoria: el 96% del tiempo con el JIT activado)
+        let p = page.to_u32() as usize;
+        unsafe {
+            if p < 16384 * 64 && JIT64_PAGE_BITS[p >> 6] & (1u64 << (p & 63)) != 0 {
+                JIT64_PAGE_BITS[p >> 6] &= !(1u64 << (p & 63));
+                get_jit64().invalidate_page(crate::addr::PhysPage::from_u32(page.to_u32()));
+            }
+        }
     }
     let mut did_have_code = false;
 

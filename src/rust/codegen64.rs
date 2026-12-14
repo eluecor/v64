@@ -12,6 +12,26 @@ pub const OPSIZE_64: i32 = 64;
 
 /// Lazy register allocator for x86-64 `RAX..R15` (`i64` locals).
 /// Only allocates Wasm `i64` locals for registers actually referenced in the compiled module.
+/// Contexto de compilacion para las salidas por fallo de pagina en los accesos a memoria.
+static mut CUR_REGS: *const LazyRegLocals64 = std::ptr::null();
+static mut CUR_INSTR_RIP: u64 = 0;
+
+/// Tras un acceso lento: si JIT64_FAULT, guarda todos los registros cacheados, deja RIP en
+/// la instruccion actual (sin completar) y sale del bloque.
+unsafe fn emit_fault_exit(builder: &mut WasmBuilder) {
+    let fault_addr = (&raw const crate::cpu::x86_64::JIT64_FAULT) as u32;
+    builder.load_fixed_i32(fault_addr);
+    builder.if_void();
+    if !CUR_REGS.is_null() {
+        (*CUR_REGS).emit_store_all(builder);
+    }
+    builder.const_i32((&CPU64.rip as *const u64) as i32);
+    builder.const_i64(CUR_INSTR_RIP as i64);
+    builder.store_aligned_i64(0);
+    builder.return_();
+    builder.block_end();
+}
+
 pub struct LazyRegLocals64 {
     locals: [Option<WasmLocalI64>; 16],
     dirty: [bool; 16],
@@ -65,6 +85,17 @@ impl LazyRegLocals64 {
     pub unsafe fn set_i32_zero_ext(&mut self, builder: &mut WasmBuilder, idx: u32) {
         builder.extend_unsigned_i32_to_i64();
         self.set_i64(builder, idx);
+    }
+
+    /// Guarda en memoria todos los registros cacheados (sin liberar los locales).
+    pub unsafe fn emit_store_all(&self, builder: &mut WasmBuilder) {
+        for i in 0..16 {
+            if let Some(ref local) = self.locals[i] {
+                builder.const_i32(Self::reg_mem_addr(i as u32) as i32);
+                builder.get_local_i64(local);
+                builder.store_aligned_i64(0);
+            }
+        }
     }
 
     pub unsafe fn flush_and_free(&mut self, builder: &mut WasmBuilder) {
@@ -263,6 +294,13 @@ pub unsafe fn gen_safe_read64_tlb(
     builder.const_i32(if cpl3 { 1 } else { 0 });
     builder.call_fn2_i64_i32_ret_i64("safe_read64_tlb_slow_jit");
     builder.block_end();
+    {
+        // el valor leido queda en la pila: guardarlo, comprobar fallo y volver a ponerlo
+        let v = builder.set_new_local_i64();
+        emit_fault_exit(builder);
+        builder.get_local_i64(&v);
+        builder.free_local_i64(v);
+    }
 
     builder.free_local(entry_ptr_local);
 }
@@ -308,6 +346,7 @@ pub unsafe fn gen_safe_write64_tlb(
     builder.call_fn4_i32_i64_i64_i32_ret("safe_write64_tlb_slow_jit");
     builder.drop_();
     builder.block_end();
+    emit_fault_exit(builder);
 
     builder.free_local(entry_ptr_local);
 }
@@ -435,10 +474,12 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
     let mut rip_already_written = false;
     let cpl3 = *crate::cpu::global_pointers::cpl == 3;
     let mut regs = LazyRegLocals64::new();
+    CUR_REGS = &regs as *const LazyRegLocals64;
 
     builder.reset();
 
     while count < 64 && page_off < 0xFF0 {
+        CUR_INSTR_RIP = cur_rip;
         let mut off = page_off;
         let mut b0 = memory::read8(page_base | off) as u8;
         let mut has_66 = false;
@@ -465,6 +506,47 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
             (RexPrefix::NONE, b0)
         };
         off += 1;
+
+        // Prefijos 66/F2/F3: el emisor solo los entiende en ciertos opcodes. En el resto
+        // (p. ej. "66 81 /4 imm16") se calculaba mal la longitud o la semantica (16 bits),
+        // dejando RIP a mitad de instruccion. Esos casos se dejan al interprete.
+        if has_66 || has_f2 || has_f3 {
+            let op2 = if op == 0x0F && off < 0x1000 { memory::read8(page_base | off) as u8 } else { 0 };
+            let ok = if has_66 {
+                op == 0x0F && matches!(op2, 0x10 | 0x11 | 0x28 | 0x29 | 0x57 | 0x6F | 0x7F | 0xEF)
+            }
+            else if op == 0x0F {
+                matches!(op2, 0x10 | 0x11 | 0x58 | 0x59 | 0x5C | 0x5E | 0x6F | 0x7F | 0xB8 | 0xBC | 0xBD)
+                    && !(has_f2 && matches!(op2, 0x6F | 0x7F | 0xB8 | 0xBC | 0xBD))
+            }
+            else {
+                matches!(op, 0xC3 | 0x90 | 0xA5 | 0xAB)
+            };
+            if !ok {
+                break;
+            }
+        }
+
+        // Depuracion: grupos de instrucciones que el JIT64 no debe compilar (bitmask)
+        if crate::jit::JIT64_DISABLE_MASK != 0 {
+            let op2 = if op == 0x0F && off < 0x1000 { memory::read8(page_base | off) as u8 } else { 0 };
+            let group = match op {
+                0x0F if matches!(op2, 0x10 | 0x11) => 8,
+                0x0F if matches!(op2, 0x28 | 0x29) => 9,
+                0x0F if matches!(op2, 0x6F | 0x7F) => 10,
+                0x0F if matches!(op2, 0x57 | 0xEF | 0x58 | 0x59 | 0x5C | 0x5E) => 11,
+                0x0F => 1,
+                0x50..=0x5F | 0xE8 | 0xC3 => 2,
+                0xA5 | 0xAB => 3,
+                0x89 | 0x8B | 0x8D => 4,
+                0x03 | 0x0B | 0x23 | 0x2B | 0x33 | 0x3B => 5,
+                0x70..=0x7F | 0x90 | 0xB8..=0xBF | 0x63 => 7,
+                _ => 6,
+            };
+            if crate::jit::JIT64_DISABLE_MASK & (1 << group) != 0 {
+                break;
+            }
+        }
 
         match op {
             0x90 if !rex.b => {
@@ -813,6 +895,8 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 off += 1;
                 let dst = rex.extend_rm((modrm & 7) as u32);
                 let dst_loc = regs.get(builder, dst);
+                // INC/DEC conservan CF: guardarlo antes de sobrescribir los flags perezosos
+                builder.call_fn0("jit64_save_cf");
                 builder.const_i32((&CPU64.lazy_flags.op1 as *const u64) as i32);
                 builder.get_local_i64(&dst_loc);
                 builder.store_aligned_i64(0);
@@ -1412,11 +1496,19 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                     page_off = off;
                     count += 1;
                 }
-                else if op2 == 0x28 || op2 == 0x29 || op2 == 0x10 || op2 == 0x11 || ((has_66 || has_f3) && (op2 == 0x6F || op2 == 0x7F)) {
+                else if op2 == 0x28 || op2 == 0x29 || op2 == 0x10 || op2 == 0x11 {
+                    // (MOVDQA/MOVDQU 66/F3 0F 6F/7F desactivados en el JIT64: provocaban corrupcion en
+                    // las pruebas diferenciales; los ejecuta el interprete)
                     // SSE/SSE2 reg-reg & reg-mem move: MOVAPS/UPS/APD/UPD/DQA/DQU/SD
                     off += 1;
                     let modrm = memory::read8(page_base | off) as u8;
                     let is_store = op2 == 0x29 || op2 == 0x11 || op2 == 0x7F;
+                    // MOVSS (F3 0F 10/11) es de 4 bytes: no soportado aqui. MOVDQU (F3 0F 6F/7F)
+                    // es de 16 bytes. Solo MOVSD (F2 0F 10/11) es escalar de 8 bytes.
+                    if has_f3 && (op2 == 0x10 || op2 == 0x11) {
+                        break;
+                    }
+                    let scalar8 = has_f2 && (op2 == 0x10 || op2 == 0x11);
                     if (modrm >> 6) == 3 {
                         off += 1;
                         let r1 = rex.extend_reg(((modrm >> 3) & 7) as u32) as usize;
@@ -1427,7 +1519,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                         builder.const_i32(dst_addr as i32);
                         builder.load_fixed_i64(src_addr);
                         builder.store_aligned_i64(0);
-                        if !has_f2 && !has_f3 {
+                        if !scalar8 {
                             builder.const_i32((dst_addr + 8) as i32);
                             builder.load_fixed_i64(src_addr + 8);
                             builder.store_aligned_i64(0);
@@ -1447,7 +1539,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                             let v0 = builder.set_new_local_i64();
                             gen_safe_write64_tlb(builder, &addr_loc, &v0, cpl3);
                             builder.free_local_i64(v0);
-                            if !has_f2 && !has_f3 {
+                            if !scalar8 {
                                 builder.get_local_i64(&addr_loc);
                                 builder.const_i64(8);
                                 builder.add_i64();
@@ -1463,7 +1555,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                             builder.const_i32(xmm_addr as i32);
                             gen_safe_read64_tlb(builder, &addr_loc, cpl3);
                             builder.store_aligned_i64(0);
-                            if !has_f2 && !has_f3 {
+                            if !scalar8 {
                                 builder.get_local_i64(&addr_loc);
                                 builder.const_i64(8);
                                 builder.add_i64();
@@ -1472,6 +1564,12 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                                 gen_safe_read64_tlb(builder, &addr_hi, cpl3);
                                 builder.store_aligned_i64(0);
                                 builder.free_local_i64(addr_hi);
+                            }
+                            else {
+                                // MOVSD xmm, m64 pone a cero la mitad alta
+                                builder.const_i32((xmm_addr + 8) as i32);
+                                builder.const_i64(0);
+                                builder.store_aligned_i64(0);
                             }
                         }
                         builder.free_local_i64(addr_loc);
@@ -1767,6 +1865,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
         }
     }
 
+    CUR_REGS = std::ptr::null();
     if count == 0 {
         return 0;
     }

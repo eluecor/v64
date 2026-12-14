@@ -25,6 +25,8 @@ ap.add_argument("--log-out", default="/tmp/v64_console.txt")
 ap.add_argument("--shot", default="/tmp/v64_shot.png")
 ap.add_argument("--type", default=None, help="texto a escribir por el puerto serie tras el marcador")
 ap.add_argument("--after", type=float, default=5, help="segundos a esperar tras el marcador")
+ap.add_argument("--profile", type=float, default=0, help="perfilar la CPU N segundos tras --profile-at")
+ap.add_argument("--profile-at", type=float, default=8)
 ap.add_argument("--eval", default=None, help="expresion JS a evaluar al final (se imprime)")
 ap.add_argument("--stop-on", default=None, help="detener la prueba al ver este texto en la salida serie")
 ap.add_argument("--kbd", default=None, help="texto a teclear con el teclado emulado")
@@ -67,6 +69,9 @@ async ([wasm, bz, rd, cmdline, extra]) => {
   const emu = new V86(opts);
   emu.add_listener('serial0-output-byte', b => { window.__serial += String.fromCharCode(b); });
   window.__emu = emu;
+  if (extra && extra.jit64_disable) {
+    emu.add_listener('emulator-ready', () => emu.v86.cpu.wm.exports.jit64_set_disable_mask(extra.jit64_disable));
+  }
   if (extra && extra.jit64_verify) {
     emu.add_listener('emulator-ready', () => emu.v86.cpu.wm.exports.jit64_set_verify(1));
   }
@@ -93,6 +98,26 @@ with sync_playwright() as p:
         os.makedirs(a.frames, exist_ok=True)
     next_frame, nframe = 0.0, 0
     s = ""
+    if a.profile:
+        time.sleep(a.profile_at)
+        cdp = pg.context.new_cdp_session(pg)
+        cdp.send("Profiler.enable")
+        cdp.send("Profiler.setSamplingInterval", {"interval": 100})
+        cdp.send("Profiler.start")
+        time.sleep(a.profile)
+        prof = cdp.send("Profiler.stop")["profile"]
+        nodes = {n["id"]: n for n in prof["nodes"]}
+        counts = {}
+        for sid in prof.get("samples", []):
+            n = nodes[sid]
+            key = n["callFrame"]["functionName"] or "(anon)"
+            key += " " + n["callFrame"]["url"].split("/")[-1][:30]
+            counts[key] = counts.get(key, 0) + 1
+        tot = sum(counts.values()) or 1
+        print("PROFILE total muestras", tot)
+        for k, v in sorted(counts.items(), key=lambda x: -x[1])[:35]:
+            print(f"PROFILE {100.0*v/tot:5.1f}% {k}")
+        sys.stdout.flush()
     while time.time() - t0 < a.secs:
         pg.wait_for_timeout(2000)
         # Volcado incremental de la consola de la pagina (por si la prueba se interrumpe)
