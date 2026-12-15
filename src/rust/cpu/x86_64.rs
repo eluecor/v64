@@ -1182,8 +1182,8 @@ fn pcmp_str_exec(
     };
 
     let (len_a, len_b) = if explicit_len {
-        let a = (if eax_len < 0 { 0 } else { eax_len as usize }).min(max_lanes);
-        let b = (if edx_len < 0 { 0 } else { edx_len as usize }).min(max_lanes);
+        let a = (eax_len.unsigned_abs().min(max_lanes as u64)) as usize;
+        let b = (edx_len.unsigned_abs().min(max_lanes as u64)) as usize;
         (a, b)
     }
     else {
@@ -11469,8 +11469,9 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                             // SSE4.2 PCMPESTRM (60), PCMPESTRI (61), PCMPISTRM (62), PCMPISTRI (63)
                             let modrm = fetch_u8_rip()?;
                             let dst = rex.extend_reg(((modrm >> 3) & 7) as u32) as usize;
+                            // SSE4.2 string ops do not require alignment
                             let Some(s) =
-                                read_xmm_operand(modrm, rex, addr_size_67, seg_override, true)?
+                                read_xmm_operand(modrm, rex, addr_size_67, seg_override, false)?
                             else {
                                 return Ok(true);
                             };
@@ -11523,7 +11524,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                             let modrm = fetch_u8_rip()?;
                             let dst = rex.extend_reg(((modrm >> 3) & 7) as u32) as usize;
                             let Some(s) =
-                                read_xmm_operand(modrm, rex, addr_size_67, seg_override, (op3 & 1) == 0 || op3 == 0x09)?
+                                read_xmm_operand(modrm, rex, addr_size_67, seg_override, op3 <= 0x09)?
                             else {
                                 return Ok(true);
                             };

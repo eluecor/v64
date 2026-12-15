@@ -3936,6 +3936,39 @@ pub unsafe fn main_loop() -> f64 {
 /// Histograma de opcodes ejecutados por el interprete en modo 64 bits (diagnostico)
 #[cfg(feature = "x86_64")]
 pub static mut OPHIST_ON: bool = false;
+/// Muestreo de RIP del invitado (perfilado del sistema emulado): una muestra cada 64 vueltas
+/// del bucle principal (bloque o instruccion interpretada).
+pub static mut RIPSAMP_ON: bool = false;
+static mut RIPSAMP_N: u32 = 0;
+static mut RIPSAMP: Option<std::collections::HashMap<u64, u32>> = None;
+#[no_mangle]
+pub unsafe fn ripsamp_enable(on: bool) { RIPSAMP_ON = on; }
+#[inline(never)]
+#[allow(static_mut_refs)]
+unsafe fn ripsamp_record(rip: u64) {
+    RIPSAMP.get_or_insert_with(std::collections::HashMap::new).entry(rip).and_modify(|c| *c += 1).or_insert(1);
+}
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub unsafe fn ripsamp_text() -> u32 {
+    use std::fmt::Write;
+    let mut out = String::new();
+    if let Some(m) = RIPSAMP.as_ref() {
+        let mut v: Vec<(u32, u64)> = m.iter().map(|(r, c)| (*c, *r)).collect();
+        v.sort_by(|a, b| b.cmp(a));
+        let total: u64 = v.iter().map(|x| x.0 as u64).sum();
+        let _ = writeln!(out, "total {}", total);
+        for (c, r) in v.iter().take(3000) {
+            let _ = writeln!(out, "{:x} {}", r, c);
+        }
+    }
+    let bytes = out.into_bytes();
+    let n = bytes.len() as u32;
+    IRQ_RING_TEXT.clear();
+    IRQ_RING_TEXT.extend_from_slice(&n.to_le_bytes());
+    IRQ_RING_TEXT.extend_from_slice(&bytes);
+    IRQ_RING_TEXT.as_ptr() as u32
+}
 #[cfg(feature = "x86_64")]
 pub static mut OPHIST: [u32; 4096] = [0; 4096];
 
@@ -4230,6 +4263,12 @@ pub unsafe fn do_many_cycles_native() {
             if crate::jit::JIT64_VERIFY {
                 if jit64_verify_dispatch(cur_rip, is_user) {
                     continue;
+                }
+            }
+            if RIPSAMP_ON {
+                RIPSAMP_N = RIPSAMP_N.wrapping_add(1);
+                if RIPSAMP_N & 63 == 0 {
+                    ripsamp_record(cur_rip);
                 }
             }
             // Los bloques empiezan en destinos de salto (o tras otro bloque): no intentar el

@@ -83,6 +83,9 @@ async ([wasm, bz, rd, cmdline, extra]) => {
   if (extra && extra.jit64_cap) {
     emu.add_listener('emulator-ready', () => emu.v86.cpu.wm.exports.jit64_set_table_cap(extra.jit64_cap));
   }
+  if (extra && extra.ripsamp) {
+    emu.add_listener('emulator-ready', () => emu.v86.cpu.wm.exports.ripsamp_enable(1));
+  }
   if (extra && extra.ophist) {
     emu.add_listener('emulator-ready', () => emu.v86.cpu.wm.exports.ophist_enable(1));
   }
