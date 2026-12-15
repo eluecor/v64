@@ -91,6 +91,11 @@ pub struct WasmBuilder {
     free_locals_i64: Vec<WasmLocalI64>,
     local_count: u8,
     pub arg_local_initial_state: WasmLocal,
+
+    /// Cuerpos de funcion ya terminados (con su tamano LEB delante) para modulos con varias
+    /// funciones (lotes del JIT64)
+    bodies: Vec<u8>,
+    body_count: u32,
 }
 
 #[derive(Eq, PartialEq)]
@@ -139,6 +144,8 @@ impl WasmBuilder {
             free_locals_i64: Vec::with_capacity(8),
             local_count: 0,
             arg_local_initial_state: WasmLocal(0),
+            bodies: Vec::new(),
+            body_count: 0,
         };
         b.init();
         b
@@ -172,6 +179,103 @@ impl WasmBuilder {
         dbg_assert!(self.label_to_depth.is_empty());
         dbg_assert!(self.label_stack.is_empty());
         self.next_label = Label::ZERO;
+        self.bodies.clear();
+        self.body_count = 0;
+    }
+
+    /// Numero de funciones terminadas en el lote actual
+    pub fn body_count(&self) -> u32 { self.body_count }
+
+    /// Empieza una funcion nueva dentro de un modulo de varias funciones: conserva las
+    /// importaciones ya escritas y los cuerpos terminados.
+    pub fn begin_function(&mut self) {
+        self.instruction_body.clear();
+        self.free_locals_i32.clear();
+        self.free_locals_i64.clear();
+        self.local_count = 0;
+        self.label_to_depth.clear();
+        self.label_stack.clear();
+        self.next_label = Label::ZERO;
+    }
+
+    fn encode_locals(&self, out: &mut Vec<u8>) {
+        let free_locals_i32 = &self.free_locals_i32;
+        let free_locals_i64 = &self.free_locals_i64;
+        let locals = (0..self.local_count).map(|i| {
+            let local_index = WASM_MODULE_ARGUMENT_COUNT + i;
+            if free_locals_i64.iter().any(|v| v.idx() == local_index) {
+                op::TYPE_I64
+            }
+            else {
+                op::TYPE_I32
+            }
+        });
+        let mut groups: Vec<(u8, u8)> = vec![];
+        for local_type in locals {
+            if let Some(last) = groups.last_mut() {
+                if last.0 == local_type {
+                    last.1 += 1;
+                    continue;
+                }
+            }
+            groups.push((local_type, 1));
+        }
+        write_leb_u32(out, groups.len() as u32);
+        for (local_type, count) in groups {
+            write_leb_u32(out, count as u32);
+            out.push(local_type);
+        }
+    }
+
+    /// Termina la funcion actual y la guarda en el lote (ver `finish_module`)
+    pub fn end_function(&mut self) {
+        dbg_assert!(self.label_to_depth.is_empty());
+        dbg_assert!(self.label_stack.is_empty());
+        let mut body = Vec::with_capacity(self.instruction_body.len() + 16);
+        self.encode_locals(&mut body);
+        body.extend_from_slice(&self.instruction_body);
+        body.push(op::OP_END);
+        write_leb_u32(&mut self.bodies, body.len() as u32);
+        self.bodies.extend_from_slice(&body);
+        self.body_count += 1;
+        self.instruction_body.clear();
+    }
+
+    /// Escribe un modulo con todas las funciones del lote, exportadas como "0", "1", ...
+    pub fn finish_module(&mut self) -> usize {
+        let n_func_imports = self.import_count as u32;
+        self.write_memory_import();
+        let n = self.body_count;
+
+        let mut sec = Vec::new();
+        write_leb_u32(&mut sec, n);
+        for _ in 0..n {
+            sec.push(FunctionType::FN1.to_u8());
+        }
+        self.output.push(op::SC_FUNCTION);
+        write_leb_u32(&mut self.output, sec.len() as u32);
+        self.output.extend_from_slice(&sec);
+
+        let mut sec = Vec::new();
+        write_leb_u32(&mut sec, n);
+        for k in 0..n {
+            let name = k.to_string();
+            write_leb_u32(&mut sec, name.len() as u32);
+            sec.extend_from_slice(name.as_bytes());
+            sec.push(op::EXT_FUNCTION);
+            write_leb_u32(&mut sec, n_func_imports + k);
+        }
+        self.output.push(op::SC_EXPORT);
+        write_leb_u32(&mut self.output, sec.len() as u32);
+        self.output.extend_from_slice(&sec);
+
+        let mut sec = Vec::new();
+        write_leb_u32(&mut sec, n);
+        sec.extend_from_slice(&self.bodies);
+        self.output.push(op::SC_CODE);
+        write_leb_u32(&mut self.output, sec.len() as u32);
+        self.output.extend_from_slice(&sec);
+        self.output.len()
     }
 
     pub fn finish(&mut self) -> usize {
@@ -696,6 +800,56 @@ impl WasmBuilder {
         self.instruction_body.push(op::MEM_NO_ALIGN);
         write_leb_u32(&mut self.instruction_body, byte_offset);
     }
+
+    // ---- WebAssembly SIMD (v128) sin locales: solo pila y memoria ----
+    fn simd(&mut self, op: u32) {
+        self.instruction_body.push(0xFD);
+        write_leb_u32(&mut self.instruction_body, op);
+    }
+    /// v128.load (direccion i32 en la pila)
+    pub fn v128_load(&mut self, byte_offset: u32) {
+        self.simd(0x00);
+        self.instruction_body.push(op::MEM_NO_ALIGN);
+        write_leb_u32(&mut self.instruction_body, byte_offset);
+    }
+    /// v128.store (direccion i32 y valor v128 en la pila)
+    pub fn v128_store(&mut self, byte_offset: u32) {
+        self.simd(0x0B);
+        self.instruction_body.push(op::MEM_NO_ALIGN);
+        write_leb_u32(&mut self.instruction_body, byte_offset);
+    }
+    pub fn v128_const_zero(&mut self) {
+        self.simd(0x0C);
+        for _ in 0..16 { self.instruction_body.push(0); }
+    }
+    pub fn i8x16_splat(&mut self) { self.simd(0x0F) }
+    /// i8x16.shuffle: elige 16 bytes de la concatenacion a(0..15) ++ b(16..31)
+    /// Operacion SIMD sin inmediatos por su numero de opcode (prefijo 0xFD), para tablas
+    pub fn simd_op(&mut self, op: u32) { self.simd(op) }
+    pub fn i8x16_shuffle(&mut self, lanes: &[u8; 16]) {
+        self.simd(0x0D);
+        self.instruction_body.extend_from_slice(lanes);
+    }
+    pub fn i32x4_splat(&mut self) { self.simd(0x11) }
+    pub fn i8x16_eq(&mut self) { self.simd(0x23) }
+    pub fn i16x8_eq(&mut self) { self.simd(0x2D) }
+    pub fn i32x4_eq(&mut self) { self.simd(0x37) }
+    pub fn i8x16_gt_s(&mut self) { self.simd(0x27) } // 0x26 es i8x16.lt_u
+    pub fn v128_not(&mut self) { self.simd(0x4D) }
+    pub fn v128_and(&mut self) { self.simd(0x4E) }
+    pub fn v128_andnot(&mut self) { self.simd(0x4F) }
+    pub fn v128_or(&mut self) { self.simd(0x50) }
+    pub fn v128_xor(&mut self) { self.simd(0x51) }
+    pub fn v128_any_true(&mut self) { self.simd(0x53) }
+    pub fn i8x16_bitmask(&mut self) { self.simd(0x64) }
+    pub fn i8x16_add(&mut self) { self.simd(0x6E) }
+    pub fn i8x16_sub(&mut self) { self.simd(0x71) }
+    pub fn i8x16_min_u(&mut self) { self.simd(0x77) }
+    pub fn i8x16_max_u(&mut self) { self.simd(0x79) }
+    pub fn i32x4_add(&mut self) { self.simd(0xAE) }
+    pub fn i64x2_add(&mut self) { self.simd(0xCE) }
+    pub fn i32x4_sub(&mut self) { self.simd(0xB1) }
+    pub fn i64x2_sub(&mut self) { self.simd(0xD1) }
 
     pub fn load_unaligned_i64(&mut self, byte_offset: u32) {
         self.instruction_body.push(op::OP_I64LOAD);

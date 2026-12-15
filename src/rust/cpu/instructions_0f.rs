@@ -238,6 +238,11 @@ unsafe fn lgdt(addr: i32, mask: i32) {
     let offset = return_on_pagefault!(safe_read32s(addr + 2));
     *gdtr_size = size;
     *gdtr_offset = offset & mask;
+    // CPU64.gdtr_base es la base autoritativa (tambien en Long Mode).
+    #[cfg(feature = "x86_64")]
+    {
+        crate::cpu::x86_64::CPU64.gdtr_base = (*gdtr_offset as u32) as u64;
+    }
 }
 #[no_mangle]
 pub unsafe fn instr16_0F01_2_mem(addr: i32) { lgdt(addr, 0xFFFFFF); }
@@ -258,6 +263,10 @@ unsafe fn lidt(addr: i32, mask: i32) {
     let offset = return_on_pagefault!(safe_read32s(addr + 2));
     *idtr_size = size;
     *idtr_offset = offset & mask;
+    #[cfg(feature = "x86_64")]
+    {
+        crate::cpu::x86_64::CPU64.idtr_base = (*idtr_offset as u32) as u64;
+    }
 }
 #[no_mangle]
 pub unsafe fn instr16_0F01_3_mem(addr: i32) { lidt(addr, 0xFFFFFF); }
@@ -802,15 +811,23 @@ pub unsafe fn instr_0F22(r: i32, creg: i32) {
         3 => set_cr3(data),
         4 => {
             dbg_log!("cr4 <- {:x}", data);
-            if 0 != data as u32
-                & ((1 << 11 | 1 << 12 | 1 << 15 | 1 << 16 | 1 << 19) as u32 | 0xFFC00000)
-            {
+            // En x86-64 se aceptan los bits que anuncia CPUID (UMIP, LA57, FSGSBASE, PCIDE,
+            // OSXSAVE, SMEP, SMAP, PKE, CET); LA57 solo puede cambiar sin Long Mode activo.
+            #[cfg(feature = "x86_64")]
+            let reserved: u32 = (1 << 15 | 1 << 19) as u32 | 0xFF00_0000;
+            #[cfg(not(feature = "x86_64"))]
+            let reserved: u32 = (1 << 11 | 1 << 12 | 1 << 15 | 1 << 16 | 1 << 19) as u32 | 0xFFC00000;
+            #[cfg(feature = "x86_64")]
+            let la57_change_in_lm = is_long_mode_active() && (data ^ *cr.offset(4)) & CR4_LA57 != 0;
+            #[cfg(not(feature = "x86_64"))]
+            let la57_change_in_lm = false;
+            if 0 != data as u32 & reserved || la57_change_in_lm {
                 dbg_log!("trigger_gp: Invalid cr4 bit");
                 trigger_gp(0);
                 return;
             }
             else {
-                if 0 != (*cr.offset(4) ^ data) & (CR4_PGE | CR4_PSE | CR4_PAE) {
+                if 0 != (*cr.offset(4) ^ data) & (CR4_PGE | CR4_PSE | CR4_PAE | CR4_LA57) {
                     full_clear_tlb();
                 }
                 let old_cr4 = *cr.offset(4);
@@ -1273,6 +1290,7 @@ pub unsafe fn instr_0F30() {
                     return;
                 }
                 crate::cpu::x86_64::CPU64.kernel_gs_base = value;
+                crate::cpu::x86_64::evt64("WRMSR KGS", value);
             }
             dbg_log!("GS Base written");
         },
@@ -1293,6 +1311,7 @@ pub unsafe fn instr_0F30() {
                 return;
             }
             crate::cpu::x86_64::CPU64.gs_base = value;
+            crate::cpu::x86_64::evt64("WRMSR GS", value);
         },
         #[cfg(feature = "x86_64")]
         IA32_TSC_AUX => {
@@ -1619,6 +1638,13 @@ pub unsafe fn instr_0F32() {
         MSR_AMD64_LS_CFG => {},    // linux 5.19
         MSR_AMD64_DE_CFG => {},    // linux 6.1
         0x1B0 => { low = 6; },
+        #[cfg(feature = "x86_64")]
+        0x10A => {
+            // IA32_ARCH_CAPABILITIES: RDCL_NO, SKIP_L1DFL_VMENTRY, MDS_NO, TAA_NO,
+            // SBDR_SSDP_NO, FBSDP_NO, PSDP_NO, BHI_NO, PBRSB_NO, GDS_NO, RFDS_NO
+            low = (1 << 0) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 13) | (1 << 14) | (1 << 15)
+                | (1 << 20) | (1 << 24) | (1 << 26) | (1 << 27);
+        },
         0x10A | 0x1D9 | -1073676267i32 => {}, // 0xC0010015 MSR_K7_HWCR
         _ => {
             dbg_log!("Unknown msr: {:x}", index);
@@ -3670,27 +3696,24 @@ pub unsafe fn instr_0FA2() {
                 {
                     ebx |= (1 << 0)  // FSGSBASE
                         | (1 << 3)   // BMI1 (TZCNT/ANDN/BLSR/BLSMSK/BLSI/BEXTR)
-                        | (1 << 4)   // HLE
                         | (1 << 5)   // AVX2
                         | (1 << 8)   // BMI2 (BZHI/MULX/PDEP/PEXT/RORX/SARX/SHLX/SHRX)
                         | (1 << 10)  // INVPCID
-                        | (1 << 11)  // RTM (TSX)
-                        | (1 << 16)  // AVX512F
-                        | (1 << 17)  // AVX512DQ
                         | (1 << 18)  // RDSEED
                         | (1 << 19)  // ADX (ADCX/ADOX)
                         | (1 << 20)  // SMAP
-                        | (1 << 28)  // AVX512CD
-                        | (1 << 29)  // SHA
-                        | (1 << 30)  // AVX512BW
-                        | (1 << 31); // AVX512VL
+                        | (1 << 29); // SHA
+                    // No se anuncian AVX-512 (F/DQ/CD/BW/VL) ni TSX (HLE/RTM): su
+                    // implementacion es parcial y Linux las usaria automaticamente (cripto,
+                    // RAID, memcpy); una instruccion EVEX sin implementar acababa ejecutandose
+                    // como BOUND en la via clasica.
                 }
                 ecx = 0;
                 #[cfg(feature = "x86_64")]
                 {
                     ecx |= (1 << 2)   // UMIP
                         | (1 << 3)    // PKU
-                        | (1 << 7)    // CET_SS
+                        // CET_SS no se anuncia: el kernel activaria shadow stacks.
                         | (1 << 8)    // GFNI
                         | (1 << 16)   // LA57
                         | (1 << 22);  // RDPID
@@ -3699,6 +3722,14 @@ pub unsafe fn instr_0FA2() {
                     }
                 }
                 edx = 0;
+                #[cfg(feature = "x86_64")]
+                {
+                    // IA32_ARCH_CAPABILITIES: se declara una CPU no vulnerable a Meltdown/MDS/
+                    // TAA... Sin esto Linux (y Windows con KVA shadow) activan el aislamiento de
+                    // tablas de paginas: dos cambios de CR3 por cada syscall e interrupcion,
+                    // que en un emulador vacian TLB y cache de despacho del JIT.
+                    edx |= 1 << 29;
+                }
             }
         },
 
@@ -3741,11 +3772,9 @@ pub unsafe fn instr_0FA2() {
                 match sub {
                     0 => {
                         let xcr0 = crate::cpu::x86_64::CPU64.xcr0;
-                        eax = 0xE7; // x87 | SSE | AVX | opmask | ZMM_Hi256 | Hi16_ZMM
-                        let mut sz = if (xcr0 & 0x4) != 0 { 832 } else { 576 };
-                        if (xcr0 & 0xE0) != 0 { sz = 2688; }
-                        ebx = sz;
-                        ecx = 2688;
+                        eax = 0x07; // x87 | SSE | AVX (sin estados AVX-512)
+                        ebx = if (xcr0 & 0x4) != 0 { 832 } else { 576 };
+                        ecx = 832;
                         edx = 0;
                     },
                     1 => {

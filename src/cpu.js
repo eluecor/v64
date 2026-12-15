@@ -414,6 +414,7 @@ CPU.prototype.wasm_patch = function()
     this.jit_clear_cache = get_import("jit_clear_cache_js");
     this.jit_dirty_cache = get_import("jit_dirty_cache");
     this.codegen_finalize_finished = get_import("codegen_finalize_finished");
+    this.jit64_batch_finished = this.wm.exports["jit64_batch_finished"];
 
     this.allocate_memory = get_import("allocate_memory");
     this.zero_memory = get_import("zero_memory");
@@ -1832,6 +1833,41 @@ CPU.prototype.load_bios = function()
         }.bind(this));
 };
 
+// Lote de bloques JIT64 en un solo modulo (exporta "0", "1", ...): llamar entre funciones de
+// modulos distintos es mucho mas caro que dentro del mismo.
+CPU.prototype.codegen_finalize_batch = function(batch_id, ptr, len, idx_ptr, count)
+{
+    ptr >>>= 0;
+    len >>>= 0;
+    idx_ptr >>>= 0;
+    const code = new Uint8Array(this.wasm_memory.buffer, ptr, len).slice();
+    const idx = new Uint32Array(this.wasm_memory.buffer, idx_ptr, count).slice();
+    const start_ms = performance.now();
+    WebAssembly.instantiate(code, { "e": this.jit_imports }).then(result => {
+        const tel = this.jit_telemetry || (this.jit_telemetry = {
+            instantiate_count: 0,
+            instantiate_total_ms: 0,
+            instantiate_max_ms: 0,
+            wasm_total_bytes: 0,
+        });
+        const elapsed_ms = performance.now() - start_ms;
+        tel.instantiate_count++;
+        tel.instantiate_total_ms += elapsed_ms;
+        if(elapsed_ms > tel.instantiate_max_ms) tel.instantiate_max_ms = elapsed_ms;
+        tel.wasm_total_bytes += len;
+        const ex = result.instance.exports;
+        for(let k = 0; k < count; k++)
+        {
+            this.wm.wasm_table.set(idx[k] + WASM_TABLE_OFFSET, ex[String(k)]);
+        }
+        this.jit64_batch_finished(batch_id);
+    }, e => {
+        console.error("codegen_finalize_batch: " + e);
+        // liberar los indices: el lote se descarta entero
+        this.wm.exports["jit64_batch_failed"](batch_id);
+    });
+};
+
 CPU.prototype.codegen_finalize = function(wasm_table_index, start, state_flags, ptr, len)
 {
     ptr >>>= 0;
@@ -2678,15 +2714,22 @@ CPU.prototype.save_x64_state = function()
     const cpuSize = exports.x64_state_size() >>> 0;
     const hpetPtr = exports.hpet_state_ptr ? exports.hpet_state_ptr() >>> 0 : 0;
     const hpetSize = exports.hpet_state_size ? exports.hpet_state_size() >>> 0 : 0;
+    const extraPtr = exports.x64_extra_capture ? exports.x64_extra_capture() >>> 0 : 0;
     const mem = new Uint8Array(this.wasm_memory.buffer);
-    return {
-        cpu64: mem.slice(cpuPtr, cpuPtr + cpuSize),
-        hpet: hpetSize ? mem.slice(hpetPtr, hpetPtr + hpetSize) : null,
-    };
+    // el serializador de estado no admite objetos planos: [cpu64, hpet, extra]
+    return [
+        mem.slice(cpuPtr, cpuPtr + cpuSize),
+        hpetSize ? mem.slice(hpetPtr, hpetPtr + hpetSize) : null,
+        extraPtr ? mem.slice(extraPtr, extraPtr + 32) : null,
+    ];
 };
 
 CPU.prototype.restore_x64_state = function(snapshot)
 {
+    if(Array.isArray(snapshot))
+    {
+        snapshot = { cpu64: snapshot[0], hpet: snapshot[1], extra: snapshot[2] };
+    }
     const exports = this.wm && this.wm.exports;
     if(!snapshot || !exports || !exports.x64_state_ptr || !exports.x64_state_size)
     {
@@ -2707,6 +2750,17 @@ CPU.prototype.restore_x64_state = function(snapshot)
         {
             mem.set(snapshot.hpet, hpetPtr);
         }
+    }
+    if(exports.x64_after_restore)
+    {
+        let have_extra = 0;
+        if(snapshot.extra && exports.x64_extra_capture)
+        {
+            const extraPtr = exports.x64_extra_capture() >>> 0;
+            new Uint8Array(this.wasm_memory.buffer).set(snapshot.extra, extraPtr);
+            have_extra = 1;
+        }
+        exports.x64_after_restore(have_extra);
     }
     if(exports.x64_post_restore)
     {
