@@ -3937,7 +3937,7 @@ pub unsafe fn main_loop() -> f64 {
 #[cfg(feature = "x86_64")]
 pub static mut OPHIST_ON: bool = false;
 #[cfg(feature = "x86_64")]
-pub static mut OPHIST: [u32; 2048] = [0; 2048];
+pub static mut OPHIST: [u32; 4096] = [0; 4096];
 
 #[no_mangle]
 #[cfg(feature = "x86_64")]
@@ -3976,20 +3976,28 @@ unsafe fn ophist_record(rip: u64, is_user: bool) {
         match map { 1 => 512 + o, 2 => 768 + o, 3 => 1024 + o, _ => 1792 + o }
     } else { b as u32 };
     let _ = pfx;
-    OPHIST[(key & 2047) as usize] += 1;
+    // opcodes de grupo: separar por el campo reg del ModRM (clave 4096 + op*8 + reg)
+    let grp = matches!(b, 0x80 | 0x81 | 0x83 | 0xC0 | 0xC1 | 0xD0 | 0xD1 | 0xD2 | 0xD3 | 0xF6 | 0xF7 | 0xFE | 0xFF | 0x8F | 0xC6 | 0xC7);
+    if grp {
+        let reg = (memory::read8(p + i + 1) as u32 >> 3) & 7;
+        OPHIST[(2048 + ((b as u32) << 3 | reg)) as usize] += 1;
+    }
+    else {
+        OPHIST[(key & 2047) as usize] += 1;
+    }
 }
 
 #[no_mangle]
 #[cfg(feature = "x86_64")]
 pub unsafe fn ophist_text() -> u32 {
     use std::fmt::Write;
-    let mut v: Vec<(u32, usize)> = (0..2048).map(|k| (OPHIST[k], k)).filter(|x| x.0 > 0).collect();
+    let mut v: Vec<(u32, usize)> = (0..4096).map(|k| (OPHIST[k], k)).filter(|x| x.0 > 0).collect();
     v.sort_by(|a, b| b.0.cmp(&a.0));
     let total: u64 = v.iter().map(|x| x.0 as u64).sum();
     let mut out = String::new();
     let _ = writeln!(out, "total {}", total);
     for (n, k) in v.iter().take(70) {
-        let name = match k >> 8 { 0 => format!("{:02x}", k & 255), 1 => format!("0f {:02x}", k & 255), 2 => format!("VEX.0f {:02x}", k & 255), 3 => format!("VEX.0f38 {:02x}", k & 255), 4 => format!("VEX.0f3a {:02x}", k & 255), 5 => format!("0f38 {:02x}", k & 255), 6 => format!("0f3a {:02x}", k & 255), _ => format!("VEX.? {:02x}", k & 255) };
+        let name = if *k >= 2048 { format!("{:02x} /{}", (k - 2048) >> 3, (k - 2048) & 7) } else { match k >> 8 { 0 => format!("{:02x}", k & 255), 1 => format!("0f {:02x}", k & 255), 2 => format!("VEX.0f {:02x}", k & 255), 3 => format!("VEX.0f38 {:02x}", k & 255), 4 => format!("VEX.0f3a {:02x}", k & 255), 5 => format!("0f38 {:02x}", k & 255), 6 => format!("0f3a {:02x}", k & 255), _ => format!("VEX.? {:02x}", k & 255) } };
         let _ = writeln!(out, "{:6.2}% {}", 100.0 * *n as f64 / total.max(1) as f64, name);
     }
     #[allow(static_mut_refs)]
@@ -4231,9 +4239,6 @@ pub unsafe fn do_many_cycles_native() {
                     TRACE64_POS = TRACE64_POS.wrapping_add(1);
                 }
                 continue;
-            }
-            if OPHIST_ON {
-                ophist_record(cur_rip, is_user);
             }
             if JIT64_PREV_JUMPED {
                 // se va a interpretar un destino de salto: candidato a inicio de bloque

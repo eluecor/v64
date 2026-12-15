@@ -992,6 +992,31 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
         };
         off += 1;
 
+        // Emisor generico (todos los tamanos, operandos en memoria)
+        if !has_f2 && !has_f3 && crate::jit::JIT64_DISABLE_MASK & (1 << 14) == 0 {
+            let (gop, gat) = if op == 0x0F {
+                if off >= 0x1000 {
+                    break;
+                }
+                (0x0F00u16 | memory::read8(page_base | off) as u16, off + 1)
+            }
+            else {
+                (op as u16, off)
+            };
+            if let Some(plan) = g_plan(page_base, gat, gop, &rex, has_66) {
+                let Some(end) = g_emit(builder, &mut regs, page_base, &plan, &rex, cur_rip, insn_start, cpl3)
+                else {
+                    break;
+                };
+                off = end;
+                cur_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
+                page_off = off;
+                count += 1;
+                normal = true;
+                break;
+            }
+        }
+
         // Prefijos 66/F2/F3: el emisor solo los entiende en ciertos opcodes. En el resto
         // (p. ej. "66 81 /4 imm16") se calculaba mal la longitud o la semantica (16 bits),
         // dejando RIP a mitad de instruccion. Esos casos se dejan al interprete.
@@ -2451,4 +2476,595 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
     }
     let _ = builder.finish();
     count + n_interp
+}
+
+// ---------------------------------------------------------------------------------------
+// Emisor generico: ALU/MOV/MOVZX/MOVSX/TEST/INC/DEC/LEA en 8/16/32/64 bits, con operandos en
+// registro o memoria. Primero se decodifica todo (sin emitir); si algo no se soporta devuelve
+// None y el llamador sigue con los emisores especificos o el interprete.
+// ---------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum GKind {
+    Alu(u8), // 0 add, 1 or, 4 and, 5 sub, 6 xor, 7 cmp
+    Test,
+    Mov,
+    MovZx,
+    MovSx,
+    IncDec(bool), // true = dec
+    Lea,
+}
+
+struct GPlan {
+    kind: GKind,
+    size: u32,      // tamano del destino (y de la operacion) en bits
+    src_size: u32,  // tamano del origen (movzx/movsx)
+    modrm: u8,
+    rm_is_dst: bool, // true: r/m es destino (o primer operando); false: reg es destino
+    reg: u32,        // registro del campo reg (o destino fijo para formas acumulador)
+    imm: Option<u64>,
+    acc_form: bool,  // AL/AX/EAX/RAX con inmediato (sin ModRM)
+    modrm_at: u32,
+    imm_len: u32,
+    end: u32,        // desplazamiento tras la instruccion
+}
+
+/// Longitud de ModRM+SIB+desplazamiento (sin inmediato) en `at`.
+fn g_modrm_len(rd: &dyn Fn(u32) -> u8, at: u32) -> u32 {
+    let m = rd(at);
+    let md = m >> 6;
+    let rm = m & 7;
+    if md == 3 {
+        return 1;
+    }
+    let mut l = 1;
+    if rm == 4 {
+        let sib = rd(at + 1);
+        l += 1;
+        if md == 0 && (sib & 7) == 5 {
+            l += 4;
+        }
+    }
+    else if md == 0 && rm == 5 {
+        l += 4;
+    }
+    match md {
+        1 => l += 1,
+        2 => l += 4,
+        _ => {},
+    }
+    l
+}
+
+unsafe fn g_plan(
+    page_base: u32,
+    at: u32, // primer byte tras el opcode (o tras 0F xx)
+    op: u16,
+    rex: &crate::cpu::x86_64::RexPrefix,
+    osize16: bool,
+) -> Option<GPlan> {
+    use crate::cpu::memory;
+    let rd = |o: u32| -> u8 { if o < 0x1000 { memory::read8(page_base | o) as u8 } else { 0 } };
+    let wsize = if rex.w { 64 } else if osize16 { 16 } else { 32 };
+    let reg_of = |m: u8| rex.extend_reg(((m >> 3) & 7) as u32);
+    let mut p = GPlan {
+        kind: GKind::Mov,
+        size: wsize,
+        src_size: wsize,
+        modrm: 0,
+        rm_is_dst: true,
+        reg: 0,
+        imm: None,
+        acc_form: false,
+        modrm_at: at,
+        imm_len: 0,
+        end: at,
+    };
+    let read_imm = |o: u32, n: u32| -> u64 {
+        match n {
+            1 => rd(o) as i8 as i64 as u64,
+            2 => (rd(o) as u16 | (rd(o + 1) as u16) << 8) as i16 as i64 as u64,
+            _ => (rd(o) as u32 | (rd(o + 1) as u32) << 8 | (rd(o + 2) as u32) << 16 | (rd(o + 3) as u32) << 24) as i32
+                as i64 as u64,
+        }
+    };
+    let full_imm_len = |size: u32| -> u32 { match size { 8 => 1, 16 => 2, _ => 4 } };
+    let with_modrm = |p: &mut GPlan| {
+        p.modrm = rd(at);
+        p.reg = reg_of(p.modrm);
+        p.end = at + g_modrm_len(&rd, at);
+    };
+    match op {
+        0x00..=0x3F if (op & 7) < 4 && !matches!(op >> 3, 2 | 3) => {
+            // ALU r/m, r  /  r, r/m   (sin ADC/SBB)
+            p.kind = GKind::Alu((op >> 3) as u8);
+            if op & 1 == 0 {
+                p.size = 8;
+            }
+            p.rm_is_dst = op & 2 == 0;
+            with_modrm(&mut p);
+        },
+        0x00..=0x3F if (op & 7) == 4 || (op & 7) == 5 => {
+            if matches!(op >> 3, 2 | 3) {
+                return None;
+            }
+            p.kind = GKind::Alu((op >> 3) as u8);
+            if op & 1 == 0 {
+                p.size = 8;
+            }
+            p.acc_form = true;
+            p.reg = 0;
+            p.rm_is_dst = false;
+            p.imm_len = full_imm_len(p.size);
+            p.imm = Some(read_imm(at, p.imm_len));
+            p.end = at + p.imm_len;
+        },
+        0x80 | 0x81 | 0x83 => {
+            let m = rd(at);
+            let r = (m >> 3) & 7;
+            if r == 2 || r == 3 {
+                return None;
+            }
+            p.kind = GKind::Alu(r);
+            if op == 0x80 {
+                p.size = 8;
+            }
+            with_modrm(&mut p);
+            p.imm_len = if op == 0x81 { full_imm_len(p.size) } else { 1 };
+            p.imm = Some(read_imm(p.end, p.imm_len));
+            p.end += p.imm_len;
+        },
+        0x84 | 0x85 => {
+            p.kind = GKind::Test;
+            if op == 0x84 {
+                p.size = 8;
+            }
+            with_modrm(&mut p);
+        },
+        0xA8 | 0xA9 => {
+            p.kind = GKind::Test;
+            if op == 0xA8 {
+                p.size = 8;
+            }
+            p.acc_form = true;
+            p.reg = 0;
+            p.rm_is_dst = false;
+            p.imm_len = full_imm_len(p.size);
+            p.imm = Some(read_imm(at, p.imm_len));
+            p.end = at + p.imm_len;
+        },
+        0xF6 | 0xF7 => {
+            let m = rd(at);
+            if (m >> 3) & 7 > 1 {
+                return None;
+            }
+            p.kind = GKind::Test;
+            if op == 0xF6 {
+                p.size = 8;
+            }
+            with_modrm(&mut p);
+            p.imm_len = full_imm_len(p.size);
+            p.imm = Some(read_imm(p.end, p.imm_len));
+            p.end += p.imm_len;
+        },
+        0x88..=0x8B => {
+            p.kind = GKind::Mov;
+            if op & 1 == 0 {
+                p.size = 8;
+            }
+            p.rm_is_dst = op & 2 == 0;
+            with_modrm(&mut p);
+        },
+        0xC6 | 0xC7 => {
+            let m = rd(at);
+            if (m >> 3) & 7 != 0 {
+                return None;
+            }
+            p.kind = GKind::Mov;
+            if op == 0xC6 {
+                p.size = 8;
+            }
+            with_modrm(&mut p);
+            p.imm_len = full_imm_len(p.size);
+            p.imm = Some(read_imm(p.end, p.imm_len));
+            p.end += p.imm_len;
+        },
+        0xFE | 0xFF => {
+            let m = rd(at);
+            let r = (m >> 3) & 7;
+            if r > 1 {
+                return None;
+            }
+            p.kind = GKind::IncDec(r == 1);
+            if op == 0xFE {
+                p.size = 8;
+            }
+            with_modrm(&mut p);
+        },
+        0x8D => {
+            if rd(at) >> 6 == 3 {
+                return None;
+            }
+            p.kind = GKind::Lea;
+            p.rm_is_dst = false;
+            with_modrm(&mut p);
+        },
+        0x0FB6 | 0x0FB7 | 0x0FBE | 0x0FBF => {
+            p.kind = if op & 8 != 0 { GKind::MovSx } else { GKind::MovZx };
+            p.src_size = if op & 1 == 0 { 8 } else { 16 };
+            p.rm_is_dst = false;
+            with_modrm(&mut p);
+        },
+        _ => return None,
+    }
+    if p.end > 0x1000 || p.end - at > 14 {
+        return None;
+    }
+    Some(p)
+}
+
+/// Lee un registro de `size` bits (valor sin signo en i64 en la pila). Sin REX, los
+/// registros de 8 bits 4..7 son AH/CH/DH/BH.
+unsafe fn g_load_reg(builder: &mut WasmBuilder, regs: &mut LazyRegLocals64, r: u32, size: u32, rex_present: bool) {
+    if size == 8 && !rex_present && (4..8).contains(&r) {
+        let l = regs.get(builder, r - 4);
+        builder.get_local_i64(&l);
+        builder.const_i64(8);
+        builder.shr_u_i64();
+        builder.const_i64(0xFF);
+        builder.and_i64();
+        return;
+    }
+    let l = regs.get(builder, r);
+    builder.get_local_i64(&l);
+    g_mask(builder, size);
+}
+
+fn g_mask(builder: &mut WasmBuilder, size: u32) {
+    match size {
+        8 => {
+            builder.const_i64(0xFF);
+            builder.and_i64();
+        },
+        16 => {
+            builder.const_i64(0xFFFF);
+            builder.and_i64();
+        },
+        32 => {
+            builder.const_i64(0xFFFF_FFFF);
+            builder.and_i64();
+        },
+        _ => {},
+    }
+}
+
+/// Escribe el valor (i64, ya enmascarado a `size`) de un local en un registro con la
+/// semantica x86-64: 32 bits extiende con ceros, 8/16 conservan el resto.
+unsafe fn g_store_reg(
+    builder: &mut WasmBuilder,
+    regs: &mut LazyRegLocals64,
+    r: u32,
+    size: u32,
+    rex_present: bool,
+    val: &WasmLocalI64,
+) {
+    if size == 8 && !rex_present && (4..8).contains(&r) {
+        let old = regs.get(builder, r - 4);
+        builder.get_local_i64(&old);
+        builder.const_i64(!0xFF00i64);
+        builder.and_i64();
+        builder.get_local_i64(val);
+        builder.const_i64(8);
+        builder.shl_i64();
+        builder.or_i64();
+        regs.set_i64(builder, r - 4);
+        return;
+    }
+    match size {
+        64 | 32 => {
+            builder.get_local_i64(val);
+            regs.set_i64(builder, r);
+        },
+        _ => {
+            let keep: i64 = if size == 8 { !0xFF } else { !0xFFFF };
+            let old = regs.get(builder, r);
+            builder.get_local_i64(&old);
+            builder.const_i64(keep);
+            builder.and_i64();
+            builder.get_local_i64(val);
+            builder.or_i64();
+            regs.set_i64(builder, r);
+        },
+    }
+}
+
+fn g_mem_load(builder: &mut WasmBuilder, ptr: &crate::wasmgen::wasm_builder::WasmLocal, size: u32) {
+    builder.get_local(ptr);
+    match size {
+        8 => {
+            builder.load_u8(0);
+            builder.extend_unsigned_i32_to_i64();
+        },
+        16 => {
+            builder.load_unaligned_u16(0);
+            builder.extend_unsigned_i32_to_i64();
+        },
+        32 => {
+            builder.load_unaligned_i32(0);
+            builder.extend_unsigned_i32_to_i64();
+        },
+        _ => builder.load_unaligned_i64(0),
+    }
+}
+
+fn g_mem_store(
+    builder: &mut WasmBuilder,
+    ptr: &crate::wasmgen::wasm_builder::WasmLocal,
+    size: u32,
+    val: &WasmLocalI64,
+) {
+    builder.get_local(ptr);
+    builder.get_local_i64(val);
+    match size {
+        64 => builder.store_unaligned_i64(0),
+        _ => {
+            builder.wrap_i64_to_i32();
+            match size {
+                8 => builder.store_u8(0),
+                16 => builder.store_unaligned_u16(0),
+                _ => builder.store_unaligned_i32(0),
+            }
+        },
+    }
+}
+
+/// Registra los flags perezosos (op1, op2, res ya enmascarados al tamano).
+unsafe fn g_lazy(
+    builder: &mut WasmBuilder,
+    kind: u32,
+    size: u32,
+    op1: &WasmLocalI64,
+    op2: Option<&WasmLocalI64>,
+    op2_const: u64,
+    res: &WasmLocalI64,
+) {
+    builder.const_i32((&CPU64.lazy_flags.op1 as *const u64) as i32);
+    builder.get_local_i64(op1);
+    builder.store_aligned_i64(0);
+    builder.const_i32((&CPU64.lazy_flags.op2 as *const u64) as i32);
+    match op2 {
+        Some(l) => builder.get_local_i64(l),
+        None => builder.const_i64(op2_const as i64),
+    }
+    builder.store_aligned_i64(0);
+    builder.const_i32((&CPU64.lazy_flags.res as *const u64) as i32);
+    builder.get_local_i64(res);
+    builder.store_aligned_i64(0);
+    builder.const_i32((&CPU64.lazy_flags.op_kind as *const u32) as i32);
+    builder.const_i32(kind as i32);
+    builder.store_aligned_i32(0);
+    builder.const_i32((&CPU64.lazy_flags.op_size as *const u32) as i32);
+    builder.const_i32(size as i32);
+    builder.store_aligned_i32(0);
+}
+
+/// Direccion efectiva con en cuenta el inmediato para RIP-relativo.
+unsafe fn g_ea(
+    builder: &mut WasmBuilder,
+    regs: &mut LazyRegLocals64,
+    page_base: u32,
+    p: &GPlan,
+    rex: &crate::cpu::x86_64::RexPrefix,
+    insn_rip: u64,
+    insn_start: u32,
+) -> Option<WasmLocalI64> {
+    use crate::cpu::memory;
+    let md = p.modrm >> 6;
+    let rm = p.modrm & 7;
+    if md == 0 && rm == 5 {
+        let disp = memory::read32s(page_base | (p.modrm_at + 1)) as i64;
+        let next_rip = insn_rip.wrapping_add((p.end - insn_start) as u64);
+        emit_rip(builder, next_rip.wrapping_add(disp as u64));
+        return Some(builder.set_new_local_i64());
+    }
+    let mut off = p.modrm_at + 1;
+    // gen_mem64_ea solo usa cur_rip/page_off para RIP-relativo, ya tratado arriba
+    gen_mem64_ea(builder, regs, page_base, &mut off, rex, p.modrm, insn_rip, insn_start)
+}
+
+/// Emite la instruccion planificada. Devuelve el desplazamiento final.
+unsafe fn g_emit(
+    builder: &mut WasmBuilder,
+    regs: &mut LazyRegLocals64,
+    page_base: u32,
+    p: &GPlan,
+    rex: &crate::cpu::x86_64::RexPrefix,
+    insn_rip: u64,
+    insn_start: u32,
+    cpl3: bool,
+) -> Option<u32> {
+    let mem = !p.acc_form && (p.modrm >> 6) != 3;
+    let rm_reg = rex.extend_rm((p.modrm & 7) as u32);
+    let size = p.size;
+    let bytes = size / 8;
+
+    if p.kind == GKind::Lea {
+        let ea = g_ea(builder, regs, page_base, p, rex, insn_rip, insn_start)?;
+        builder.get_local_i64(&ea);
+        g_mask(builder, size);
+        let v = builder.set_new_local_i64();
+        g_store_reg(builder, regs, p.reg, size, rex.present, &v);
+        builder.free_local_i64(v);
+        builder.free_local_i64(ea);
+        return Some(p.end);
+    }
+
+    // Puntero a memoria (antes de modificar ningun estado: puede salir por fallo de pagina)
+    let writes_rm = p.rm_is_dst
+        && match p.kind {
+            GKind::Alu(k) => k != 7,
+            GKind::Mov | GKind::IncDec(_) => true,
+            _ => false,
+        };
+    let mem_size = match p.kind {
+        GKind::MovZx | GKind::MovSx => p.src_size,
+        _ => size,
+    };
+    let ptr = if mem {
+        let ea = g_ea(builder, regs, page_base, p, rex, insn_rip, insn_start)?;
+        let ptr = gen_vec_ptr(builder, &ea, mem_size / 8, writes_rm, cpl3);
+        builder.free_local_i64(ea);
+        Some(ptr)
+    }
+    else {
+        None
+    };
+    let _ = bytes;
+
+    // Operando r/m (o acumulador) y operando reg/inmediato
+    let load_rm = |builder: &mut WasmBuilder, regs: &mut LazyRegLocals64, sz: u32| {
+        if let Some(ref pt) = ptr {
+            g_mem_load(builder, pt, sz);
+        }
+        else if p.acc_form {
+            g_load_reg(builder, regs, 0, sz, rex.present);
+        }
+        else {
+            g_load_reg(builder, regs, rm_reg, sz, rex.present);
+        }
+    };
+    let store_rm = |builder: &mut WasmBuilder, regs: &mut LazyRegLocals64, v: &WasmLocalI64| {
+        if let Some(ref pt) = ptr {
+            g_mem_store(builder, pt, size, v);
+        }
+        else if p.acc_form {
+            g_store_reg(builder, regs, 0, size, rex.present, v);
+        }
+        else {
+            g_store_reg(builder, regs, rm_reg, size, rex.present, v);
+        }
+    };
+    let imm = p.imm.map(|i| match size {
+        8 => i & 0xFF,
+        16 => i & 0xFFFF,
+        32 => i & 0xFFFF_FFFF,
+        _ => i,
+    });
+
+    match p.kind {
+        GKind::Mov => {
+            if p.rm_is_dst {
+                match imm {
+                    Some(i) => builder.const_i64(i as i64),
+                    None => g_load_reg(builder, regs, p.reg, size, rex.present),
+                }
+                let v = builder.set_new_local_i64();
+                store_rm(builder, regs, &v);
+                builder.free_local_i64(v);
+            }
+            else {
+                load_rm(builder, regs, size);
+                let v = builder.set_new_local_i64();
+                g_store_reg(builder, regs, p.reg, size, rex.present, &v);
+                builder.free_local_i64(v);
+            }
+        },
+        GKind::MovZx | GKind::MovSx => {
+            load_rm(builder, regs, p.src_size);
+            if p.kind == GKind::MovSx {
+                let sh = 64 - p.src_size as i64;
+                builder.const_i64(sh);
+                builder.shl_i64();
+                builder.const_i64(sh);
+                builder.shr_s_i64();
+                g_mask(builder, size);
+            }
+            let v = builder.set_new_local_i64();
+            g_store_reg(builder, regs, p.reg, size, rex.present, &v);
+            builder.free_local_i64(v);
+        },
+        GKind::Alu(_) | GKind::Test => {
+            let k = match p.kind {
+                GKind::Alu(k) => k,
+                _ => 4,
+            };
+            // a = destino/primer operando, b = segundo
+            let (a, b): (WasmLocalI64, Option<WasmLocalI64>);
+            if p.rm_is_dst || p.acc_form {
+                load_rm(builder, regs, size);
+                a = builder.set_new_local_i64();
+                b = match imm {
+                    Some(_) => None,
+                    None => {
+                        g_load_reg(builder, regs, p.reg, size, rex.present);
+                        Some(builder.set_new_local_i64())
+                    },
+                };
+            }
+            else {
+                g_load_reg(builder, regs, p.reg, size, rex.present);
+                a = builder.set_new_local_i64();
+                load_rm(builder, regs, size);
+                b = Some(builder.set_new_local_i64());
+            }
+            builder.get_local_i64(&a);
+            match &b {
+                Some(l) => builder.get_local_i64(l),
+                None => builder.const_i64(imm.unwrap() as i64),
+            }
+            match k {
+                0 => builder.add_i64(),
+                1 => builder.or_i64(),
+                4 => builder.and_i64(),
+                5 | 7 => builder.sub_i64(),
+                _ => builder.xor_i64(),
+            }
+            g_mask(builder, size);
+            let res = builder.set_new_local_i64();
+            let lk = match k {
+                0 => 1,
+                5 | 7 => 2,
+                _ => 3,
+            };
+            g_lazy(builder, lk, size, &a, b.as_ref(), imm.unwrap_or(0), &res);
+            let is_cmp = k == 7 || p.kind == GKind::Test;
+            if !is_cmp {
+                if p.rm_is_dst || p.acc_form {
+                    store_rm(builder, regs, &res);
+                }
+                else {
+                    g_store_reg(builder, regs, p.reg, size, rex.present, &res);
+                }
+            }
+            builder.free_local_i64(res);
+            builder.free_local_i64(a);
+            if let Some(l) = b {
+                builder.free_local_i64(l);
+            }
+        },
+        GKind::IncDec(dec) => {
+            builder.call_fn0("jit64_save_cf");
+            load_rm(builder, regs, size);
+            let a = builder.set_new_local_i64();
+            builder.get_local_i64(&a);
+            builder.const_i64(1);
+            if dec {
+                builder.sub_i64();
+            }
+            else {
+                builder.add_i64();
+            }
+            g_mask(builder, size);
+            let res = builder.set_new_local_i64();
+            g_lazy(builder, if dec { 5 } else { 4 }, size, &a, None, 1, &res);
+            store_rm(builder, regs, &res);
+            builder.free_local_i64(res);
+            builder.free_local_i64(a);
+        },
+        _ => return None,
+    }
+    if let Some(pt) = ptr {
+        builder.free_local(pt);
+    }
+    Some(p.end)
 }
