@@ -972,16 +972,33 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
         let mut has_66 = false;
         let mut has_f2 = false;
         let mut has_f3 = false;
-        if b0 == 0x66 || b0 == 0xF2 || b0 == 0xF3 {
-            has_66 = b0 == 0x66;
-            has_f2 = b0 == 0xF2;
-            has_f3 = b0 == 0xF3;
+        // LOCK se ignora (una sola CPU); FS/GS solo los entiende el emisor generico
+        let mut has_lock = false;
+        let mut seg: u8 = 0; // 0 ninguno, 1 FS, 2 GS
+        let mut n_pfx = 0;
+        loop {
+            match b0 {
+                0x66 => has_66 = true,
+                0xF2 => has_f2 = true,
+                0xF3 => has_f3 = true,
+                0xF0 => has_lock = true,
+                0x64 => seg = 1,
+                0x65 => seg = 2,
+                0x2E | 0x3E | 0x26 | 0x36 => {},
+                _ => break,
+            }
+            n_pfx += 1;
             off += 1;
-            if off >= 0x1000 {
+            if off >= 0x1000 || n_pfx > 4 {
                 break;
             }
             b0 = memory::read8(page_base | off) as u8;
         }
+        if off >= 0x1000 || n_pfx > 4 || (has_f2 && has_f3) {
+            break;
+        }
+        // Compatibilidad con los emisores especificos: solo veian un prefijo 66/F2/F3
+        let only_simple_pfx = n_pfx <= 1 && !has_lock && seg == 0;
         let (rex, op) = if (0x40..=0x4F).contains(&b0) {
             off += 1;
             (
@@ -993,6 +1010,35 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
             (RexPrefix::NONE, b0)
         };
         off += 1;
+
+        // NOPs: 90 (sin REX.B), 66 90, F3 90 (PAUSE), 0F 1F /0 y 0F 1E (ENDBR64 y otros hints)
+        if !has_f2 && !has_lock && crate::jit::JIT64_DISABLE_MASK & (1 << 14) == 0 {
+            let nop_end = if op == 0x90 && !rex.b {
+                Some(off)
+            }
+            else if op == 0x0F && off < 0x1000 {
+                let o2 = memory::read8(page_base | off) as u8;
+                if (o2 == 0x1F || o2 == 0x1E) && off + 1 < 0x1000 {
+                    let rd = |o: u32| -> u8 { if o < 0x1000 { memory::read8(page_base | o) as u8 } else { 0 } };
+                    let e = off + 1 + g_modrm_len(&rd, off + 1);
+                    if e <= 0x1000 { Some(e) } else { None }
+                }
+                else {
+                    None
+                }
+            }
+            else {
+                None
+            };
+            if let Some(e) = nop_end {
+                off = e;
+                cur_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
+                page_off = off;
+                count += 1;
+                normal = true;
+                break;
+            }
+        }
 
         // Emisor generico (todos los tamanos, operandos en memoria)
         if !has_f2 && !has_f3 && crate::jit::JIT64_DISABLE_MASK & (1 << 14) == 0 {
@@ -1006,7 +1052,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 (op as u16, off)
             };
             if let Some(plan) = g_plan(page_base, gat, gop, &rex, has_66) {
-                let Some(end) = g_emit(builder, &mut regs, page_base, &plan, &rex, cur_rip, insn_start, cpl3)
+                let Some(end) = g_emit(builder, &mut regs, page_base, &plan, &rex, cur_rip, insn_start, cpl3, seg)
                 else {
                     break;
                 };
@@ -1017,6 +1063,10 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 normal = true;
                 break;
             }
+        }
+        if !only_simple_pfx {
+            // LOCK/segmento/varios prefijos: los emisores especificos no los tratan
+            break;
         }
 
         // Prefijos 66/F2/F3: el emisor solo los entiende en ciertos opcodes. En el resto
@@ -2508,6 +2558,12 @@ enum GKind {
     MovSx,
     IncDec(bool), // true = dec
     Lea,
+    /// SHL/SAL(4/6), SHR(5), SAR(7); cuenta: Some(n) inmediata (incluye la forma de 1), None = CL
+    Shift(u8, Option<u8>),
+    Cmov(u8),
+    Leave,
+    Cbw, // 98: CBW/CWDE/CDQE
+    Cwd, // 99: CWD/CDQ/CQO
 }
 
 struct GPlan {
@@ -2704,6 +2760,45 @@ unsafe fn g_plan(
             p.rm_is_dst = false;
             with_modrm(&mut p);
         },
+        0xC0 | 0xC1 | 0xD0 | 0xD1 | 0xD2 | 0xD3 => {
+            let m = rd(at);
+            let r = (m >> 3) & 7;
+            if r < 4 {
+                return None; // ROL/ROR/RCL/RCR: al interprete
+            }
+            if op & 1 == 0 {
+                p.size = 8;
+            }
+            with_modrm(&mut p);
+            let cmask: u8 = if p.size == 64 { 63 } else { 31 };
+            let cnt = match op {
+                0xC0 | 0xC1 => {
+                    let c = rd(p.end) & cmask;
+                    p.imm_len = 1;
+                    p.end += 1;
+                    Some(c)
+                },
+                0xD0 | 0xD1 => Some(1),
+                _ => None,
+            };
+            p.kind = GKind::Shift(r, cnt);
+        },
+        0x0F40..=0x0F4F => {
+            p.kind = GKind::Cmov((op & 0xF) as u8);
+            p.rm_is_dst = false;
+            with_modrm(&mut p);
+        },
+        0xC9 => {
+            if osize16 {
+                return None;
+            }
+            p.kind = GKind::Leave;
+            p.acc_form = true; // sin ModRM
+        },
+        0x98 | 0x99 => {
+            p.kind = if op == 0x98 { GKind::Cbw } else { GKind::Cwd };
+            p.acc_form = true;
+        },
         0x0FB6 | 0x0FB7 | 0x0FBE | 0x0FBF => {
             p.kind = if op & 8 != 0 { GKind::MovSx } else { GKind::MovZx };
             p.src_size = if op & 1 == 0 { 8 } else { 16 };
@@ -2872,19 +2967,31 @@ unsafe fn g_ea(
     rex: &crate::cpu::x86_64::RexPrefix,
     insn_rip: u64,
     insn_start: u32,
+    seg: u8,
 ) -> Option<WasmLocalI64> {
     use crate::cpu::memory;
     let md = p.modrm >> 6;
     let rm = p.modrm & 7;
-    if md == 0 && rm == 5 {
+    let ea = if md == 0 && rm == 5 {
         let disp = memory::read32s(page_base | (p.modrm_at + 1)) as i64;
         let next_rip = insn_rip.wrapping_add((p.end - insn_start) as u64);
         emit_rip(builder, next_rip.wrapping_add(disp as u64));
-        return Some(builder.set_new_local_i64());
+        builder.set_new_local_i64()
     }
-    let mut off = p.modrm_at + 1;
-    // gen_mem64_ea solo usa cur_rip/page_off para RIP-relativo, ya tratado arriba
-    gen_mem64_ea(builder, regs, page_base, &mut off, rex, p.modrm, insn_rip, insn_start)
+    else {
+        let mut off = p.modrm_at + 1;
+        // gen_mem64_ea solo usa cur_rip/page_off para RIP-relativo, ya tratado arriba
+        gen_mem64_ea(builder, regs, page_base, &mut off, rex, p.modrm, insn_rip, insn_start)?
+    };
+    if seg != 0 {
+        // FS:/GS: base del segmento (TLS, canario de pila, datos por CPU del kernel)
+        builder.get_local_i64(&ea);
+        let base = if seg == 1 { &raw const CPU64.fs_base } else { &raw const CPU64.gs_base };
+        builder.load_fixed_i64(base as u32);
+        builder.add_i64();
+        builder.set_local_i64(&ea);
+    }
+    Some(ea)
 }
 
 /// Emite la instruccion planificada. Devuelve el desplazamiento final.
@@ -2897,6 +3004,7 @@ unsafe fn g_emit(
     insn_rip: u64,
     insn_start: u32,
     cpl3: bool,
+    seg: u8,
 ) -> Option<u32> {
     let mem = !p.acc_form && (p.modrm >> 6) != 3;
     let rm_reg = rex.extend_rm((p.modrm & 7) as u32);
@@ -2904,7 +3012,8 @@ unsafe fn g_emit(
     let bytes = size / 8;
 
     if p.kind == GKind::Lea {
-        let ea = g_ea(builder, regs, page_base, p, rex, insn_rip, insn_start)?;
+        // LEA no usa la base del segmento
+        let ea = g_ea(builder, regs, page_base, p, rex, insn_rip, insn_start, 0)?;
         builder.get_local_i64(&ea);
         g_mask(builder, size);
         let v = builder.set_new_local_i64();
@@ -2918,7 +3027,7 @@ unsafe fn g_emit(
     let writes_rm = p.rm_is_dst
         && match p.kind {
             GKind::Alu(k) => k != 7,
-            GKind::Mov | GKind::IncDec(_) => true,
+            GKind::Mov | GKind::IncDec(_) | GKind::Shift(..) => true,
             _ => false,
         };
     let mem_size = match p.kind {
@@ -2926,7 +3035,7 @@ unsafe fn g_emit(
         _ => size,
     };
     let ptr = if mem {
-        let ea = g_ea(builder, regs, page_base, p, rex, insn_rip, insn_start)?;
+        let ea = g_ea(builder, regs, page_base, p, rex, insn_rip, insn_start, seg)?;
         let ptr = gen_vec_ptr(builder, &ea, mem_size / 8, writes_rm, cpl3);
         builder.free_local_i64(ea);
         Some(ptr)
@@ -3075,6 +3184,127 @@ unsafe fn g_emit(
             store_rm(builder, regs, &res);
             builder.free_local_i64(res);
             builder.free_local_i64(a);
+        },
+        GKind::Shift(sub, cnt) => {
+            // SHL/SHR/SAR en cualquier tamano: se opera en 64 bits sobre el valor extendido
+            // (con signo para SAR) y se enmascara; cuenta 0 = sin cambios de flags.
+            load_rm(builder, regs, size);
+            let a = builder.set_new_local_i64();
+            let cnt_loc = match cnt {
+                Some(_) => None,
+                None => {
+                    let rcx = regs.get(builder, 1);
+                    builder.get_local_i64(&rcx);
+                    builder.const_i64(if size == 64 { 63 } else { 31 });
+                    builder.and_i64();
+                    Some(builder.set_new_local_i64())
+                },
+            };
+            if cnt == Some(0) {
+                // sin efecto (salvo extender con ceros un registro de 32 bits)
+                if size == 32 && ptr.is_none() {
+                    g_store_reg(builder, regs, rm_reg, 32, rex.present, &a);
+                }
+            }
+            else {
+                builder.get_local_i64(&a);
+                if sub == 7 && size < 64 {
+                    let sh = 64 - size as i64;
+                    builder.const_i64(sh);
+                    builder.shl_i64();
+                    builder.const_i64(sh);
+                    builder.shr_s_i64();
+                }
+                match &cnt_loc {
+                    Some(l) => builder.get_local_i64(l),
+                    None => builder.const_i64(cnt.unwrap() as i64),
+                }
+                match sub {
+                    5 => builder.shr_u_i64(),
+                    7 => builder.shr_s_i64(),
+                    _ => builder.shl_i64(),
+                }
+                g_mask(builder, size);
+                let res = builder.set_new_local_i64();
+                let kind = match sub {
+                    5 => 7,
+                    7 => 8,
+                    _ => 6,
+                };
+                match &cnt_loc {
+                    Some(l) => {
+                        builder.get_local_i64(l);
+                        builder.wrap_i64_to_i32();
+                        builder.if_void();
+                        g_lazy(builder, kind, size, &a, Some(l), 0, &res);
+                        builder.block_end();
+                    },
+                    None => g_lazy(builder, kind, size, &a, None, cnt.unwrap() as u64, &res),
+                }
+                store_rm(builder, regs, &res);
+                builder.free_local_i64(res);
+            }
+            if let Some(l) = cnt_loc {
+                builder.free_local_i64(l);
+            }
+            builder.free_local_i64(a);
+        },
+        GKind::Cmov(cc) => {
+            // el operando fuente se lee siempre (como en el hardware); 32 bits extiende con
+            // ceros aunque la condicion sea falsa
+            load_rm(builder, regs, size);
+            let v = builder.set_new_local_i64();
+            // Cargar el destino en la cache de registros ANTES de la rama: si se cargara
+            // dentro (al escribirlo), en la rama no tomada el local quedaria a 0.
+            let _ = regs.get(builder, p.reg);
+            builder.const_i32(cc as i32);
+            builder.call_fn1_ret("jit64_eval_cc");
+            builder.if_void();
+            g_store_reg(builder, regs, p.reg, size, rex.present, &v);
+            if size == 32 {
+                builder.else_();
+                g_load_reg(builder, regs, p.reg, 32, rex.present);
+                builder.set_local_i64(&v);
+                g_store_reg(builder, regs, p.reg, 32, rex.present, &v);
+            }
+            builder.block_end();
+            builder.free_local_i64(v);
+        },
+        GKind::Leave => {
+            // RSP = RBP; RBP = pop()
+            let rbp = regs.get(builder, 5);
+            builder.get_local_i64(&rbp);
+            let addr = builder.set_new_local_i64();
+            let pt = gen_vec_ptr(builder, &addr, 8, false, cpl3);
+            builder.get_local(&pt);
+            builder.load_unaligned_i64(0);
+            let v = builder.set_new_local_i64();
+            builder.get_local_i64(&addr);
+            builder.const_i64(8);
+            builder.add_i64();
+            regs.set_i64(builder, 4);
+            builder.get_local_i64(&v);
+            regs.set_i64(builder, 5);
+            builder.free_local_i64(v);
+            builder.free_local(pt);
+            builder.free_local_i64(addr);
+        },
+        GKind::Cbw | GKind::Cwd => {
+            let half = size / 2;
+            g_load_reg(builder, regs, 0, if p.kind == GKind::Cbw { half } else { size }, rex.present);
+            let sh = 64 - if p.kind == GKind::Cbw { half } else { size } as i64;
+            builder.const_i64(sh);
+            builder.shl_i64();
+            builder.const_i64(sh);
+            builder.shr_s_i64();
+            if p.kind == GKind::Cwd {
+                builder.const_i64(63);
+                builder.shr_s_i64();
+            }
+            g_mask(builder, size);
+            let v = builder.set_new_local_i64();
+            g_store_reg(builder, regs, if p.kind == GKind::Cbw { 0 } else { 2 }, size, rex.present, &v);
+            builder.free_local_i64(v);
         },
         _ => return None,
     }
