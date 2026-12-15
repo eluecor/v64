@@ -414,6 +414,7 @@ CPU.prototype.wasm_patch = function()
     this.jit_clear_cache = get_import("jit_clear_cache_js");
     this.jit_dirty_cache = get_import("jit_dirty_cache");
     this.codegen_finalize_finished = get_import("codegen_finalize_finished");
+    this.jit64_batch_finished = this.wm.exports["jit64_batch_finished"];
 
     this.allocate_memory = get_import("allocate_memory");
     this.zero_memory = get_import("zero_memory");
@@ -1830,6 +1831,41 @@ CPU.prototype.load_bios = function()
             addr &= 0xFFFFF;
             this.mem8[addr] = value;
         }.bind(this));
+};
+
+// Lote de bloques JIT64 en un solo modulo (exporta "0", "1", ...): llamar entre funciones de
+// modulos distintos es mucho mas caro que dentro del mismo.
+CPU.prototype.codegen_finalize_batch = function(batch_id, ptr, len, idx_ptr, count)
+{
+    ptr >>>= 0;
+    len >>>= 0;
+    idx_ptr >>>= 0;
+    const code = new Uint8Array(this.wasm_memory.buffer, ptr, len).slice();
+    const idx = new Uint32Array(this.wasm_memory.buffer, idx_ptr, count).slice();
+    const start_ms = performance.now();
+    WebAssembly.instantiate(code, { "e": this.jit_imports }).then(result => {
+        const tel = this.jit_telemetry || (this.jit_telemetry = {
+            instantiate_count: 0,
+            instantiate_total_ms: 0,
+            instantiate_max_ms: 0,
+            wasm_total_bytes: 0,
+        });
+        const elapsed_ms = performance.now() - start_ms;
+        tel.instantiate_count++;
+        tel.instantiate_total_ms += elapsed_ms;
+        if(elapsed_ms > tel.instantiate_max_ms) tel.instantiate_max_ms = elapsed_ms;
+        tel.wasm_total_bytes += len;
+        const ex = result.instance.exports;
+        for(let k = 0; k < count; k++)
+        {
+            this.wm.wasm_table.set(idx[k] + WASM_TABLE_OFFSET, ex[String(k)]);
+        }
+        this.jit64_batch_finished(batch_id);
+    }, e => {
+        console.error("codegen_finalize_batch: " + e);
+        // liberar los indices: el lote se descarta entero
+        this.wm.exports["jit64_batch_failed"](batch_id);
+    });
 };
 
 CPU.prototype.codegen_finalize = function(wasm_table_index, start, state_flags, ptr, len)

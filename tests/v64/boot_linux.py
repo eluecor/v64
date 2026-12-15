@@ -27,6 +27,8 @@ ap.add_argument("--type", default=None, help="texto a escribir por el puerto ser
 ap.add_argument("--after", type=float, default=5, help="segundos a esperar tras el marcador")
 ap.add_argument("--profile", type=float, default=0, help="perfilar la CPU N segundos tras --profile-at")
 ap.add_argument("--profile-at", type=float, default=8)
+ap.add_argument("--ophist-late", action="store_true", help="con --ripsamp-on, activa tambien ophist")
+ap.add_argument("--ripsamp-on", default=None, help="activa el muestreo de RIP cuando aparece este texto en la serie")
 ap.add_argument("--eval", default=None, help="expresion JS a evaluar al final (se imprime)")
 ap.add_argument("--stop-on", default=None, help="detener la prueba al ver este texto en la salida serie")
 ap.add_argument("--kbd", default=None, help="texto a teclear con el teclado emulado")
@@ -183,6 +185,17 @@ with sync_playwright() as p:
                 typed = True
         if seen_at and time.time() - seen_at > a.after:
             break
+        if a.ripsamp_on and a.ripsamp_on in s and not getattr(a, "_rs_on", False):
+            a._rs_on = True
+            pg.evaluate("() => window.__emu.v86.cpu.wm.exports.ripsamp_enable(1)")
+            if getattr(a, "ophist_late", False):
+                pg.evaluate("() => window.__emu.v86.cpu.wm.exports.ophist_enable(1)")
+            try:
+                st = pg.evaluate("""() => {const c=__emu.v86.cpu;const p=c.wm.exports.dbg_cpu_text();const m=c.wasm_memory.buffer;const n=new DataView(m).getUint32(p,true);return new TextDecoder().decode(new Uint8Array(m).slice(p+4,p+4+n))}""")
+                logf.write("STATS0 " + st.replace("\n", "\nSTATS0 ") + "\n")
+            except Exception as e:
+                logf.write(f"STATS0 error {e}\n")
+            logf.write(f"{time.time()-t0:7.1f} [harness] ripsamp activado\n")
         if a.stop_on and a.stop_on in s:
             pg.wait_for_timeout(1000)
             break

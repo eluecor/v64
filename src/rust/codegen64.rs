@@ -1117,6 +1117,41 @@ unsafe fn gen_mem64_ea(
 /// Compiles a straight-line 64-bit basic block starting at `(phys_addr, rip)` into
 /// `builder`, returning the number of x86-64 instructions compiled (0 if the first
 /// instruction is not supported by the fast 64-bit JIT emitter).
+/// Motivo del fin del ultimo bloque compilado (estadistica): 1 call, 2 ret, 3 jmp indirecto,
+/// 4 jcc, 5 jmp directo, 6 otra nativa, 7 interpretada que corta (syscall...), 8 longitud o fin
+/// de pagina, 9 no decodificable, 10 vuelta al inicio (bucle)
+pub static mut LAST_BLOCK_EXIT: u8 = 0;
+
+unsafe fn classify_exit(page_base: u32, insn_start: u32) -> u8 {
+    use crate::cpu::memory;
+    let mut o = insn_start;
+    let mut b;
+    loop {
+        if o >= 0x1000 { return 6; }
+        b = memory::read8(page_base | o) as u8;
+        if matches!(b, 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3 | 0x2E | 0x3E | 0x26 | 0x36 | 0x64 | 0x65) || (0x40..=0x4F).contains(&b) {
+            o += 1;
+            continue;
+        }
+        break;
+    }
+    match b {
+        0xE8 => 1,
+        0xC3 | 0xC2 => 2,
+        0xFF => {
+            let m = if o + 1 < 0x1000 { memory::read8(page_base | (o + 1)) as u8 } else { 0 };
+            match (m >> 3) & 7 { 2 | 3 => 1, 4 | 5 => 3, _ => 6 }
+        },
+        0x70..=0x7F | 0xE3 => 4,
+        0x0F => {
+            let m = if o + 1 < 0x1000 { memory::read8(page_base | (o + 1)) as u8 } else { 0 };
+            if (0x80..=0x8F).contains(&m) { 4 } else { 6 }
+        },
+        0xEB | 0xE9 => 5,
+        _ => 6,
+    }
+}
+
 pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u64) -> u32 {
     use crate::cpu::global_pointers::instruction_counter;
     use crate::cpu::memory;
@@ -1131,7 +1166,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
     let mut regs = LazyRegLocals64::new();
     CUR_REGS = &regs as *const LazyRegLocals64;
 
-    builder.reset();
+    builder.begin_function();
     BLOCK_RIP0 = rip;
     LAST_FLAGS = None;
     PREV_FLAGS = None;
@@ -1145,6 +1180,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
     let chain = crate::jit::JIT64_DISABLE_MASK & (1 << 28) == 0;
 
     let mut n_interp = 0u32;
+    LAST_BLOCK_EXIT = 8;
     'outer: while count + n_interp < 160 && page_off < 0xFF0 {
         CUR_INSTR_RIP = cur_rip;
         let count_before = count;
@@ -2741,6 +2777,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                     count += 1;
                     cur_rip = target;
                     rip_already_written = true;
+                    LAST_BLOCK_EXIT = 10;
                     break 'outer;
                 }
                 if chain && disp > 0 && tgt_off < 0xFF0 && count + n_interp + 1 < 160 {
@@ -2772,6 +2809,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                     count += 1;
                     cur_rip = target;
                     rip_already_written = true;
+                    LAST_BLOCK_EXIT = 10;
                     break 'outer;
                 }
                 if chain && disp > 0 && tgt_off < 0xFF0 && count + n_interp + 1 < 160 {
@@ -2797,6 +2835,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
         }
         if count > count_before {
             // instruccion nativa que termina el bloque
+            LAST_BLOCK_EXIT = classify_exit(page_base, insn_start);
             break 'outer;
         }
         // Instruccion no compilada de forma nativa: llamar al interprete para ella y seguir
@@ -2806,10 +2845,12 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
             if a < 0x1000 { memory::read8(page_base | a) as u8 } else { 0xFF }
         };
         if crate::jit::JIT64_DISABLE_MASK & (1 << 13) != 0 {
+            LAST_BLOCK_EXIT = 9;
             break 'outer;
         }
-        let Some((len, ends)) = insn_info64(&rd) else { break 'outer };
+        let Some((len, ends)) = insn_info64(&rd) else { LAST_BLOCK_EXIT = 9; break 'outer };
         if insn_start + len > 0x1000 || len == 0 || len > 15 {
+            LAST_BLOCK_EXIT = 9;
             break 'outer;
         }
         let next_rip = cur_rip.wrapping_add(len as u64);
@@ -2825,6 +2866,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
         if ends {
             builder.drop_();
             rip_already_written = true;
+            LAST_BLOCK_EXIT = 7;
             break 'outer;
         }
         builder.eqz_i32();
@@ -2888,7 +2930,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
         }
         LOOP_LABEL = None;
     }
-    let _ = builder.finish();
+    builder.end_function();
     count + n_interp
 }
 

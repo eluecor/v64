@@ -590,6 +590,83 @@ for name, code in (
     tests.append((name, "\n    " + code))
 
 
+
+# ---------------- Memoria desalineada (y cruzando pagina) ----------------
+# Las formas SSE heredadas que NO exigen alineacion (cadenas SSE4.2, cargas u, escalares,
+# lecturas de 64 bits o menos) y las VEX no deben dar #GP con direcciones desalineadas.
+# Asi se escapo el fallo de PCMPESTRI que rompia cpp/xrdb en Xfce.
+def unal(name, asm, regs_out="xmm0", flags=False, fmask=0x8c5, clob='"xmm0", "xmm1", "xmm2"', size=16, cross=False):
+    """asm usa %2 = puntero desalineado; xmm1/ymm1 = entrada aleatoria; resultado en xmm0/ymm0 o rcx."""
+    if cross:
+        ptr = "uint8_t *p = page2 + 4096 - 1 - (i % 13); memcpy(p, ub + 3, 40);"
+    else:
+        ptr = "uint8_t *p = ub + 1 + (i % 15);"
+    if regs_out == "rcx":
+        get = "mov %%rcx, %0"
+        decl = "uint64_t c;"; outc = '"=r"(c)'; mixo = "mix(c);"
+        clob += ', "rcx", "rax", "rdx"'
+    else:
+        w = 32 if regs_out == "ymm0" else 16
+        get = ("vmovdqu %%ymm0, %0; vzeroupper" if w == 32 else "movdqu %%xmm0, %0")
+        decl = f"V{w} r;"; outc = '"=m"(r)'; mixo = f"mixv(&r, {w});"
+        clob += ', "rax", "rdx"'
+    body = f"""
+    uint8_t ub[128] __attribute__((aligned(64)));
+    for (int i = 0; i < ITER; i++) {{
+        for (int k = 0; k < 128; k++) ub[k] = (uint8_t)rnd();
+        if (i % 4 == 0) ub[1 + (i % 15) + (i % 11)] = '\\n';
+        V32 a; fill32(&a, i); {decl} uint64_t fl;
+        {ptr}
+        __asm__ volatile("vmovdqu %3, %%ymm1; vpxor %%ymm0, %%ymm0, %%ymm0; mov $4, %%eax; mov $16, %%edx; {asm}; pushfq; pop %1; {get}"
+            : {outc}, "=r"(fl) : "r"(p), "m"(a) : {clob}, "cc", "memory");
+        {mixo} mix(fl & {fmask if flags else 0});
+    }}"""
+    tests.append(("unal_" + name + ("_cruce" if cross else ""), body))
+
+for cross in (False, True):
+    unal("pcmpestri0", "movdqa %%xmm1, %%xmm2; pcmpestri $0, (%2), %%xmm2", "rcx", True, cross=cross)
+    unal("pcmpestri0c", "pcmpestri $0x0c, (%2), %%xmm1", "rcx", True, cross=cross)
+    unal("pcmpistri1a", "pcmpistri $0x1a, (%2), %%xmm1", "rcx", True, cross=cross)
+    unal("pcmpestrm44", "pcmpestrm $0x44, (%2), %%xmm1", "xmm0", True, cross=cross)
+    unal("movdqu", "movdqu (%2), %%xmm0", cross=cross)
+    unal("lddqu", "lddqu (%2), %%xmm0", cross=cross)
+    unal("vmovdqu256", "vmovdqu (%2), %%ymm0", "ymm0", cross=cross)
+    unal("vpcmpeqb256", "vpcmpeqb (%2), %%ymm1, %%ymm0", "ymm0", cross=cross)
+    unal("vpcmpgtb256", "vpcmpgtb (%2), %%ymm1, %%ymm0", "ymm0", cross=cross)
+    unal("vpminub256", "vpminub (%2), %%ymm1, %%ymm0", "ymm0", cross=cross)
+    unal("vpshufb256", "vpshufb (%2), %%ymm1, %%ymm0", "ymm0", cross=cross)
+    unal("vpaddd128", "vpaddd (%2), %%xmm1, %%xmm0", cross=cross)
+    unal("vpcmpestri", "vpcmpestri $0, (%2), %%xmm1", "rcx", True, cross=cross)
+for nm, asm in (
+        ("roundss", "movdqa %%xmm1, %%xmm0; roundss $1, (%2), %%xmm0"),
+        ("roundsd", "movdqa %%xmm1, %%xmm0; roundsd $2, (%2), %%xmm0"),
+        ("pmovzxbw", "pmovzxbw (%2), %%xmm0"), ("pmovsxbd", "pmovsxbd (%2), %%xmm0"),
+        ("pmovzxdq", "pmovzxdq (%2), %%xmm0"), ("cvtdq2pd", "cvtdq2pd (%2), %%xmm0"),
+        ("cvtps2pd", "andps %%xmm1, %%xmm1; cvtps2pd (%2), %%xmm0; pxor %%xmm0, %%xmm0"),
+        ("addsd", "movdqa %%xmm1, %%xmm0; pand (%%rsp), %%xmm2; movq (%2), %%xmm2; paddq %%xmm2, %%xmm0"),
+        ("movhps", "movdqa %%xmm1, %%xmm0; movhps (%2), %%xmm0"),
+        ("movlpd", "movdqa %%xmm1, %%xmm0; movlpd (%2), %%xmm0"),
+        ("movq", "movq (%2), %%xmm0"), ("movd", "movd (%2), %%xmm0"),
+        ("pinsrd", "movdqa %%xmm1, %%xmm0; pinsrd $2, (%2), %%xmm0"),
+        ("pinsrb", "movdqa %%xmm1, %%xmm0; pinsrb $9, (%2), %%xmm0"),
+        ("insertps", "movdqa %%xmm1, %%xmm0; insertps $0x30, (%2), %%xmm0"),
+        ("vpbroadcastd", "vpbroadcastd (%2), %%xmm0"),
+        ("movdqu_store", "movdqu %%xmm1, (%2); movdqu (%2), %%xmm0"),
+        ("pextrd_store", "pextrd $3, %%xmm1, (%2); movdqu (%2), %%xmm0")):
+    if nm == "addsd":
+        asm = "movdqa %%xmm1, %%xmm0; movq (%2), %%xmm2; paddq %%xmm2, %%xmm0"
+    if nm == "cvtps2pd":
+        asm = "movq (%2), %%xmm2; pand %%xmm2, %%xmm2; cvtdq2pd (%2), %%xmm0"
+    unal(nm, asm)
+# enteros y BMI con memoria desalineada (resultado en rcx)
+for nm, asm in (("tzcnt", "tzcntq (%2), %%rcx"), ("lzcnt", "lzcntq (%2), %%rcx"),
+                ("popcnt", "popcntq (%2), %%rcx"), ("andn", "movq %%xmm1, %%rcx; andnq (%2), %%rcx, %%rcx"),
+                ("shlx", "movq %%xmm1, %%rcx; shlxq %%rcx, (%2), %%rcx"), ("rorx", "rorxq $13, (%2), %%rcx"),
+                ("xadd", "movq %%xmm1, %%rcx; xaddq %%rcx, (%2); addq (%2), %%rcx"),
+                ("cmpxchg", "movq (%2), %%rax; movq %%xmm1, %%rcx; lock cmpxchgq %%rcx, (%2); movq (%2), %%rcx"),
+                ("add_mem", "movq %%xmm1, %%rcx; addq %%rcx, (%2); movq (%2), %%rcx")):
+    unal(nm, asm, "rcx", nm not in ("andn", "shlx", "rorx"), fmask=(0x41 if nm in ("tzcnt", "lzcnt") else 0x8c5))
+
 HEADER = r'''
 #define _GNU_SOURCE
 #include <stdint.h>

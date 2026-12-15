@@ -42,6 +42,7 @@ mod unsafe_jit {
             len: u32,
         );
         pub fn jit_clear_func(wasm_table_index: WasmTableIndex);
+        pub fn codegen_finalize_batch(batch_id: u32, ptr: u32, len: u32, idx_ptr: u32, count: u32);
     }
 }
 
@@ -105,6 +106,9 @@ pub static mut JIT64_BLOCK_COUNT: [u32; WASM_TABLE_SIZE as usize] = [0; WASM_TAB
 /// Bloques con instrucciones interpretadas dentro: el verificador no puede repetirlos (esas
 /// instrucciones tocan estado que su instantanea no guarda: GS, x87, segmentos...).
 pub static mut JIT64_BLOCK_INTERP: [bool; WASM_TABLE_SIZE as usize] = [false; WASM_TABLE_SIZE as usize];
+pub static mut JIT64_BLOCK_EXIT: [u8; WASM_TABLE_SIZE as usize] = [0; WASM_TABLE_SIZE as usize];
+pub static mut JIT64_EXIT_HIST: [u64; 16] = [0; 16];
+pub static mut JIT64_EXIT_INSNS: [u64; 16] = [0; 16];
 /// Modo verificacion: cada bloque JIT64 se compara con el interprete (lento; solo depuracion)
 #[cfg(feature = "x86_64")]
 pub static mut JIT64_VERIFY: bool = false;
@@ -130,7 +134,7 @@ pub static mut JIT64_BLOCK_RIP: [u64; WASM_TABLE_SIZE as usize] = [u64::MAX; WAS
 /// Mapa de bits de paginas fisicas con algun bloque JIT64 registrado (evita traducir y
 /// buscar en la cache en cada instruccion de paginas sin codigo compilado).
 #[cfg(feature = "x86_64")]
-pub static mut JIT64_STATS: [u64; 8] = [0; 8]; // [bloques ejecutados, compilaciones, fallos de rip, instr en bloques]
+pub static mut JIT64_STATS: [u64; 16] = [0; 16]; // [bloques ejecutados, compilaciones, fallos de rip, instr en bloques]
 #[cfg(feature = "x86_64")]
 pub static mut JIT64_INVALIDATIONS: u64 = 0;
 #[cfg(feature = "x86_64")]
@@ -163,15 +167,17 @@ unsafe fn jit64_rip_phys(rip: u64, is_user: bool) -> Option<u32> {
 #[repr(C)]
 pub struct Jit64Dc {
     rip: u64,
-    cr3: u64,
-    epoch: u32,
+    /// pagina fisica (base) a la que traducia `rip` al guardar la entrada
+    phys: u32,
     serial: u32,
     idx: u32,
     user: u32,
 }
-pub const JIT64_DC_SIZE: usize = 1 << 14;
+pub const JIT64_DC_SIZE: usize = 1 << 15;
+/// Sube cada vez que se registra un bloque JIT64 nuevo (invalida las entradas negativas)
+pub static mut JIT64_COMPILE_GEN: u32 = 1;
 pub static mut JIT64_DC: [Jit64Dc; JIT64_DC_SIZE] =
-    [Jit64Dc { rip: u64::MAX, cr3: 0, epoch: 0, serial: 0, idx: 0, user: 0 }; JIT64_DC_SIZE];
+    [Jit64Dc { rip: u64::MAX, phys: 0, serial: 0, idx: 0, user: 0 }; JIT64_DC_SIZE];
 pub static mut JIT64_DC_EPOCH: u32 = 1;
 /// Depuracion: limite de bloques compilados (0 = tamano de la tabla) para forzar vaciados.
 pub static mut JIT64_TABLE_CAP: u32 = 0;
@@ -183,43 +189,79 @@ pub unsafe fn jit64_try_dispatch(rip: u64, is_user: bool) -> bool {
     if JIT_DISABLED {
         return false;
     }
+    JIT64_STATS[12] += 1;
     let h = ((rip ^ (rip >> 13)) as usize) & (JIT64_DC_SIZE - 1);
-    let cr3k = if (rip as i64) < 0 { 0 } else { crate::paging::mmu64::TLB64_CR3 };
     let e = JIT64_DC[h];
-    let hit = e.rip == rip
-        && e.epoch == JIT64_DC_EPOCH
+    // La entrada se valida contra la TLB actual (no contra una epoca global): un INVLPG,
+    // un cambio de CR3 o una pagina nueva con codigo ya no vacian toda la cache de despacho.
+    let mut found = None;
+    if e.rip == rip
         && e.user == is_user as u32
-        && e.cr3 == cr3k
-        && e.serial == JIT64_BLOCK_SERIAL[e.idx as usize];
-    let found = if hit {
-        Some(e.idx)
+        && (if e.idx == u32::MAX {
+            e.serial == JIT64_COMPILE_GEN
+        }
+        else {
+            e.serial == JIT64_BLOCK_SERIAL[e.idx as usize]
+        })
+    {
+        let perms = crate::paging::mmu64::TLB64_VALID
+            | if is_user { crate::paging::mmu64::TLB64_USER_OK } else { 0 };
+        let tp = if JIT64_DISABLE_MASK & (1 << 16) != 0 {
+            Some(e.phys)
+        }
+        else {
+            crate::paging::mmu64::tlb64_lookup(rip, perms)
+        };
+        if let Some(p) = tp {
+            if p & !0xFFF == e.phys {
+                if e.idx == u32::MAX {
+                    // entrada negativa: aqui no hay bloque (y no se ha compilado nada desde)
+                    JIT64_STATS[13] += 1;
+                    return false;
+                }
+                found = Some(e.idx);
+                JIT64_STATS[8] += 1;
+            }
+        }
     }
-    else {
+    if found.is_none() {
+        JIT64_STATS[9] += 1;
         let phys_addr = match jit64_rip_phys(rip, is_user) {
             Some(p) => p,
             None => return false,
         };
-        if !jit64_page_bit(phys_addr >> 12) {
-            return false;
+        let r = if jit64_page_bit(phys_addr >> 12) {
+            jit64_lookup_cached(phys_addr, is_user)
         }
-        let r = jit64_lookup_cached(phys_addr, is_user);
-        if let Some(i) = r {
-            JIT64_DC[h] = Jit64Dc {
+        else {
+            JIT64_STATS[10] += 1;
+            None
+        };
+        JIT64_DC[h] = match r {
+            Some(i) => Jit64Dc {
                 rip,
-                cr3: cr3k,
-                epoch: JIT64_DC_EPOCH,
+                phys: phys_addr & !0xFFF,
                 serial: JIT64_BLOCK_SERIAL[i as usize],
                 idx: i as u32,
                 user: is_user as u32,
-            };
-        }
-        r
-    };
+            },
+            None => {
+                JIT64_STATS[11] += 1;
+                Jit64Dc { rip, phys: phys_addr & !0xFFF, serial: JIT64_COMPILE_GEN, idx: u32::MAX, user: is_user as u32 }
+            },
+        };
+        found = r;
+    }
     if let Some(wasm_table_index) = found {
         // el codigo generado es relativo a RIP: vale para cualquier direccion virtual
         JIT64_LAST_INDEX = wasm_table_index;
         JIT64_STATS[0] += 1;
-        JIT64_STATS[3] += JIT64_BLOCK_COUNT[wasm_table_index as usize] as u64;
+        if JIT64_DISABLE_MASK & (1 << 17) == 0 {
+            JIT64_STATS[3] += JIT64_BLOCK_COUNT[wasm_table_index as usize] as u64;
+        }
+        let r = (JIT64_BLOCK_EXIT[wasm_table_index as usize] & 15) as usize;
+        JIT64_EXIT_HIST[r] += 1;
+        JIT64_EXIT_INSNS[r] += JIT64_BLOCK_COUNT[wasm_table_index as usize] as u64;
         crate::cpu::x86_64::JIT64_FAULT = 0;
         cpu::wasm::call_indirect1(
             wasm_table_index as i32 + cpu::WASM_TABLE_OFFSET as i32,
@@ -238,7 +280,7 @@ pub unsafe fn jit64_try_dispatch(rip: u64, is_user: bool) -> bool {
 
 #[cfg(feature = "x86_64")]
 pub unsafe fn jit64_record_hotness(rip: u64, is_user: bool) {
-    if JIT_DISABLED || JIT_COMPILATIONS_THIS_TICK >= MAX_JIT_COMPILATIONS_PER_TICK {
+    if JIT_DISABLED || JIT_COMPILATIONS_THIS_TICK >= JIT64_MAX_COMPILATIONS_PER_TICK || !jit64_batch_has_room() {
         return;
     }
     let phys_addr = match jit64_rip_phys(rip, is_user) {
@@ -250,11 +292,11 @@ pub unsafe fn jit64_record_hotness(rip: u64, is_user: bool) {
     }
     // ya compilado para este RIP: no recompilar (antes se recompilaba cada ~200k
     // instrucciones, y compilar un modulo Wasm cuesta milisegundos)
-    if jit64_lookup_cached(phys_addr, is_user).is_some() {
+    if jit64_lookup_cached(phys_addr, is_user).is_some() || jit64_batch_contains(phys_addr, is_user) {
         return;
     }
     let mut ctx = get_jit_state();
-    if ctx.compiling.is_some() || ctx.wasm_table_index_free_list.is_empty() {
+    if ctx.wasm_table_index_free_list.is_empty() {
         return;
     }
     let page = Page::page_of(phys_addr);
@@ -305,21 +347,17 @@ pub unsafe fn jit64_note_target(rip: u64, is_user: bool) {
     if HOT64_CNT[h] < JIT64_TARGET_THRESHOLD {
         return;
     }
-    if JIT_COMPILATIONS_THIS_TICK >= MAX_JIT_COMPILATIONS_PER_TICK
+    if JIT_COMPILATIONS_THIS_TICK >= JIT64_MAX_COMPILATIONS_PER_TICK
+        || !jit64_batch_has_room()
         || memory::in_mapped_range(phys_addr)
     {
         HOT64_CNT[h] = JIT64_TARGET_THRESHOLD - 1;
         return;
     }
-    if jit64_lookup_cached(phys_addr, is_user).is_some() {
+    if jit64_lookup_cached(phys_addr, is_user).is_some() || jit64_batch_contains(phys_addr, is_user) {
         return;
     }
     let mut ctx = get_jit_state();
-    if ctx.compiling.is_some() {
-        // reintentar en la siguiente ejecucion
-        HOT64_CNT[h] = JIT64_TARGET_THRESHOLD - 1;
-        return;
-    }
     let full = ctx.wasm_table_index_free_list.is_empty()
         || (JIT64_TABLE_CAP != 0
             && WASM_TABLE_SIZE as usize - ctx.wasm_table_index_free_list.len() >= JIT64_TABLE_CAP as usize);
@@ -362,42 +400,196 @@ pub fn jit_code_bit_maybe(page: Page) -> bool {
     p >= 16384 * 64 || unsafe { JIT_CODE_BITS[p >> 6] & (1u64 << (p & 63)) != 0 }
 }
 
+/// Bloque JIT64 compilado y pendiente de instanciar (va en un modulo Wasm con otros: llamar
+/// a funciones de modulos distintos cuesta ~10 veces mas que a funciones del mismo modulo).
 #[cfg(feature = "x86_64")]
+struct Jit64Pending {
+    idx: WasmTableIndex,
+    phys: u32,
+    user: bool,
+    flags: CachedStateFlags,
+    valid: bool,
+}
+#[cfg(feature = "x86_64")]
+static mut JIT64_BUILDER: Option<WasmBuilder> = None;
+#[cfg(feature = "x86_64")]
+static mut JIT64_PENDING: Vec<Jit64Pending> = Vec::new();
+#[cfg(feature = "x86_64")]
+static mut JIT64_INFLIGHT: Vec<(u32, Vec<Jit64Pending>)> = Vec::new();
+#[cfg(feature = "x86_64")]
+static mut JIT64_BATCH_ID: u32 = 0;
+#[cfg(feature = "x86_64")]
+static mut JIT64_BATCH_IDX: Vec<u32> = Vec::new();
+#[cfg(feature = "x86_64")]
+pub const JIT64_BATCH_MAX: usize = 48;
+#[cfg(feature = "x86_64")]
+const JIT64_MAX_INFLIGHT: usize = 4;
+#[cfg(feature = "x86_64")]
+pub const JIT64_MAX_COMPILATIONS_PER_TICK: u32 = 64;
+
+#[cfg(feature = "x86_64")]
+#[allow(static_mut_refs)]
+unsafe fn jit64_batch_has_room() -> bool {
+    JIT64_PENDING.len() < JIT64_BATCH_MAX
+}
+
+#[cfg(feature = "x86_64")]
+#[allow(static_mut_refs)]
+unsafe fn jit64_batch_contains(phys: u32, user: bool) -> bool {
+    JIT64_PENDING.iter().any(|e| e.phys == phys && e.user == user && e.valid)
+        || JIT64_INFLIGHT
+            .iter()
+            .any(|(_, v)| v.iter().any(|e| e.phys == phys && e.user == user && e.valid))
+}
+
+/// Una pagina con bloques pendientes se ha escrito: esos bloques no se registraran.
+#[cfg(feature = "x86_64")]
+#[allow(static_mut_refs)]
+unsafe fn jit64_batch_invalidate_page(page: u32) {
+    for e in JIT64_PENDING.iter_mut() {
+        if e.phys >> 12 == page {
+            e.valid = false;
+        }
+    }
+    for (_, v) in JIT64_INFLIGHT.iter_mut() {
+        for e in v.iter_mut() {
+            if e.phys >> 12 == page {
+                e.valid = false;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "x86_64")]
+#[allow(static_mut_refs)]
+unsafe fn jit64_batch_invalidate_all() {
+    for e in JIT64_PENDING.iter_mut() {
+        e.valid = false;
+    }
+    for (_, v) in JIT64_INFLIGHT.iter_mut() {
+        for e in v.iter_mut() {
+            e.valid = false;
+        }
+    }
+}
+
+/// Envia a instanciar el lote pendiente (si lo hay y caben mas lotes en vuelo).
+#[cfg(feature = "x86_64")]
+#[allow(static_mut_refs)]
+pub unsafe fn jit64_flush_batch() {
+    if JIT64_PENDING.is_empty() || JIT64_INFLIGHT.len() >= JIT64_MAX_INFLIGHT {
+        return;
+    }
+    let b = JIT64_BUILDER.as_mut().unwrap();
+    b.finish_module();
+    JIT64_BATCH_IDX.clear();
+    for e in JIT64_PENDING.iter() {
+        JIT64_BATCH_IDX.push(e.idx.to_u16() as u32);
+    }
+    JIT64_BATCH_ID = JIT64_BATCH_ID.wrapping_add(1);
+    let id = JIT64_BATCH_ID;
+    let n = JIT64_PENDING.len() as u32;
+    let batch = std::mem::take(&mut JIT64_PENDING);
+    JIT64_INFLIGHT.push((id, batch));
+    unsafe_jit::codegen_finalize_batch(
+        id,
+        b.get_output_ptr() as u32,
+        b.get_output_len(),
+        JIT64_BATCH_IDX.as_ptr() as u32,
+        n,
+    );
+    // el JS ya ha copiado el codigo (WebAssembly.instantiate copia el buffer)
+    b.reset();
+}
+
+/// La instanciacion del lote fallo: descartar sus bloques.
+#[cfg(feature = "x86_64")]
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub unsafe fn jit64_batch_failed(id: u32) {
+    for (i, v) in JIT64_INFLIGHT.iter_mut() {
+        if *i == id {
+            for e in v.iter_mut() {
+                e.valid = false;
+            }
+        }
+    }
+    jit64_batch_finished(id);
+}
+
+/// El JS ha instanciado el lote y puesto sus funciones en la tabla: registrar los bloques.
+#[cfg(feature = "x86_64")]
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub unsafe fn jit64_batch_finished(id: u32) {
+    let Some(pos) = JIT64_INFLIGHT.iter().position(|(i, _)| *i == id) else {
+        dbg_assert!(false);
+        return;
+    };
+    let (_, batch) = JIT64_INFLIGHT.remove(pos);
+    for e in batch {
+        if !e.valid {
+            let mut ctx = get_jit_state();
+            free_wasm_table_index(&mut ctx, e.idx);
+            continue;
+        }
+        let prev = {
+            let mut ctx = get_jit_state();
+            let page = Page::page_of(e.phys);
+            let mut page_info = HashMap::new();
+            page_info.insert(
+                page,
+                PageInfo {
+                    wasm_table_index: e.idx,
+                    state_flags: e.flags,
+                    entry_points: vec![((e.phys & 0xFFF) as u16, 0)],
+                    hidden_wasm_table_indices: Vec::new(),
+                },
+            );
+            mem::replace(
+                &mut ctx.compiling,
+                Some((e.idx, CompilingPageState::Compiling { pages: page_info })),
+            )
+        };
+        codegen_finalize_finished(e.idx, e.phys, e.flags);
+        get_jit_state().compiling = prev;
+    }
+}
+
+#[cfg(feature = "x86_64")]
+#[allow(static_mut_refs)]
 unsafe fn jit64_compile_at(mut ctx: JitStateRef, phys_addr: u32, rip: u64, is_user: bool) {
-    let page = Page::page_of(phys_addr);
-    let count = crate::codegen64::compile_block64(&mut ctx.wasm_builder, phys_addr, rip);
+    if !jit64_batch_has_room() {
+        return;
+    }
+    let b = JIT64_BUILDER.get_or_insert_with(WasmBuilder::new);
+    if JIT64_PENDING.is_empty() {
+        b.reset();
+    }
+    let count = crate::codegen64::compile_block64(b, phys_addr, rip);
     if count == 0 {
         return;
     }
     JIT_COMPILATIONS_THIS_TICK += 1;
     let wasm_table_index = ctx.wasm_table_index_free_list.pop().unwrap();
+    drop(ctx);
     JIT64_BLOCK_RIP[wasm_table_index.to_u16() as usize] = rip;
     JIT64_BLOCK_COUNT[wasm_table_index.to_u16() as usize] = count;
     JIT64_BLOCK_INTERP[wasm_table_index.to_u16() as usize] = crate::codegen64::LAST_BLOCK_INTERP != 0;
+    JIT64_BLOCK_EXIT[wasm_table_index.to_u16() as usize] = crate::codegen64::LAST_BLOCK_EXIT;
     JIT64_VERIFY_TIMES[wasm_table_index.to_u16() as usize] = 0;
     JIT64_STATS[1] += 1;
     let state_flags = CachedStateFlags::of_u32((1 << 4) | if is_user { 1 << 2 } else { 0 });
-    let mut page_info = HashMap::new();
-    page_info.insert(
-        page,
-        PageInfo {
-            wasm_table_index,
-            state_flags,
-            entry_points: vec![((phys_addr & 0xFFF) as u16, 0)],
-            hidden_wasm_table_indices: Vec::new(),
-        },
-    );
-    ctx.compiling = Some((
-        wasm_table_index,
-        CompilingPageState::Compiling { pages: page_info },
-    ));
-    codegen_finalize(
-        wasm_table_index,
-        phys_addr,
-        state_flags,
-        ctx.wasm_builder.get_output_ptr() as u32,
-        ctx.wasm_builder.get_output_len(),
-    );
+    JIT64_PENDING.push(Jit64Pending {
+        idx: wasm_table_index,
+        phys: phys_addr,
+        user: is_user,
+        flags: state_flags,
+        valid: true,
+    });
+    if JIT64_PENDING.len() >= JIT64_BATCH_MAX {
+        jit64_flush_batch();
+    }
 }
 
 pub fn jit_reset_tick_budget() {
@@ -1453,6 +1645,7 @@ pub fn codegen_finalize_finished(
                 JIT64_PAGE_BITS[p >> 6] |= 1u64 << (p & 63);
             }
         }
+        unsafe { JIT64_COMPILE_GEN = JIT64_COMPILE_GEN.wrapping_add(1); }
         get_jit64().register_block(
             crate::addr::PhysPage::from_u32(phys_addr >> 12),
             (phys_addr & 0xFFF) as u16,
@@ -2587,6 +2780,10 @@ fn jit_dirty_page_ctx(ctx: &mut JitState, page: Page) {
             }
         }
     }
+    #[cfg(feature = "x86_64")]
+    unsafe {
+        jit64_batch_invalidate_page(page.to_u32());
+    }
     let mut did_have_code = false;
 
     if let Some(PageInfo {
@@ -2752,6 +2949,7 @@ fn jit_clear_cache(ctx: &mut JitState) {
     }
     #[cfg(feature = "x86_64")]
     unsafe {
+        jit64_batch_invalidate_all();
         JIT64_DC_EPOCH = JIT64_DC_EPOCH.wrapping_add(1);
         JIT64_INVALIDATIONS += 1;
         JIT64_PAGE_BITS.fill(0);

@@ -4117,7 +4117,10 @@ unsafe fn jit64_verify_dispatch(cur_rip: u64, is_user: bool) -> bool {
     let ok = crate::jit::jit64_try_dispatch(cur_rip, is_user);
     memory::WLOG_ON = false;
     if !ok {
-        return false;
+        // Un bloque que se detiene en un fallo de pagina ya ha ejecutado (y confirmado) sus
+        // instrucciones anteriores: RIP ha cambiado y el bucle principal no debe volver a
+        // despachar el bloque de `cur_rip` desde este estado (corrompia el nucleo).
+        return crate::cpu::x86_64::CPU64.rip != cur_rip;
     }
     let idx = crate::jit::JIT64_LAST_INDEX as usize;
     // cada bloque se verifica solo sus primeras ejecuciones (si no, el arranque es eterno)
@@ -4273,7 +4276,7 @@ pub unsafe fn do_many_cycles_native() {
             }
             // Los bloques empiezan en destinos de salto (o tras otro bloque): no intentar el
             // despacho en cada instruccion interpretada secuencial (era ~20% del tiempo)
-            else if JIT64_PREV_JUMPED && crate::jit::jit64_try_dispatch(cur_rip, is_user) {
+            if JIT64_PREV_JUMPED && crate::jit::jit64_try_dispatch(cur_rip, is_user) {
                 JIT64_PREV_JUMPED = true;
                 if DEBUG {
                     // Bloque JIT64 ejecutado: se marca con rsp = u64::MAX
@@ -4317,6 +4320,7 @@ pub unsafe fn do_many_cycles_native() {
                 crate::cpu::smp::schedule_next_vcpu();
             }
         }
+        crate::jit::jit64_flush_batch();
         return;
     }
     while (*instruction_counter).wrapping_sub(initial_instruction_counter) < LOOP_COUNTER as u32
@@ -5621,9 +5625,10 @@ pub unsafe fn dbg_cpu_text() -> u32 {
         for k in 0..8u32 { let _ = write!(out, " {:02x}", memory::read8(p + k)); }
     }
     let st = crate::jit::JIT64_STATS;
-    let _ = write!(out, " jit64[bloques={} compil={} vaciados={} instr_bloques={} lect_lentas={} escr_lentas={} eval_cc={} interp={}] lentas_por={:?}", st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], crate::cpu::x86_64::JIT64_SLOWWHY);
+    let _ = write!(out, " jit64[bloques={} compil={} vaciados={} instr_bloques={} lect_lentas={} escr_lentas={} eval_cc={} interp={} dc_hit={} dc_miss={} miss_sinpag={} miss_sinbloque={} dispatch_llamadas={} dc_neg={}] lentas_por={:?}", st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10], st[11], st[12], st[13], crate::cpu::x86_64::JIT64_SLOWWHY);
     let _ = write!(out, " regs:");
     for r in 0..16 { let _ = write!(out, " {:x}", crate::cpu::x86_64::CPU64.reg64[r]); }
+    let _ = write!(out, " salidas={:?} salidas_instr={:?}", crate::jit::JIT64_EXIT_HIST, crate::jit::JIT64_EXIT_INSNS);
     #[allow(static_mut_refs)]
     {
         IRQ_RING_TEXT.clear();

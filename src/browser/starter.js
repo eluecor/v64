@@ -103,6 +103,9 @@ export function V86(options)
         "codegen_finalize": (wasm_table_index, start, state_flags, ptr, len) => {
             cpu.codegen_finalize(wasm_table_index, start, state_flags, ptr, len);
         },
+        "codegen_finalize_batch": (id, ptr, len, idx_ptr, count) => {
+            cpu.codegen_finalize_batch(id, ptr, len, idx_ptr, count);
+        },
         "jit_clear_func": (wasm_table_index) => cpu.jit_clear_func(wasm_table_index),
         "jit_clear_all_funcs": () => cpu.jit_clear_all_funcs(),
 
@@ -723,7 +726,7 @@ V86.prototype.zstd_decompress_worker = async function(decompressed_size, src)
                         "io_port_write8", "io_port_write16", "io_port_write32",
                         "mmap_read8", "mmap_read32",
                         "mmap_write8", "mmap_write16", "mmap_write32", "mmap_write64", "mmap_write128",
-                        "codegen_finalize",
+                        "codegen_finalize", "codegen_finalize_batch",
                         "jit_clear_func", "jit_clear_all_funcs",
                     ].map(f => [f, () => console.error("zstd worker unexpectedly called " + f)]));
 

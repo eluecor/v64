@@ -959,6 +959,9 @@ pub extern "C" fn codegen_finalize(
 #[no_mangle]
 pub extern "C" fn jit_clear_func(_wasm_table_index: u32) {}
 
+#[no_mangle]
+pub extern "C" fn codegen_finalize_batch(_id: u32, _ptr: u32, _len: u32, _idx_ptr: u32, _count: u32) {}
+
 // Pure-Rust SoftFloat F80 host shims for standalone native builds
 #[no_mangle]
 pub static mut softfloat_roundingMode: u8 = 0;

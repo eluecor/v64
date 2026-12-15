@@ -91,6 +91,11 @@ pub struct WasmBuilder {
     free_locals_i64: Vec<WasmLocalI64>,
     local_count: u8,
     pub arg_local_initial_state: WasmLocal,
+
+    /// Cuerpos de funcion ya terminados (con su tamano LEB delante) para modulos con varias
+    /// funciones (lotes del JIT64)
+    bodies: Vec<u8>,
+    body_count: u32,
 }
 
 #[derive(Eq, PartialEq)]
@@ -139,6 +144,8 @@ impl WasmBuilder {
             free_locals_i64: Vec::with_capacity(8),
             local_count: 0,
             arg_local_initial_state: WasmLocal(0),
+            bodies: Vec::new(),
+            body_count: 0,
         };
         b.init();
         b
@@ -172,6 +179,103 @@ impl WasmBuilder {
         dbg_assert!(self.label_to_depth.is_empty());
         dbg_assert!(self.label_stack.is_empty());
         self.next_label = Label::ZERO;
+        self.bodies.clear();
+        self.body_count = 0;
+    }
+
+    /// Numero de funciones terminadas en el lote actual
+    pub fn body_count(&self) -> u32 { self.body_count }
+
+    /// Empieza una funcion nueva dentro de un modulo de varias funciones: conserva las
+    /// importaciones ya escritas y los cuerpos terminados.
+    pub fn begin_function(&mut self) {
+        self.instruction_body.clear();
+        self.free_locals_i32.clear();
+        self.free_locals_i64.clear();
+        self.local_count = 0;
+        self.label_to_depth.clear();
+        self.label_stack.clear();
+        self.next_label = Label::ZERO;
+    }
+
+    fn encode_locals(&self, out: &mut Vec<u8>) {
+        let free_locals_i32 = &self.free_locals_i32;
+        let free_locals_i64 = &self.free_locals_i64;
+        let locals = (0..self.local_count).map(|i| {
+            let local_index = WASM_MODULE_ARGUMENT_COUNT + i;
+            if free_locals_i64.iter().any(|v| v.idx() == local_index) {
+                op::TYPE_I64
+            }
+            else {
+                op::TYPE_I32
+            }
+        });
+        let mut groups: Vec<(u8, u8)> = vec![];
+        for local_type in locals {
+            if let Some(last) = groups.last_mut() {
+                if last.0 == local_type {
+                    last.1 += 1;
+                    continue;
+                }
+            }
+            groups.push((local_type, 1));
+        }
+        write_leb_u32(out, groups.len() as u32);
+        for (local_type, count) in groups {
+            write_leb_u32(out, count as u32);
+            out.push(local_type);
+        }
+    }
+
+    /// Termina la funcion actual y la guarda en el lote (ver `finish_module`)
+    pub fn end_function(&mut self) {
+        dbg_assert!(self.label_to_depth.is_empty());
+        dbg_assert!(self.label_stack.is_empty());
+        let mut body = Vec::with_capacity(self.instruction_body.len() + 16);
+        self.encode_locals(&mut body);
+        body.extend_from_slice(&self.instruction_body);
+        body.push(op::OP_END);
+        write_leb_u32(&mut self.bodies, body.len() as u32);
+        self.bodies.extend_from_slice(&body);
+        self.body_count += 1;
+        self.instruction_body.clear();
+    }
+
+    /// Escribe un modulo con todas las funciones del lote, exportadas como "0", "1", ...
+    pub fn finish_module(&mut self) -> usize {
+        let n_func_imports = self.import_count as u32;
+        self.write_memory_import();
+        let n = self.body_count;
+
+        let mut sec = Vec::new();
+        write_leb_u32(&mut sec, n);
+        for _ in 0..n {
+            sec.push(FunctionType::FN1.to_u8());
+        }
+        self.output.push(op::SC_FUNCTION);
+        write_leb_u32(&mut self.output, sec.len() as u32);
+        self.output.extend_from_slice(&sec);
+
+        let mut sec = Vec::new();
+        write_leb_u32(&mut sec, n);
+        for k in 0..n {
+            let name = k.to_string();
+            write_leb_u32(&mut sec, name.len() as u32);
+            sec.extend_from_slice(name.as_bytes());
+            sec.push(op::EXT_FUNCTION);
+            write_leb_u32(&mut sec, n_func_imports + k);
+        }
+        self.output.push(op::SC_EXPORT);
+        write_leb_u32(&mut self.output, sec.len() as u32);
+        self.output.extend_from_slice(&sec);
+
+        let mut sec = Vec::new();
+        write_leb_u32(&mut sec, n);
+        sec.extend_from_slice(&self.bodies);
+        self.output.push(op::SC_CODE);
+        write_leb_u32(&mut self.output, sec.len() as u32);
+        self.output.extend_from_slice(&sec);
+        self.output.len()
     }
 
     pub fn finish(&mut self) -> usize {
