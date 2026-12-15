@@ -1424,6 +1424,72 @@ unsafe fn set_mul_flags(overflow: bool) {
     CPU64.lazy_flags.set_materialized(f);
 }
 
+/// MUL/IMUL de un operando compilados por el JIT64: `a` = AL/AX/EAX/RAX, segundo operando en
+/// JIT64_MUL_B, modo = tamano | 0x100 si es IMUL. Devuelve la parte baja; la alta queda en
+/// JIT64_MUL_HI. Flags CF/OF como el interprete.
+pub static mut JIT64_MUL_HI: u64 = 0;
+#[no_mangle]
+pub unsafe extern "C" fn jit64_mul1(a: u64, mode: i32) -> u64 {
+    let b = JIT64_MUL_B;
+    let signed = mode & 0x100 != 0;
+    let size = (mode & 0xFF) as u32;
+    let (lo, hi, of) = match (size, signed) {
+        (64, false) => {
+            let f = (a as u128) * (b as u128);
+            (f as u64, (f >> 64) as u64, (f >> 64) != 0)
+        },
+        (64, true) => {
+            let f = (a as i64 as i128) * (b as i64 as i128);
+            (f as u64, (f >> 64) as u64, f != (f as i64) as i128)
+        },
+        (32, false) => {
+            let f = (a as u32 as u64) * (b as u32 as u64);
+            (f & 0xFFFF_FFFF, f >> 32, (f >> 32) != 0)
+        },
+        (32, true) => {
+            let f = (a as i32 as i64) * (b as i32 as i64);
+            (f as u64 & 0xFFFF_FFFF, (f >> 32) as u64 & 0xFFFF_FFFF, f != (f as i32) as i64)
+        },
+        (16, false) => {
+            let f = (a as u16 as u32) * (b as u16 as u32);
+            ((f & 0xFFFF) as u64, (f >> 16) as u64, (f >> 16) != 0)
+        },
+        (16, true) => {
+            let f = (a as i16 as i32) * (b as i16 as i32);
+            ((f & 0xFFFF) as u64, ((f >> 16) & 0xFFFF) as u64, f != (f as i16) as i32)
+        },
+        (_, false) => {
+            let f = (a as u8 as u16) * (b as u8 as u16);
+            (f as u64, 0, (f >> 8) != 0)
+        },
+        (_, true) => {
+            let f = (a as i8 as i16) * (b as i8 as i16);
+            (f as u16 as u64, 0, f != (f as i8) as i16)
+        },
+    };
+    set_mul_flags(of);
+    JIT64_MUL_HI = hi;
+    lo
+}
+
+/// Fija CF (bit 0) y OF (bit 1 de `v`) conservando el resto de flags (ROL/ROR compilados).
+#[no_mangle]
+pub unsafe extern "C" fn jit64_set_cf_of(v: i32) {
+    let mut f = CPU64.lazy_flags.materialize_into_rflags(CPU64.rflags);
+    f = (f & !0x801) | (v as u64 & 1) | (((v as u64 >> 1) & 1) << 11);
+    CPU64.rflags = f;
+    CPU64.lazy_flags.set_materialized(f);
+}
+
+/// RFLAGS materializado para PUSHF compilado (como el interprete).
+#[no_mangle]
+pub unsafe extern "C" fn jit64_get_rflags() -> u64 {
+    let f = CPU64.lazy_flags.materialize_into_rflags(CPU64.rflags);
+    CPU64.rflags = f;
+    CPU64.lazy_flags.set_materialized(f);
+    f & 0x3F_FFFF
+}
+
 /// IMUL r,r/m compilado por el JIT64: segundo operando en JIT64_MUL_B; calcula el producto
 /// truncado al tamano y fija CF/OF como el interprete (antes el JIT no tocaba los flags y
 /// `imul; jo` de las comprobaciones de desbordamiento de glibc fallaba).
@@ -6620,10 +6686,12 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                 4 => {
                     let prod = (CPU64.read_reg8(RAX, false) as u16) * (val as u16);
                     CPU64.write_reg16(RAX, prod);
+                    set_mul_flags((prod >> 8) != 0);
                 },
                 5 => {
                     let prod = (CPU64.read_reg8(RAX, false) as i8 as i16) * (val as i8 as i16);
                     CPU64.write_reg16(RAX, prod as u16);
+                    set_mul_flags(prod != (prod as i8) as i16);
                 },
                 6 => {
                     let ax = CPU64.read_reg16(RAX);

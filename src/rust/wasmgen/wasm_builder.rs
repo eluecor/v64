@@ -719,6 +719,13 @@ impl WasmBuilder {
         for _ in 0..16 { self.instruction_body.push(0); }
     }
     pub fn i8x16_splat(&mut self) { self.simd(0x0F) }
+    /// i8x16.shuffle: elige 16 bytes de la concatenacion a(0..15) ++ b(16..31)
+    /// Operacion SIMD sin inmediatos por su numero de opcode (prefijo 0xFD), para tablas
+    pub fn simd_op(&mut self, op: u32) { self.simd(op) }
+    pub fn i8x16_shuffle(&mut self, lanes: &[u8; 16]) {
+        self.simd(0x0D);
+        self.instruction_body.extend_from_slice(lanes);
+    }
     pub fn i32x4_splat(&mut self) { self.simd(0x11) }
     pub fn i8x16_eq(&mut self) { self.simd(0x23) }
     pub fn i16x8_eq(&mut self) { self.simd(0x2D) }
