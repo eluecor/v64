@@ -713,6 +713,20 @@ impl LazyRegLocals64 {
         }
     }
 
+    /// Guarda en memoria los registros modificados sin cambiar el estado de la cache (para
+    /// salidas laterales y saltos atras: el camino que sigue conserva sus locales).
+    pub unsafe fn emit_store_dirty(&self, builder: &mut WasmBuilder) {
+        for i in 0..16 {
+            if self.dirty[i] {
+                if let Some(ref local) = self.locals[i] {
+                    builder.const_i32(Self::reg_mem_addr(i as u32) as i32);
+                    builder.get_local_i64(local);
+                    builder.store_aligned_i64(0);
+                }
+            }
+        }
+    }
+
     pub unsafe fn flush_and_free(&mut self, builder: &mut WasmBuilder) {
         for i in 0..16 {
             if let Some(local) = self.locals[i].take() {
@@ -1123,6 +1137,12 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
     PREV_FLAGS = None;
     builder.load_fixed_i64((&CPU64.rip as *const u64) as u32);
     RIP_BASE = Some(builder.set_new_local_i64());
+    builder.const_i32(JIT64_LOOP_ITERS);
+    LOOP_BUDGET = Some(builder.set_new_local());
+    builder.load_fixed_i64((&raw const crate::jit::JIT64_INVALIDATIONS) as u32);
+    LOOP_INV0 = Some(builder.set_new_local_i64());
+    LOOP_LABEL = Some(builder.loop_void());
+    let chain = crate::jit::JIT64_DISABLE_MASK & (1 << 28) == 0;
 
     let mut n_interp = 0u32;
     'outer: while count + n_interp < 160 && page_off < 0xFF0 {
@@ -2132,6 +2152,24 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 off += 1;
                 let next_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
                 let taken_rip = next_rip.wrapping_add(disp as u64);
+                if chain && off < 0xFF0 && count + n_interp + 1 < 160 {
+                    // salida lateral (o salto atras al inicio) y seguir por el camino no tomado
+                    emit_cc(builder, op - 0x70);
+                    builder.if_void();
+                    if taken_rip == BLOCK_RIP0 {
+                        emit_back_edge(builder, &regs, count + 1);
+                    }
+                    else {
+                        emit_side_exit(builder, &regs, taken_rip, count + 1);
+                    }
+                    builder.block_end();
+                    count += 1;
+                    cur_rip = next_rip;
+                    page_off = off;
+                    LAST_FLAGS = PREV_FLAGS;
+                    normal = true;
+                    break;
+                }
                 let rip_addr = (&CPU64.rip as *const u64) as u32;
                 builder.const_i32(rip_addr as i32);
                 emit_cc(builder, op - 0x70);
@@ -2156,6 +2194,23 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                     off += 4;
                     let next_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
                     let taken_rip = next_rip.wrapping_add(disp as u64);
+                    if chain && off < 0xFF0 && count + n_interp + 1 < 160 {
+                        emit_cc(builder, op2 - 0x80);
+                        builder.if_void();
+                        if taken_rip == BLOCK_RIP0 {
+                            emit_back_edge(builder, &regs, count + 1);
+                        }
+                        else {
+                            emit_side_exit(builder, &regs, taken_rip, count + 1);
+                        }
+                        builder.block_end();
+                        count += 1;
+                        cur_rip = next_rip;
+                        page_off = off;
+                        LAST_FLAGS = PREV_FLAGS;
+                        normal = true;
+                        break;
+                    }
                     let rip_addr = (&CPU64.rip as *const u64) as u32;
                     builder.const_i32(rip_addr as i32);
                     emit_cc(builder, op2 - 0x80);
@@ -2498,7 +2553,42 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                             }
                             builder.clz_i64();
                         }
+                        // TZCNT/LZCNT: CF = (origen == 0), ZF = (resultado == 0); el resto se
+                        // conserva (indefinido). Antes ZF salia del origen, como en BSF.
+                        let r_loc = builder.set_new_local_i64();
+                        builder.call_fn0_ret_i64("jit64_get_rflags_full");
+                        builder.const_i64(!0x41i64);
+                        builder.and_i64();
+                        builder.get_local_i64(&val_loc);
+                        builder.eqz_i64();
+                        builder.extend_unsigned_i32_to_i64();
+                        builder.or_i64();
+                        builder.get_local_i64(&r_loc);
+                        builder.eqz_i64();
+                        builder.extend_unsigned_i32_to_i64();
+                        builder.const_i64(6);
+                        builder.shl_i64();
+                        builder.or_i64();
+                        let f_loc = builder.set_new_local_i64();
+                        builder.const_i32((&CPU64.rflags as *const u64) as i32);
+                        builder.get_local_i64(&f_loc);
+                        builder.store_aligned_i64(0);
+                        builder.const_i32((&CPU64.lazy_flags.op1 as *const u64) as i32);
+                        builder.get_local_i64(&f_loc);
+                        builder.store_aligned_i64(0);
+                        builder.const_i32((&CPU64.lazy_flags.op_kind as *const u32) as i32);
+                        builder.const_i32(9); // Materialized
+                        builder.store_aligned_i32(0);
+                        builder.free_local_i64(f_loc);
+                        builder.get_local_i64(&r_loc);
+                        builder.free_local_i64(r_loc);
                         regs.set_i64(builder, dst);
+                        builder.free_local_i64(val_loc);
+                        cur_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
+                        page_off = off;
+                        count += 1;
+                        normal = true;
+                        break;
                     }
                     else {
                         let dst_loc = regs.get(builder, dst);
@@ -2643,7 +2733,26 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 let disp = (memory::read8(page_base | off) as i8) as i64;
                 off += 1;
                 let next_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
-                cur_rip = next_rip.wrapping_add(disp as u64);
+                let target = next_rip.wrapping_add(disp as u64);
+                let tgt_off = off as i64 + disp;
+                if chain && target == BLOCK_RIP0 {
+                    // salto atras al inicio del bloque: bucle sin pasar por el despachador
+                    emit_back_edge(builder, &regs, count + 1);
+                    count += 1;
+                    cur_rip = target;
+                    rip_already_written = true;
+                    break 'outer;
+                }
+                if chain && disp > 0 && tgt_off < 0xFF0 && count + n_interp + 1 < 160 {
+                    // salto hacia delante en la misma pagina: seguir compilando en el destino
+                    count += 1;
+                    cur_rip = target;
+                    page_off = tgt_off as u32;
+                    LAST_FLAGS = PREV_FLAGS;
+                    normal = true;
+                    break;
+                }
+                cur_rip = target;
                 count += 1;
                 break;
             },
@@ -2655,7 +2764,26 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 let disp = memory::read32s(page_base | off) as i64;
                 off += 4;
                 let next_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
-                cur_rip = next_rip.wrapping_add(disp as u64);
+                let target = next_rip.wrapping_add(disp as u64);
+                let tgt_off = off as i64 + disp;
+                if chain && target == BLOCK_RIP0 {
+                    // salto atras al inicio del bloque: bucle sin pasar por el despachador
+                    emit_back_edge(builder, &regs, count + 1);
+                    count += 1;
+                    cur_rip = target;
+                    rip_already_written = true;
+                    break 'outer;
+                }
+                if chain && disp > 0 && tgt_off < 0xFF0 && count + n_interp + 1 < 160 {
+                    // salto hacia delante en la misma pagina: seguir compilando en el destino
+                    count += 1;
+                    cur_rip = target;
+                    page_off = tgt_off as u32;
+                    LAST_FLAGS = PREV_FLAGS;
+                    normal = true;
+                    break;
+                }
+                cur_rip = target;
                 count += 1;
                 break;
             },
@@ -2727,6 +2855,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
     }
 
     regs.flush_and_free(builder);
+    builder.block_end(); // fin del `loop` del bloque
 
     if !rip_already_written {
         // Update CPU64.rip = cur_rip
@@ -2748,6 +2877,16 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
     #[allow(static_mut_refs)]
     if let Some(l) = RIP_BASE.take() {
         builder.free_local_i64(l);
+    }
+    #[allow(static_mut_refs)]
+    {
+        if let Some(l) = LOOP_BUDGET.take() {
+            builder.free_local(l);
+        }
+        if let Some(l) = LOOP_INV0.take() {
+            builder.free_local_i64(l);
+        }
+        LOOP_LABEL = None;
     }
     let _ = builder.finish();
     count + n_interp
@@ -4315,4 +4454,57 @@ unsafe fn emit_cc_inline(builder: &mut WasmBuilder, cc: u8, kind: u32, size: u32
         _ => return false,
     }
     true
+}
+
+/// Bucle del bloque (salto atras a su inicio sin volver al despachador)
+static mut LOOP_LABEL: Option<crate::wasmgen::wasm_builder::Label> = None;
+static mut LOOP_BUDGET: Option<crate::wasmgen::wasm_builder::WasmLocal> = None;
+static mut LOOP_INV0: Option<WasmLocalI64> = None;
+/// Vueltas maximas por entrada al bloque (las interrupciones se atienden entre bloques)
+const JIT64_LOOP_ITERS: i32 = 256;
+
+#[allow(static_mut_refs)]
+unsafe fn emit_ic_add(builder: &mut WasmBuilder, n: u32) {
+    let ic_addr = crate::cpu::global_pointers::instruction_counter as u32;
+    builder.const_i32(ic_addr as i32);
+    builder.load_fixed_i32(ic_addr);
+    builder.const_i32(n as i32);
+    builder.add_i32();
+    builder.store_aligned_i32(0);
+}
+
+/// Salida del bloque hacia `target` (registros sucios guardados, contador sumado, return)
+unsafe fn emit_side_exit(builder: &mut WasmBuilder, regs: &LazyRegLocals64, target: u64, n: u32) {
+    regs.emit_store_dirty(builder);
+    builder.const_i32((&CPU64.rip as *const u64) as i32);
+    emit_rip(builder, target);
+    builder.store_aligned_i64(0);
+    emit_ic_add(builder, n);
+    builder.return_();
+}
+
+/// Salto atras al inicio del bloque: guarda registros, suma el contador y vuelve al principio
+/// del bucle si quedan vueltas, no hay interrupciones pendientes y no se ha invalidado codigo;
+/// si no, sale con RIP = inicio del bloque.
+#[allow(static_mut_refs)]
+unsafe fn emit_back_edge(builder: &mut WasmBuilder, regs: &LazyRegLocals64, n: u32) {
+    regs.emit_store_dirty(builder);
+    emit_ic_add(builder, n);
+    let budget = LOOP_BUDGET.as_ref().unwrap();
+    builder.get_local(budget);
+    builder.const_i32(1);
+    builder.sub_i32();
+    builder.tee_local(budget);
+    builder.load_fixed_i64((&raw const crate::jit::JIT64_INVALIDATIONS) as u32);
+    builder.get_local_i64(LOOP_INV0.as_ref().unwrap());
+    builder.eq_i64();
+    builder.and_i32();
+    builder.load_fixed_u8((&raw const crate::cpu::cpu::IRQ_CHECK_PENDING) as u32);
+    builder.eqz_i32();
+    builder.and_i32();
+    builder.br_if(LOOP_LABEL.unwrap());
+    builder.const_i32((&CPU64.rip as *const u64) as i32);
+    emit_rip(builder, BLOCK_RIP0);
+    builder.store_aligned_i64(0);
+    builder.return_();
 }

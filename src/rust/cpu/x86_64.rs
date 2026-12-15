@@ -1481,6 +1481,15 @@ pub unsafe extern "C" fn jit64_set_cf_of(v: i32) {
     CPU64.lazy_flags.set_materialized(f);
 }
 
+/// RFLAGS completo materializado (para combinar flags en codigo compilado).
+#[no_mangle]
+pub unsafe extern "C" fn jit64_get_rflags_full() -> u64 {
+    let f = CPU64.lazy_flags.materialize_into_rflags(CPU64.rflags);
+    CPU64.rflags = f;
+    CPU64.lazy_flags.set_materialized(f);
+    f
+}
+
 /// RFLAGS materializado para PUSHF compilado (como el interprete).
 #[no_mangle]
 pub unsafe extern "C" fn jit64_get_rflags() -> u64 {

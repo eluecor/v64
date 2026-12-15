@@ -4115,7 +4115,9 @@ unsafe fn jit64_verify_dispatch(cur_rip: u64, is_user: bool) -> bool {
     memory::WLOG.clear();
     memory::WLOG_ON = true;
     let mut steps = 0;
-    let target = ic_jit.wrapping_sub(ic0).min(count + 2).max(1);
+    // con bucles dentro del bloque se ejecutan muchas mas instrucciones que su longitud
+    let _ = count;
+    let target = ic_jit.wrapping_sub(ic0).min(1 << 20).max(1);
     while steps < target {
         match crate::cpu::x86_64::step64_exclusive_opcode() {
             Ok(true) => {},
