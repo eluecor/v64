@@ -453,6 +453,8 @@ static mut CUR_INSTR_RIP: u64 = 0;
 /// bloque sirve para cualquier direccion virtual que mapee la misma pagina fisica (las
 /// bibliotecas compartidas estan en direcciones distintas en cada proceso por ASLR).
 static mut BLOCK_RIP0: u64 = 0;
+/// Instrucciones interpretadas en el ultimo bloque compilado.
+pub static mut LAST_BLOCK_INTERP: u32 = 0;
 static mut RIP_BASE: Option<WasmLocalI64> = None;
 
 #[allow(static_mut_refs)]
@@ -1967,13 +1969,13 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                     let src = rex.extend_rm((modrm & 7) as u32);
                     let dst_loc = regs.get(builder, dst);
                     let src_loc = regs.get(builder, src);
-                    builder.get_local_i64(&dst_loc);
+                    // los flags (CF/OF) los calcula el ayudante, igual que el interprete
+                    builder.const_i32((&raw const crate::cpu::x86_64::JIT64_MUL_B) as i32);
                     builder.get_local_i64(&src_loc);
-                    builder.mul_i64();
-                    if !rex.w {
-                        builder.const_i64(0xFFFF_FFFF);
-                        builder.and_i64();
-                    }
+                    builder.store_aligned_i64(0);
+                    builder.get_local_i64(&dst_loc);
+                    builder.const_i32(if rex.w { 64 } else { 32 });
+                    builder.call_fn2_i64_i32_ret_i64("jit64_imul");
                     regs.set_i64(builder, dst);
                     cur_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
                     page_off = off;
@@ -2170,15 +2172,27 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                     }
                     builder.popcnt_i64();
                     let res_loc = builder.set_new_local_i64();
-                    builder.const_i32((&CPU64.lazy_flags.res as *const u64) as i32);
+                    // POPCNT: ZF = (origen == 0), CF/OF/SF/AF/PF = 0 -> flags materializados
+                    builder.load_fixed_i64((&CPU64.rflags as *const u64) as u32);
+                    builder.const_i64(!0x8D5i64);
+                    builder.and_i64();
                     builder.get_local_i64(&res_loc);
+                    builder.eqz_i64();
+                    builder.extend_unsigned_i32_to_i64();
+                    builder.const_i64(6);
+                    builder.shl_i64();
+                    builder.or_i64();
+                    let f_loc = builder.set_new_local_i64();
+                    builder.const_i32((&CPU64.rflags as *const u64) as i32);
+                    builder.get_local_i64(&f_loc);
+                    builder.store_aligned_i64(0);
+                    builder.const_i32((&CPU64.lazy_flags.op1 as *const u64) as i32);
+                    builder.get_local_i64(&f_loc);
                     builder.store_aligned_i64(0);
                     builder.const_i32((&CPU64.lazy_flags.op_kind as *const u32) as i32);
-                    builder.const_i32(3); // Logic
+                    builder.const_i32(9); // Materialized
                     builder.store_aligned_i32(0);
-                    builder.const_i32((&CPU64.lazy_flags.op_size as *const u32) as i32);
-                    builder.const_i32(if rex.w { 64 } else { 32 });
-                    builder.store_aligned_i32(0);
+                    builder.free_local_i64(f_loc);
                     builder.get_local_i64(&res_loc);
                     regs.set_i64(builder, dst);
                     builder.free_local_i64(res_loc);
@@ -2443,6 +2457,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
     }
 
     CUR_REGS = std::ptr::null();
+    LAST_BLOCK_INTERP = n_interp;
     if count == 0 && n_interp == 0 {
         return 0;
     }

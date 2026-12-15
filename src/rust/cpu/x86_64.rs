@@ -1424,6 +1424,31 @@ unsafe fn set_mul_flags(overflow: bool) {
     CPU64.lazy_flags.set_materialized(f);
 }
 
+/// IMUL r,r/m compilado por el JIT64: segundo operando en JIT64_MUL_B; calcula el producto
+/// truncado al tamano y fija CF/OF como el interprete (antes el JIT no tocaba los flags y
+/// `imul; jo` de las comprobaciones de desbordamiento de glibc fallaba).
+pub static mut JIT64_MUL_B: u64 = 0;
+#[no_mangle]
+pub unsafe extern "C" fn jit64_imul(a: u64, size: i32) -> u64 {
+    let b = JIT64_MUL_B;
+    let (res, overflow) = match size {
+        64 => {
+            let full = (a as i64 as i128) * (b as i64 as i128);
+            (full as u64, full != (full as i64) as i128)
+        },
+        16 => {
+            let full = (a as i16 as i32) * (b as i16 as i32);
+            (full as u16 as u64, full != (full as i16) as i32)
+        },
+        _ => {
+            let full = (a as i32 as i64) * (b as i32 as i64);
+            (full as u32 as u64, full != (full as i32) as i64)
+        },
+    };
+    set_mul_flags(overflow);
+    res
+}
+
 /// DPPS: producto escalar condicionado por imm8[7:4], difundido segun imm8[3:0].
 fn dpps128(a: reg128, b: reg128, imm: u8) -> reg128 {
     unsafe {

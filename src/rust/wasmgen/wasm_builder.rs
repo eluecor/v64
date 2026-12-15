@@ -723,7 +723,7 @@ impl WasmBuilder {
     pub fn i8x16_eq(&mut self) { self.simd(0x23) }
     pub fn i16x8_eq(&mut self) { self.simd(0x2D) }
     pub fn i32x4_eq(&mut self) { self.simd(0x37) }
-    pub fn i8x16_gt_s(&mut self) { self.simd(0x26) }
+    pub fn i8x16_gt_s(&mut self) { self.simd(0x27) } // 0x26 es i8x16.lt_u
     pub fn v128_not(&mut self) { self.simd(0x4D) }
     pub fn v128_and(&mut self) { self.simd(0x4E) }
     pub fn v128_andnot(&mut self) { self.simd(0x4F) }

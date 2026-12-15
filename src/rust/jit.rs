@@ -102,6 +102,9 @@ pub fn jit64_lookup_cached(phys_addr: u32, is_user: bool) -> Option<u32> {
 /// instancia de una biblioteca, codigo reubicado) no puede reutilizar el bloque.
 #[cfg(feature = "x86_64")]
 pub static mut JIT64_BLOCK_COUNT: [u32; WASM_TABLE_SIZE as usize] = [0; WASM_TABLE_SIZE as usize];
+/// Bloques con instrucciones interpretadas dentro: el verificador no puede repetirlos (esas
+/// instrucciones tocan estado que su instantanea no guarda: GS, x87, segmentos...).
+pub static mut JIT64_BLOCK_INTERP: [bool; WASM_TABLE_SIZE as usize] = [false; WASM_TABLE_SIZE as usize];
 /// Modo verificacion: cada bloque JIT64 se compara con el interprete (lento; solo depuracion)
 #[cfg(feature = "x86_64")]
 pub static mut JIT64_VERIFY: bool = false;
@@ -170,6 +173,10 @@ pub const JIT64_DC_SIZE: usize = 1 << 14;
 pub static mut JIT64_DC: [Jit64Dc; JIT64_DC_SIZE] =
     [Jit64Dc { rip: u64::MAX, cr3: 0, epoch: 0, serial: 0, idx: 0, user: 0 }; JIT64_DC_SIZE];
 pub static mut JIT64_DC_EPOCH: u32 = 1;
+/// Depuracion: limite de bloques compilados (0 = tamano de la tabla) para forzar vaciados.
+pub static mut JIT64_TABLE_CAP: u32 = 0;
+#[no_mangle]
+pub unsafe fn jit64_set_table_cap(n: u32) { JIT64_TABLE_CAP = n; }
 pub static mut JIT64_BLOCK_SERIAL: [u32; WASM_TABLE_SIZE as usize] = [0; WASM_TABLE_SIZE as usize];
 
 pub unsafe fn jit64_try_dispatch(rip: u64, is_user: bool) -> bool {
@@ -308,10 +315,25 @@ pub unsafe fn jit64_note_target(rip: u64, is_user: bool) {
         return;
     }
     let mut ctx = get_jit_state();
-    if ctx.compiling.is_some() || ctx.wasm_table_index_free_list.is_empty() {
+    if ctx.compiling.is_some() {
         // reintentar en la siguiente ejecucion
         HOT64_CNT[h] = JIT64_TARGET_THRESHOLD - 1;
         return;
+    }
+    let full = ctx.wasm_table_index_free_list.is_empty()
+        || (JIT64_TABLE_CAP != 0
+            && WASM_TABLE_SIZE as usize - ctx.wasm_table_index_free_list.len() >= JIT64_TABLE_CAP as usize);
+    if full && JIT64_DISABLE_MASK & (1 << 15) != 0 {
+        return;
+    }
+    if full {
+        // Tabla llena: vaciar la cache (como hace el JIT de 32 bits). Antes el JIT64 dejaba
+        // de compilar para siempre y todo el codigo nuevo se interpretaba.
+        jit_clear_cache(&mut ctx);
+        JIT64_STATS[2] += 1;
+        if ctx.wasm_table_index_free_list.is_empty() {
+            return;
+        }
     }
     HOT64_CNT[h] = 0;
     let page = Page::page_of(phys_addr);
@@ -351,6 +373,7 @@ unsafe fn jit64_compile_at(mut ctx: JitStateRef, phys_addr: u32, rip: u64, is_us
     let wasm_table_index = ctx.wasm_table_index_free_list.pop().unwrap();
     JIT64_BLOCK_RIP[wasm_table_index.to_u16() as usize] = rip;
     JIT64_BLOCK_COUNT[wasm_table_index.to_u16() as usize] = count;
+    JIT64_BLOCK_INTERP[wasm_table_index.to_u16() as usize] = crate::codegen64::LAST_BLOCK_INTERP != 0;
     JIT64_VERIFY_TIMES[wasm_table_index.to_u16() as usize] = 0;
     JIT64_STATS[1] += 1;
     let state_flags = CachedStateFlags::of_u32((1 << 4) | if is_user { 1 << 2 } else { 0 });
@@ -389,7 +412,7 @@ pub const JIT_THRESHOLD: u32 = 200 * 1000;
 pub const BRTABLE_CUTOFF: usize = 10;
 
 // needs to be synced to const.js
-pub const WASM_TABLE_SIZE: u32 = 8000;
+pub const WASM_TABLE_SIZE: u32 = 16000;
 
 pub const CHECK_JIT_STATE_INVARIANTS: bool = false;
 
@@ -2582,6 +2605,13 @@ fn jit_dirty_page_ctx(ctx: &mut JitState, page: Page) {
         }
 
         fn free(ctx: &mut JitState, wasm_table_index: WasmTableIndex) {
+            // Los bloques JIT64 son de una sola pagina y solo aparecen en la entrada de esa
+            // pagina (ya retirada): liberar directamente, sin recorrer todas las paginas.
+            #[cfg(feature = "x86_64")]
+            if unsafe { JIT64_BLOCK_RIP[wasm_table_index.to_u16() as usize] != u64::MAX } {
+                free_wasm_table_index(ctx, wasm_table_index);
+                return;
+            }
             ctx.pages.retain(|_, info| {
                 if info.wasm_table_index != wasm_table_index {
                     return true;
@@ -2711,6 +2741,10 @@ pub fn jit_dirty_cache_small(start_addr: u32, end_addr: u32) {
 pub fn jit_clear_cache_js() { jit_clear_cache(&mut get_jit_state()) }
 
 fn jit_clear_cache(ctx: &mut JitState) {
+    // Vaciado lineal. Antes se ensuciaba pagina a pagina y cada indice liberado recorria todas
+    // las paginas y sus listas de indices ocultos: con ~16000 bloques la emulacion se paraba
+    // varios segundos, el reloj del invitado (tiempo real) saltaba y en Ubuntu fallaban
+    // procesos con plazos (xkbcomp, y con el Xorg entero).
     #[cfg(feature = "x86_64")]
     #[allow(static_mut_refs)]
     if unsafe { JIT64.is_some() } {
@@ -2719,18 +2753,38 @@ fn jit_clear_cache(ctx: &mut JitState) {
     #[cfg(feature = "x86_64")]
     unsafe {
         JIT64_DC_EPOCH = JIT64_DC_EPOCH.wrapping_add(1);
-    }
-    let mut pages_with_code = HashSet::new();
-
-    for &p in ctx.entry_points.keys() {
-        pages_with_code.insert(p);
-    }
-    for &p in ctx.pages.keys() {
-        pages_with_code.insert(p);
+        JIT64_INVALIDATIONS += 1;
+        JIT64_PAGE_BITS.fill(0);
     }
 
-    for page in pages_with_code {
-        jit_dirty_page_ctx(ctx, page);
+    let mut indices: HashSet<WasmTableIndex> = HashSet::new();
+    let pages: Vec<(Page, PageInfo)> = ctx.pages.drain().collect();
+    for (_, info) in pages {
+        indices.insert(info.wasm_table_index);
+        for w in info.hidden_wasm_table_indices {
+            indices.insert(w);
+        }
+    }
+    ctx.entry_points.clear();
+    if let Some((index, CompilingPageState::Compiling { .. })) = &ctx.compiling {
+        ctx.compiling = Some((*index, CompilingPageState::CompilingWritten));
+    }
+
+    // TLB clasica (modo de 32 bits): sin codigo en ninguna pagina
+    for i in 0..unsafe { cpu::valid_tlb_entries_count } {
+        let page = unsafe { cpu::valid_tlb_entries[i as usize] };
+        unsafe {
+            cpu::tlb_data[page as usize] &= !cpu::TLB_HAS_CODE;
+        }
+        cpu::clear_tlb_code(page);
+    }
+
+    for idx in indices {
+        free_wasm_table_index(ctx, idx);
+    }
+
+    unsafe {
+        JIT_CODE_BITS.fill(0);
     }
 }
 
