@@ -322,27 +322,79 @@ unsafe fn compile_vex(
         *off = p;
         return Some(());
     }
+    // SHLX/SARX/SHRX: dst = rm desplazado por (vvvv & (bits-1)), sin flags
+    if map == 2 && op == 0xF7 && pp != 0 && dis & (1 << 23) == 0 {
+        if op_at + 1 >= 0x1000 {
+            return None;
+        }
+        let modrm = rd(op_at + 1);
+        let dst = rex.extend_reg(((modrm >> 3) & 7) as u32);
+        let mut p = op_at + 2;
+        let bits: u32 = if w { 64 } else { 32 };
+        let val = if modrm >> 6 == 3 {
+            let l = regs.get(builder, rex.extend_rm((modrm & 7) as u32));
+            builder.get_local_i64(&l);
+            g_mask(builder, bits);
+            builder.set_new_local_i64()
+        }
+        else {
+            let ea = gen_mem64_ea(builder, regs, page_base, &mut p, &rex, modrm, cur_rip, page_off)?;
+            let ptr = gen_vec_ptr(builder, &ea, bits / 8, false, cpl3);
+            builder.free_local_i64(ea);
+            builder.get_local(&ptr);
+            if w {
+                builder.load_unaligned_i64(0);
+            }
+            else {
+                builder.load_unaligned_i32(0);
+                builder.extend_unsigned_i32_to_i64();
+            }
+            builder.free_local(ptr);
+            builder.set_new_local_i64()
+        };
+        builder.get_local_i64(&val);
+        if pp == 2 && !w {
+            // SARX de 32 bits: extender el signo antes
+            builder.const_i64(32);
+            builder.shl_i64();
+            builder.const_i64(32);
+            builder.shr_s_i64();
+        }
+        let cl = regs.get(builder, vvvv);
+        builder.get_local_i64(&cl);
+        builder.const_i64(bits as i64 - 1);
+        builder.and_i64();
+        match pp {
+            1 => builder.shl_i64(),
+            2 => builder.shr_s_i64(),
+            _ => builder.shr_u_i64(),
+        }
+        g_mask(builder, bits);
+        regs.set_i64(builder, dst);
+        builder.free_local_i64(val);
+        *off = p;
+        return Some(());
+    }
     // VPSRLDQ/VPSLLDQ (VEX.NDD 66 0F 73 /3 /7 ib, registro): desplaza bytes en cada carril
-    if map == 1 && pp == 1 && op == 0x73 && dis & (1 << 24) == 0 {
+    if map == 1 && pp == 1 && matches!(op, 0x71 | 0x72 | 0x73) && dis & (1 << 24) == 0 {
         if op_at + 2 >= 0x1000 {
             return None;
         }
         let modrm = rd(op_at + 1);
         let sub = (modrm >> 3) & 7;
-        if modrm >> 6 != 3 || (sub != 3 && sub != 7) {
+        if modrm >> 6 != 3 {
             return None;
         }
         let src = rex.extend_rm((modrm & 7) as u32);
-        let n = rd(op_at + 2) as usize;
-        let mut lanes = [16u8; 16];
-        for i in 0..16 {
-            if sub == 3 {
-                if i + n < 16 {
-                    lanes[i] = (i + n) as u8;
-                }
-            }
-            else if i >= n {
-                lanes[i] = (i - n) as u8;
+        let n = rd(op_at + 2);
+        // comprobar soporte antes de emitir nada
+        {
+            let ok = match op {
+                0x73 => matches!(sub, 2 | 3 | 6 | 7),
+                _ => matches!(sub, 2 | 4 | 6),
+            };
+            if !ok {
+                return None;
             }
         }
         let halves: &[bool] = if l { &[false, true] } else { &[false] };
@@ -350,8 +402,7 @@ unsafe fn compile_vex(
             builder.const_i32(vreg_addr(vvvv, hi) as i32);
             builder.const_i32(vreg_addr(src, hi) as i32);
             builder.v128_load(0);
-            builder.v128_const_zero();
-            builder.i8x16_shuffle(&lanes);
+            emit_vec_shift_imm(builder, op, sub, n);
             builder.v128_store(0);
         }
         if !l {
@@ -1130,7 +1181,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
             }
             else if op == 0x0F && off < 0x1000 {
                 let o2 = memory::read8(page_base | off) as u8;
-                if (o2 == 0x1F || o2 == 0x1E) && off + 1 < 0x1000 {
+                if (o2 == 0x0D || (0x18..=0x1F).contains(&o2)) && off + 1 < 0x1000 {
                     let rd = |o: u32| -> u8 { if o < 0x1000 { memory::read8(page_base | o) as u8 } else { 0 } };
                     let e = off + 1 + g_modrm_len(&rd, off + 1);
                     if e <= 0x1000 { Some(e) } else { None }
@@ -1169,6 +1220,34 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                     break;
                 };
                 off = end;
+                cur_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
+                page_off = off;
+                count += 1;
+                normal = true;
+                break;
+            }
+        }
+        // SSE2 heredado: desplazamientos por inmediato 66 0F 71/72/73 (registro)
+        if has_66 && !has_f2 && !has_f3 && !has_lock && seg == 0 && op == 0x0F
+            && crate::jit::JIT64_DISABLE_MASK & (1 << 26) == 0 && off + 2 < 0x1000
+        {
+            let o2 = memory::read8(page_base | off) as u8;
+            let m = memory::read8(page_base | (off + 1)) as u8;
+            let sub = (m >> 3) & 7;
+            let ok = match o2 {
+                0x73 => matches!(sub, 2 | 3 | 6 | 7),
+                0x71 | 0x72 => matches!(sub, 2 | 4 | 6),
+                _ => false,
+            };
+            if ok && m >> 6 == 3 {
+                let r = rex.extend_rm((m & 7) as u32);
+                let n = memory::read8(page_base | (off + 2)) as u8;
+                builder.const_i32(vreg_addr(r, false) as i32);
+                builder.const_i32(vreg_addr(r, false) as i32);
+                builder.v128_load(0);
+                emit_vec_shift_imm(builder, o2, sub, n);
+                builder.v128_store(0);
+                off += 3;
                 cur_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
                 page_off = off;
                 count += 1;
@@ -2703,6 +2782,7 @@ enum GKind {
     Rot(u8, Option<u8>), // ROL(0)/ROR(1), 32/64 bits
     Shxd(bool, Option<u8>), // SHLD(false)/SHRD(true), 32/64 bits
     Pushf,
+    Push, // 6A/68 (p.imm) y FF /6 (r/m)
 }
 
 struct GPlan {
@@ -2785,8 +2865,8 @@ unsafe fn g_plan(
         p.end = at + g_modrm_len(&rd, at);
     };
     match op {
-        0x00..=0x3F if (op & 7) < 4 && !matches!(op >> 3, 2 | 3) => {
-            // ALU r/m, r  /  r, r/m   (sin ADC/SBB)
+        0x00..=0x3F if (op & 7) < 4 => {
+            // ALU r/m, r  /  r, r/m
             p.kind = GKind::Alu((op >> 3) as u8);
             if op & 1 == 0 {
                 p.size = 8;
@@ -2795,9 +2875,6 @@ unsafe fn g_plan(
             with_modrm(&mut p);
         },
         0x00..=0x3F if (op & 7) == 4 || (op & 7) == 5 => {
-            if matches!(op >> 3, 2 | 3) {
-                return None;
-            }
             p.kind = GKind::Alu((op >> 3) as u8);
             if op & 1 == 0 {
                 p.size = 8;
@@ -2812,9 +2889,6 @@ unsafe fn g_plan(
         0x80 | 0x81 | 0x83 => {
             let m = rd(at);
             let r = (m >> 3) & 7;
-            if r == 2 || r == 3 {
-                return None;
-            }
             p.kind = GKind::Alu(r);
             if op == 0x80 {
                 p.size = 8;
@@ -2999,6 +3073,26 @@ unsafe fn g_plan(
             }
             p.kind = GKind::MovSx;
             p.src_size = 32;
+            p.rm_is_dst = false;
+            with_modrm(&mut p);
+        },
+        0x6A | 0x68 => {
+            if osize16 {
+                return None;
+            }
+            p.kind = GKind::Push;
+            p.size = 64;
+            p.acc_form = true;
+            p.imm_len = if op == 0x6A { 1 } else { 4 };
+            p.imm = Some(read_imm(at, p.imm_len));
+            p.end = at + p.imm_len;
+        },
+        0xFF if (rd(at) >> 3) & 7 == 6 => {
+            if osize16 {
+                return None;
+            }
+            p.kind = GKind::Push;
+            p.size = 64;
             p.rm_is_dst = false;
             with_modrm(&mut p);
         },
@@ -3359,22 +3453,33 @@ unsafe fn g_emit(
                 load_rm(builder, regs, size);
                 b = Some(builder.set_new_local_i64());
             }
+            if k == 2 || k == 3 {
+                // ADC/SBB: el CF de entrada queda en saved_cf (lo usan los flags perezosos)
+                builder.call_fn0("jit64_save_cf");
+            }
             builder.get_local_i64(&a);
             match &b {
                 Some(l) => builder.get_local_i64(l),
                 None => builder.const_i64(imm.unwrap() as i64),
             }
             match k {
-                0 => builder.add_i64(),
+                0 | 2 => builder.add_i64(),
                 1 => builder.or_i64(),
                 4 => builder.and_i64(),
-                5 | 7 => builder.sub_i64(),
+                3 | 5 | 7 => builder.sub_i64(),
                 _ => builder.xor_i64(),
+            }
+            if k == 2 || k == 3 {
+                builder.load_fixed_i32((&raw const CPU64.lazy_flags.saved_cf) as u32);
+                builder.extend_unsigned_i32_to_i64();
+                if k == 2 { builder.add_i64() } else { builder.sub_i64() }
             }
             g_mask(builder, size);
             let res = builder.set_new_local_i64();
             let lk = match k {
                 0 => 1,
+                2 => 10,
+                3 => 11,
                 5 | 7 => 2,
                 _ => 3,
             };
@@ -3802,6 +3907,28 @@ unsafe fn g_emit(
                 builder.free_local_i64(d);
             }
         },
+        GKind::Push => {
+            // valor (inmediato o r/m leido antes de mover RSP), luego RSP -= 8 y escribir
+            match imm {
+                Some(i) => builder.const_i64(i as i64),
+                None => load_rm(builder, regs, 64),
+            }
+            let v = builder.set_new_local_i64();
+            let rsp = regs.get(builder, 4);
+            builder.get_local_i64(&rsp);
+            builder.const_i64(8);
+            builder.sub_i64();
+            let addr = builder.set_new_local_i64();
+            let pt = gen_vec_ptr(builder, &addr, 8, true, cpl3);
+            builder.get_local(&pt);
+            builder.get_local_i64(&v);
+            builder.store_unaligned_i64(0);
+            builder.get_local_i64(&addr);
+            regs.set_i64(builder, 4);
+            builder.free_local(pt);
+            builder.free_local_i64(addr);
+            builder.free_local_i64(v);
+        },
         GKind::Pushf => {
             let rsp = regs.get(builder, 4);
             builder.get_local_i64(&rsp);
@@ -3993,4 +4120,57 @@ unsafe fn compile_sse66_bin(
     }
     *off = p;
     Some(())
+}
+
+/// Desplazamiento por inmediato de grupo 12/13/14 (0F 71/72/73) sobre el v128 de la pila.
+/// Devuelve false si no se soporta. Cuenta >= ancho: ceros (logicos) o signo (aritmeticos).
+fn emit_vec_shift_imm(builder: &mut WasmBuilder, op: u8, sub: u8, n: u8) -> bool {
+    let (bits, shl, shr_u, shr_s) = match op {
+        0x71 => (16u32, 0x8B, 0x8D, Some(0x8C)),
+        0x72 => (32, 0xAB, 0xAD, Some(0xAC)),
+        0x73 => (64, 0xCB, 0xCD, None),
+        _ => return false,
+    };
+    if op == 0x73 && (sub == 3 || sub == 7) {
+        // PSRLDQ/PSLLDQ: bytes
+        let n = n as usize;
+        let mut lanes = [16u8; 16];
+        for i in 0..16 {
+            if sub == 3 {
+                if i + n < 16 {
+                    lanes[i] = (i + n) as u8;
+                }
+            }
+            else if i >= n {
+                lanes[i] = (i - n) as u8;
+            }
+        }
+        builder.v128_const_zero();
+        builder.i8x16_shuffle(&lanes);
+        return true;
+    }
+    let w = match sub {
+        2 => shr_u,
+        6 => shl,
+        4 => match shr_s {
+            Some(x) => x,
+            None => return false,
+        },
+        _ => return false,
+    };
+    if (n as u32) >= bits {
+        if sub == 4 {
+            builder.const_i32(bits as i32 - 1);
+            builder.simd_op(w);
+        }
+        else {
+            // resultado cero: AND con un vector nulo (sin necesitar `drop`)
+            builder.v128_const_zero();
+            builder.v128_and();
+        }
+        return true;
+    }
+    builder.const_i32(n as i32);
+    builder.simd_op(w);
+    true
 }
