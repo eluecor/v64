@@ -13610,6 +13610,41 @@ pub unsafe fn call_interrupt_vector64(
 #[no_mangle]
 pub unsafe extern "C" fn x64_state_ptr() -> *mut Cpu64State { core::ptr::addr_of_mut!(CPU64) }
 
+/// Estado de 64 bits que vive fuera de CPU64 (para guardar/restaurar el estado de la maquina):
+/// [CR3, CR2, TSC_DEADLINE del APIC, x2APIC activo]
+pub static mut X64_EXTRA: [u64; 4] = [0; 4];
+
+#[no_mangle]
+pub unsafe extern "C" fn x64_extra_capture() -> u32 {
+    X64_EXTRA = [
+        crate::paging::mmu64::TLB64_CR3,
+        crate::paging::mmu64::TLB64_CR2,
+        crate::cpu::apic::TSC_DEADLINE,
+        crate::cpu::apic::X2APIC_ENABLED as u64,
+    ];
+    core::ptr::addr_of_mut!(X64_EXTRA) as u32
+}
+
+/// Tras restaurar CPU64 y X64_EXTRA: aplicar CR3/CR2, vaciar TLB y caches derivadas.
+#[no_mangle]
+pub unsafe extern "C" fn x64_after_restore(have_extra: i32) {
+    CPU64.in_instruction = false;
+    invalidate_rip_cache();
+    crate::paging::mmu64::tlb64_clear_all();
+    let pcide = (*crate::cpu::global_pointers::cr.add(4) & crate::cpu::cpu::CR4_PCIDE) != 0;
+    if have_extra != 0 {
+        crate::paging::mmu64::TLB64_CR2 = X64_EXTRA[1];
+        crate::cpu::apic::TSC_DEADLINE = X64_EXTRA[2];
+        crate::cpu::apic::X2APIC_ENABLED = X64_EXTRA[3] != 0;
+        crate::paging::mmu64::tlb64_set_cr3(X64_EXTRA[0], pcide);
+    }
+    else {
+        let cr3 = *crate::cpu::global_pointers::cr.add(3) as u32 as u64;
+        crate::paging::mmu64::tlb64_set_cr3(cr3, pcide);
+    }
+    crate::paging::mmu64::tlb64_clear_all();
+}
+
 #[no_mangle]
 pub extern "C" fn x64_state_size() -> u32 { core::mem::size_of::<Cpu64State>() as u32 }
 

@@ -33,7 +33,13 @@ ap.add_argument("--kbd", default=None, help="texto a teclear con el teclado emul
 ap.add_argument("--kbd-after", type=float, default=60, help="segundos tras los que se teclea --kbd")
 ap.add_argument("--frames", default=None, help="carpeta para capturas periodicas de la pantalla")
 ap.add_argument("--every", type=float, default=10, help="segundos entre capturas")
+ap.add_argument("--save-state", default=None, help="al terminar, guardar el estado de la maquina en esta ruta del servidor (/build/states/...)")
+ap.add_argument("--restore-state", default=None, help="arrancar desde un estado guardado (/build/states/...)")
 a = ap.parse_args()
+if a.restore_state:
+    _o = json.loads(a.opts)
+    _o["initial_state"] = {"url": a.restore_state}
+    a.opts = json.dumps(_o)
 
 NOISE = re.compile(r"\[(PCI |IO  |RTC |DMA |PIT |VGA )\]|cpuid: unimplemented")
 
@@ -69,6 +75,8 @@ async ([wasm, bz, rd, cmdline, extra]) => {
   const emu = new V86(opts);
   emu.add_listener('serial0-output-byte', b => { window.__serial += String.fromCharCode(b); });
   window.__emu = emu;
+  window.__started = false;
+  emu.add_listener('emulator-started', () => { window.__started = true; });
   if (extra && extra.jit64_disable) {
     emu.add_listener('emulator-ready', () => emu.v86.cpu.wm.exports.jit64_set_disable_mask(extra.jit64_disable));
   }
@@ -155,6 +163,13 @@ with sync_playwright() as p:
         if a.kbd and not getattr(a, "_kbd_done", False) and time.time() - t0 > a.kbd_after:
             pg.evaluate("t => window.__emu.keyboard_send_text(t)", a.kbd + "\n")
             a._kbd_done = True
+        if seen_at is None and a.restore_state and a.marker == "RESTAURADO":
+            try:
+                if pg.evaluate("window.__started"):
+                    s += "RESTAURADO"
+                    print(f"restaurado y en marcha a los {time.time()-t0:.1f}s", flush=True)
+            except Exception:
+                pass
         if seen_at is None and a.marker in s:
             seen_at = time.time()
             if a.type:
@@ -198,6 +213,14 @@ with sync_playwright() as p:
         s = pg.evaluate("window.__serial")
         open(a.serial_out, "w").write(s)
         pg.screenshot(path=a.shot, timeout=20000)
+        if a.save_state:
+            t1 = time.time()
+            r = pg.evaluate("""async (url) => {
+                const st = await window.__emu.save_state();
+                const resp = await fetch(url, { method: 'PUT', body: st });
+                return [st.byteLength, resp.status];
+            }""", a.save_state)
+            print(f"ESTADO guardado en {a.save_state}: {r[0]/1e6:.1f} MB (http {r[1]}) en {time.time()-t1:.1f}s", flush=True)
         if a.eval:
             print("EVAL:", pg.evaluate(a.eval), flush=True)
     except Exception as e:

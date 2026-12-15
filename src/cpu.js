@@ -2678,15 +2678,22 @@ CPU.prototype.save_x64_state = function()
     const cpuSize = exports.x64_state_size() >>> 0;
     const hpetPtr = exports.hpet_state_ptr ? exports.hpet_state_ptr() >>> 0 : 0;
     const hpetSize = exports.hpet_state_size ? exports.hpet_state_size() >>> 0 : 0;
+    const extraPtr = exports.x64_extra_capture ? exports.x64_extra_capture() >>> 0 : 0;
     const mem = new Uint8Array(this.wasm_memory.buffer);
-    return {
-        cpu64: mem.slice(cpuPtr, cpuPtr + cpuSize),
-        hpet: hpetSize ? mem.slice(hpetPtr, hpetPtr + hpetSize) : null,
-    };
+    // el serializador de estado no admite objetos planos: [cpu64, hpet, extra]
+    return [
+        mem.slice(cpuPtr, cpuPtr + cpuSize),
+        hpetSize ? mem.slice(hpetPtr, hpetPtr + hpetSize) : null,
+        extraPtr ? mem.slice(extraPtr, extraPtr + 32) : null,
+    ];
 };
 
 CPU.prototype.restore_x64_state = function(snapshot)
 {
+    if(Array.isArray(snapshot))
+    {
+        snapshot = { cpu64: snapshot[0], hpet: snapshot[1], extra: snapshot[2] };
+    }
     const exports = this.wm && this.wm.exports;
     if(!snapshot || !exports || !exports.x64_state_ptr || !exports.x64_state_size)
     {
@@ -2707,6 +2714,17 @@ CPU.prototype.restore_x64_state = function(snapshot)
         {
             mem.set(snapshot.hpet, hpetPtr);
         }
+    }
+    if(exports.x64_after_restore)
+    {
+        let have_extra = 0;
+        if(snapshot.extra && exports.x64_extra_capture)
+        {
+            const extraPtr = exports.x64_extra_capture() >>> 0;
+            new Uint8Array(this.wasm_memory.buffer).set(snapshot.extra, extraPtr);
+            have_extra = 1;
+        }
+        exports.x64_after_restore(have_extra);
     }
     if(exports.x64_post_restore)
     {

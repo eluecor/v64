@@ -23,6 +23,27 @@ class RangeHandler(SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
+    def do_PUT(self):
+        # Solo para guardar estados de la maquina en build/states/
+        path = self.translate_path(self.path)
+        states = os.path.join(ROOT, "build", "states")
+        if not os.path.abspath(path).startswith(states + os.sep):
+            self.send_error(403)
+            return
+        os.makedirs(states, exist_ok=True)
+        n = int(self.headers.get("Content-Length", "0"))
+        with open(path + ".tmp", "wb") as f:
+            while n > 0:
+                buf = self.rfile.read(min(n, 1 << 20))
+                if not buf:
+                    break
+                f.write(buf)
+                n -= len(buf)
+        os.replace(path + ".tmp", path)
+        self.send_response(201)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def send_head(self):
         rng = self.headers.get("Range")
         path = self.translate_path(self.path)

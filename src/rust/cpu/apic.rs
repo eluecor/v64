@@ -16,9 +16,9 @@ const APIC_TIMER_MODE_PERIODIC: u32 = 1 << 17;
 const _APIC_TIMER_MODE_TSC: u32 = 2 << 17;
 
 #[cfg(feature = "x86_64")]
-static mut X2APIC_ENABLED: bool = false;
+pub static mut X2APIC_ENABLED: bool = false;
 #[cfg(feature = "x86_64")]
-static mut TSC_DEADLINE: u64 = 0;
+pub static mut TSC_DEADLINE: u64 = 0;
 
 #[cfg(feature = "x86_64")]
 pub unsafe fn set_x2apic_enabled(enabled: bool) { X2APIC_ENABLED = enabled; }
