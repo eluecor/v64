@@ -1119,6 +1119,8 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
 
     builder.reset();
     BLOCK_RIP0 = rip;
+    LAST_FLAGS = None;
+    PREV_FLAGS = None;
     builder.load_fixed_i64((&CPU64.rip as *const u64) as u32);
     RIP_BASE = Some(builder.set_new_local_i64());
 
@@ -1128,6 +1130,9 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
         let count_before = count;
         let mut normal = false;
         let insn_start = page_off;
+        // flags conocidos: los de la instruccion anterior; esta los fija o los deja en None
+        PREV_FLAGS = LAST_FLAGS;
+        LAST_FLAGS = None;
         #[allow(unreachable_code)]
         loop {
         let mut off = page_off;
@@ -1194,6 +1199,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 None
             };
             if let Some(e) = nop_end {
+                LAST_FLAGS = PREV_FLAGS;
                 off = e;
                 cur_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
                 page_off = off;
@@ -2128,8 +2134,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 let taken_rip = next_rip.wrapping_add(disp as u64);
                 let rip_addr = (&CPU64.rip as *const u64) as u32;
                 builder.const_i32(rip_addr as i32);
-                builder.const_i32((op - 0x70) as i32);
-                builder.call_fn1_ret("jit64_eval_cc");
+                emit_cc(builder, op - 0x70);
                 builder.if_i64();
                 emit_rip(builder, taken_rip);
                 builder.else_();
@@ -2153,8 +2158,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                     let taken_rip = next_rip.wrapping_add(disp as u64);
                     let rip_addr = (&CPU64.rip as *const u64) as u32;
                     builder.const_i32(rip_addr as i32);
-                    builder.const_i32((op2 - 0x80) as i32);
-                    builder.call_fn1_ret("jit64_eval_cc");
+                    emit_cc(builder, op2 - 0x80);
                     builder.if_i64();
                     emit_rip(builder, taken_rip);
                     builder.else_();
@@ -2177,8 +2181,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                     let src = rex.extend_rm((modrm & 7) as u32);
                     let dst_loc = regs.get(builder, dst);
                     let src_loc = regs.get(builder, src);
-                    builder.const_i32((op2 - 0x40) as i32);
-                    builder.call_fn1_ret("jit64_eval_cc");
+                    emit_cc(builder, op2 - 0x40);
                     builder.if_i64();
                     builder.get_local_i64(&src_loc);
                     builder.else_();
@@ -2206,8 +2209,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                     builder.get_local_i64(&dst_loc);
                     builder.const_i64(!0xFFi64);
                     builder.and_i64();
-                    builder.const_i32((op2 - 0x90) as i32);
-                    builder.call_fn1_ret("jit64_eval_cc");
+                    emit_cc(builder, op2 - 0x90);
                     builder.extend_unsigned_i32_to_i64();
                     builder.or_i64();
                     regs.set_i64(builder, dst);
@@ -3276,6 +3278,7 @@ unsafe fn g_lazy(
     builder.const_i32((&CPU64.lazy_flags.op_size as *const u32) as i32);
     builder.const_i32(size as i32);
     builder.store_aligned_i32(0);
+    LAST_FLAGS = Some((kind, size));
 }
 
 /// Direccion efectiva con en cuenta el inmediato para RIP-relativo.
@@ -3340,6 +3343,7 @@ unsafe fn g_emit(
         g_store_reg(builder, regs, p.reg, size, rex.present, &v);
         builder.free_local_i64(v);
         builder.free_local_i64(ea);
+        LAST_FLAGS = PREV_FLAGS; // LEA no toca los flags
         return Some(p.end);
     }
 
@@ -3590,8 +3594,7 @@ unsafe fn g_emit(
             // Cargar el destino en la cache de registros ANTES de la rama: si se cargara
             // dentro (al escribirlo), en la rama no tomada el local quedaria a 0.
             let _ = regs.get(builder, p.reg);
-            builder.const_i32(cc as i32);
-            builder.call_fn1_ret("jit64_eval_cc");
+            emit_cc(builder, cc);
             builder.if_void();
             g_store_reg(builder, regs, p.reg, size, rex.present, &v);
             if size == 32 {
@@ -3756,8 +3759,7 @@ unsafe fn g_emit(
             builder.free_local_i64(v);
         },
         GKind::Setcc(cc) => {
-            builder.const_i32(cc as i32);
-            builder.call_fn1_ret("jit64_eval_cc");
+            emit_cc(builder, cc);
             builder.extend_unsigned_i32_to_i64();
             let v = builder.set_new_local_i64();
             store_rm(builder, regs, &v);
@@ -3969,6 +3971,14 @@ unsafe fn g_emit(
     if let Some(pt) = ptr {
         builder.free_local(pt);
     }
+    match p.kind {
+        GKind::Mov | GKind::MovZx | GKind::MovSx | GKind::Lea | GKind::Cmov(_) | GKind::Setcc(_)
+        | GKind::Leave | GKind::Cbw | GKind::Cwd | GKind::Push => LAST_FLAGS = PREV_FLAGS,
+        // fijados dentro de un `if` en tiempo de ejecucion (cuenta CL) o por ayudantes
+        GKind::Shift(_, None) | GKind::Shxd(_, None) => LAST_FLAGS = None,
+        GKind::Shift(_, Some(0)) | GKind::Shxd(_, Some(0)) => LAST_FLAGS = PREV_FLAGS,
+        _ => {},
+    }
     Some(p.end)
 }
 
@@ -4172,5 +4182,137 @@ fn emit_vec_shift_imm(builder: &mut WasmBuilder, op: u8, sub: u8, n: u8) -> bool
     }
     builder.const_i32(n as i32);
     builder.simd_op(w);
+    true
+}
+
+/// Flags perezosos conocidos en tiempo de compilacion: (tipo, tamano) que dejo la ultima
+/// instruccion que los fijo de forma incondicional (o None si no se sabe). PREV_FLAGS es el
+/// estado al empezar la instruccion actual (lo que vera un Jcc/CMOVcc/SETcc).
+static mut LAST_FLAGS: Option<(u32, u32)> = None;
+static mut PREV_FLAGS: Option<(u32, u32)> = None;
+
+/// Empuja (i32) la condicion `cc` evaluada en linea a partir de lazy_flags si el tipo de la
+/// ultima operacion es conocido; si no, llama a jit64_eval_cc.
+unsafe fn emit_cc(builder: &mut WasmBuilder, cc: u8) {
+    if crate::jit::JIT64_DISABLE_MASK & (1 << 27) == 0 {
+        if let Some((kind, size)) = PREV_FLAGS {
+            if emit_cc_inline(builder, cc, kind, size) {
+                return;
+            }
+        }
+    }
+    builder.const_i32(cc as i32);
+    builder.call_fn1_ret("jit64_eval_cc");
+}
+
+unsafe fn emit_cc_inline(builder: &mut WasmBuilder, cc: u8, kind: u32, size: u32) -> bool {
+    let op1 = (&raw const CPU64.lazy_flags.op1) as u32;
+    let op2 = (&raw const CPU64.lazy_flags.op2) as u32;
+    let res = (&raw const CPU64.lazy_flags.res) as u32;
+    let top = size as i64 - 1;
+    let zero = |b: &mut WasmBuilder| {
+        b.load_fixed_i64(res);
+        b.eqz_i64();
+    };
+    let sign = |b: &mut WasmBuilder| {
+        b.load_fixed_i64(res);
+        b.const_i64(top);
+        b.shr_u_i64();
+        b.wrap_i64_to_i32();
+        b.const_i32(1);
+        b.and_i32();
+    };
+    let not = |b: &mut WasmBuilder| b.eqz_i32();
+    let supported = match kind {
+        2 => !matches!(cc, 0 | 1 | 0xA | 0xB),
+        3 => !matches!(cc, 0 | 1 | 0xA | 0xB),
+        1 => matches!(cc, 2..=9),
+        4 | 5 => matches!(cc, 4 | 5 | 8 | 9),
+        _ => false,
+    };
+    if !supported {
+        return false;
+    }
+    match (kind, cc) {
+        (_, 4) => zero(builder),
+        (_, 5) => {
+            zero(builder);
+            not(builder);
+        },
+        (_, 8) => sign(builder),
+        (_, 9) => {
+            sign(builder);
+            not(builder);
+        },
+        // SUB/CMP
+        (2, 2..=7) | (2, 0xC..=0xF) => {
+            let signed = cc >= 0xC;
+            let sh = 64 - size as i64;
+            builder.load_fixed_i64(op1);
+            if signed && sh != 0 {
+                builder.const_i64(sh);
+                builder.shl_i64();
+            }
+            builder.load_fixed_i64(op2);
+            if signed && sh != 0 {
+                builder.const_i64(sh);
+                builder.shl_i64();
+            }
+            match cc {
+                2 => builder.ltu_i64(),
+                3 => builder.geu_i64(),
+                6 => builder.leu_i64(),
+                7 => builder.gtu_i64(),
+                0xC => builder.lt_i64(),
+                0xD => {
+                    builder.lt_i64();
+                    not(builder);
+                },
+                0xE => {
+                    builder.gt_i64();
+                    not(builder);
+                },
+                _ => builder.gt_i64(),
+            }
+        },
+        // AND/OR/XOR/TEST: CF = OF = 0
+        (3, 2) => builder.const_i32(0),
+        (3, 3) => builder.const_i32(1),
+        (3, 6) => zero(builder),
+        (3, 7) => {
+            zero(builder);
+            not(builder);
+        },
+        (3, 0xC) => sign(builder),
+        (3, 0xD) => {
+            sign(builder);
+            not(builder);
+        },
+        (3, 0xE) => {
+            zero(builder);
+            sign(builder);
+            builder.or_i32();
+        },
+        (3, 0xF) => {
+            zero(builder);
+            sign(builder);
+            builder.or_i32();
+            not(builder);
+        },
+        // ADD: CF = res < op1 (sin signo)
+        (1, 2) | (1, 3) | (1, 6) | (1, 7) => {
+            builder.load_fixed_i64(res);
+            builder.load_fixed_i64(op1);
+            builder.ltu_i64();
+            if cc == 6 || cc == 7 {
+                zero(builder);
+                builder.or_i32();
+            }
+            if cc == 3 || cc == 7 {
+                not(builder);
+            }
+        },
+        _ => return false,
+    }
     true
 }
