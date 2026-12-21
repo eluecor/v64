@@ -27,6 +27,7 @@ ap.add_argument("--type", default=None, help="texto a escribir por el puerto ser
 ap.add_argument("--after", type=float, default=5, help="segundos a esperar tras el marcador")
 ap.add_argument("--profile", type=float, default=0, help="perfilar la CPU N segundos tras --profile-at")
 ap.add_argument("--profile-at", type=float, default=8)
+ap.add_argument("--browser-profile", default=None, help="carpeta de perfil de Chrome persistente (OPFS entre ejecuciones)")
 ap.add_argument("--ophist-late", action="store_true", help="con --ripsamp-on, activa tambien ophist")
 ap.add_argument("--ripsamp-on", default=None, help="activa el muestreo de RIP cuando aparece este texto en la serie")
 ap.add_argument("--eval", default=None, help="expresion JS a evaluar al final (se imprime)")
@@ -99,8 +100,14 @@ async ([wasm, bz, rd, cmdline, extra]) => {
 
 t0 = time.time()
 with sync_playwright() as p:
-    b = p.chromium.launch(executable_path="/usr/bin/google-chrome")
-    pg = b.new_page(viewport={"width": 900, "height": 600})
+    if a.browser_profile:
+        # perfil persistente: conserva OPFS (discos persistentes) entre ejecuciones
+        b = p.chromium.launch_persistent_context(a.browser_profile, executable_path="/usr/bin/google-chrome",
+                                                 viewport={"width": 900, "height": 600})
+        pg = b.new_page()
+    else:
+        b = p.chromium.launch(executable_path="/usr/bin/google-chrome")
+        pg = b.new_page(viewport={"width": 900, "height": 600})
     pg.on("crash", lambda *_: print("PAGE CRASH (renderer murio)", flush=True))
     logf = open(a.log_out, "w")
     def on_console(m):
