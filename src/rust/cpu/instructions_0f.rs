@@ -3611,7 +3611,10 @@ pub unsafe fn instr_0FA2() {
                 }
                 ecx |= 1 << 0;  // SSE3
                 ecx |= 1 << 1;  // PCLMULQDQ
-                ecx |= 1 << 3;  // MONITOR/MWAIT
+                // MONITOR/MWAIT no se anuncia: MWAIT no espera (es un NOP) y con ACPI Linux pasaba a
+                // `sti; mwait` en reposo; las interrupciones no entraban en esa ventana y el
+                // arranque se colgaba (IDE sin respuesta). Con HLT el reposo funciona y no hay que
+                // vigilar escrituras de otras CPU (TIF_POLLING).
                 ecx |= 1 << 9;  // SSSE3
                 ecx |= 1 << 12; // FMA
                 ecx |= 1 << 13; // CMPXCHG16B
@@ -3715,7 +3718,8 @@ pub unsafe fn instr_0FA2() {
                         | (1 << 3)    // PKU
                         // CET_SS no se anuncia: el kernel activaria shadow stacks.
                         | (1 << 8)    // GFNI
-                        | (1 << 16)   // LA57
+                        // LA57 no se anuncia: con paginacion de 5 niveles el espacio de usuario de
+                        // Ubuntu fallaba (montajes y servicios de systemd) y no aporta nada aqui.
                         | (1 << 22);  // RDPID
                     if (*cr.offset(4) & (1 << 22)) != 0 {
                         ecx |= 1 << 4; // OSPKE

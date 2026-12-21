@@ -386,6 +386,14 @@ pub unsafe fn jit64_note_target(rip: u64, is_user: bool) {
 
 /// Mapa de bits de paginas fisicas que pueden tener codigo (entry_points o pages): las
 /// escrituras a paginas sin el bit no buscan en los HashMap (era ~9% del tiempo).
+/// JIT clasico de 32 bits (modo real/protegido: firmware, cargadores de arranque, SO de 32 bits).
+/// Desactivado por defecto: con ACPI, SeaBIOS fallaba de forma intermitente (triple fallo al
+/// reubicar su codigo) solo con este JIT, y en un SO de 64 bits apenas se usa (arranque).
+/// Activarlo con la opcion `jit32: true`.
+pub static mut JIT32_ENABLED: bool = false;
+#[no_mangle]
+pub unsafe fn jit32_set_enabled(on: bool) { JIT32_ENABLED = on; }
+
 pub static mut JIT_CODE_BITS: [u64; 16384] = [0; 16384];
 #[inline(always)]
 pub fn jit_code_bit_set(page: Page) {
@@ -1572,6 +1580,13 @@ fn jit_analyze_and_generate(
     profiler::stat_increment_by(stat::COMPILE_PAGE, pages.len() as u64);
 
     cpu::tlb_set_has_code_multiple(&pages, true);
+    // Todas las paginas del modulo (tambien las que solo alcanza un bloque que cruza de pagina y
+    // no tienen puntos de entrada) deben estar en el mapa de bits: si no, una escritura durante
+    // la compilacion no marcaba CompilingWritten y quedaba registrado codigo obsoleto (fallaba
+    // de forma intermitente SeaBIOS con ACPI al reubicar su codigo).
+    for &p in pages.iter() {
+        jit_code_bit_set(p);
+    }
 
     dbg_assert!(ctx.compiling.is_none());
     ctx.compiling = Some((

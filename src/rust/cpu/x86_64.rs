@@ -293,9 +293,19 @@ impl Cpu64State {
 
 pub static mut CPU64: Cpu64State = Cpu64State::new();
 
-/// Checks if a 64-bit virtual address is canonical (48-bit sign-extended).
+/// Checks if a 64-bit virtual address is canonical: 48-bit sign-extended, or 57-bit when
+/// CR4.LA57 (5-level paging) is on. Linux enables LA57 when CPUID offers it and then writes
+/// 57-bit addresses to GS_BASE etc.; a 48-bit-only check made those WRMSRs fail.
 #[inline(always)]
-pub fn is_canonical_addr(addr: u64) -> bool { ((addr as i64) << 16 >> 16) as u64 == addr }
+pub fn is_canonical_addr(addr: u64) -> bool {
+    let la57 = unsafe { (*crate::cpu::global_pointers::cr.offset(4) & (1 << 12)) != 0 };
+    if la57 {
+        ((addr as i64) << 7 >> 7) as u64 == addr
+    }
+    else {
+        ((addr as i64) << 16 >> 16) as u64 == addr
+    }
+}
 
 /// 128-bit unsigned multiplication: returns (low64 = RAX, high64 = RDX).
 #[inline(always)]
@@ -12624,6 +12634,29 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                     }
                     Ok(true)
                 },
+                0xC1 if op_size_66 && !rex.w => {
+                    // XADD r/m16, r16 (Linux: `gs: xadd word [rip+x]` en switch_mm; el camino
+                    // heredado de 32 bits ignoraba la base de GS)
+                    let modrm = fetch_u8_rip()?;
+                    let reg = rex.extend_reg(((modrm >> 3) & 7) as u32);
+                    let src = CPU64.read_reg16(reg) as u64;
+                    if (modrm >> 6) == 3 {
+                        let rm = rex.extend_rm((modrm & 7) as u32);
+                        let dst = CPU64.read_reg16(rm) as u64;
+                        CPU64.lazy_flags.record(LazyFlagOp::Add, FlagOpSize::Size16, dst, src, (dst + src) & 0xFFFF);
+                        CPU64.write_reg16(rm, (dst + src) as u16);
+                        CPU64.write_reg16(reg, dst as u16);
+                    }
+                    else {
+                        let addr = resolve_modrm64_with_op(modrm, rex, addr_size_67, seg_override)?;
+                        let user = *cpl == 3;
+                        let dst = read_u16_vaddr_with_user(addr, user)? as u64;
+                        write_u16_vaddr_with_user(addr, (dst + src) as u16, user)?;
+                        CPU64.lazy_flags.record(LazyFlagOp::Add, FlagOpSize::Size16, dst, src, (dst + src) & 0xFFFF);
+                        CPU64.write_reg16(reg, dst as u16);
+                    }
+                    Ok(true)
+                },
                 0xC1 if !op_size_66 => {
                     // XADD r/m64/32, r64/32
                     let modrm = fetch_u8_rip()?;
@@ -14040,6 +14073,10 @@ pub static mut FALLBACK_OSIZE16: bool = false;
 /// via clasica (solo mapas 0F/0F38/0F3A sin VEX). El interprete clasico calcula direcciones de
 /// 32 bits; translate_address la usa para reconstruir la direccion completa.
 pub static mut FALLBACK_MEM_ADDR: Option<u64> = None;
+/// Direccion (32 bits) que calculara la via clasica para ese mismo operando: base de segmento
+/// clasica + 32 bits bajos de la direccion efectiva. translate_address mide el desplazamiento
+/// respecto a ella (accesos de varios bytes, lectura/escritura) y lo aplica a FALLBACK_MEM_ADDR.
+pub static mut FALLBACK_LEGACY_ADDR: u32 = 0;
 
 /// Decodifica (sin efectos salvo posibles fallos de pagina de la captura) la instruccion en RIP.
 /// Devuelve Err si la captura provoco un fallo (ya entregado): no hay que ejecutar la instruccion.
@@ -14068,7 +14105,7 @@ pub unsafe fn fallback_compute_mem_addr() -> OrPageFault<Option<u64>> {
         }
     };
     let mut result = None;
-    if b == 0x0F && seg.is_none() {
+    let (map, op, has_modrm) = if b == 0x0F {
         let op2 = fetch_u8_rip()?;
         let (map, op) = match op2 {
             0x38 => (2u8, fetch_u8_rip()?),
@@ -14077,13 +14114,29 @@ pub unsafe fn fallback_compute_mem_addr() -> OrPageFault<Option<u64>> {
         };
         // opcodes 0F sin ModRM
         let no_modrm = map == 1 && matches!(op, 0x05..=0x09 | 0x0B | 0x0E | 0x30..=0x37 | 0x77 | 0x80..=0x8F | 0xA0..=0xA2 | 0xA8..=0xAA | 0xC8..=0xCF);
-        if !no_modrm {
-            let modrm = fetch_u8_rip()?;
-            if (modrm >> 6) != 3 {
-                CUR_OPSIZE16 = op66;
-                set_cur_opcode(map, op);
-                result = Some(resolve_modrm64_with_op(modrm, rex, a67, None)?);
-            }
+        (map, op, !no_modrm)
+    }
+    else {
+        // opcodes de un byte con ModRM (los que puede acabar ejecutando la via clasica, p. ej.
+        // con prefijo 66 y segmento FS/GS o direccion relativa a RIP)
+        let m = matches!(b, 0x00..=0x03 | 0x08..=0x0B | 0x10..=0x13 | 0x18..=0x1B | 0x20..=0x23 | 0x28..=0x2B
+            | 0x30..=0x33 | 0x38..=0x3B | 0x63 | 0x69 | 0x6B | 0x80..=0x8E | 0xC0 | 0xC1 | 0xC6 | 0xC7
+            | 0xD0..=0xD3 | 0xD8..=0xDF | 0xF6 | 0xF7 | 0xFE);
+        (0u8, b, m)
+    };
+    if has_modrm {
+        let modrm = fetch_u8_rip()?;
+        if (modrm >> 6) != 3 && !(map == 0 && b == 0x8D) {
+            CUR_OPSIZE16 = op66;
+            set_cur_opcode(map, op);
+            let ea = resolve_modrm64_with_op(modrm, rex, a67, None)?;
+            let (full, legacy_base) = match seg {
+                Some(s) if s == crate::regs::FS => (ea.wrapping_add(CPU64.fs_base), *crate::cpu::global_pointers::segment_offsets.offset(s as isize) as u32),
+                Some(s) if s == crate::regs::GS => (ea.wrapping_add(CPU64.gs_base), *crate::cpu::global_pointers::segment_offsets.offset(s as isize) as u32),
+                _ => (ea, 0),
+            };
+            FALLBACK_LEGACY_ADDR = (ea as u32).wrapping_add(legacy_base);
+            result = Some(full);
         }
     }
     CPU64.rip = start;

@@ -194,6 +194,12 @@ export function V86(options)
 
 V86.prototype.continue_init = async function(emulator, options)
 {
+    // ACPI S5: el sistema operativo se ha apagado (p. ej. "Apagar" en Windows o `poweroff`)
+    this.bus.register("acpi-poweroff", function()
+    {
+        this.stop();
+    }, this);
+
     this.bus.register("emulator-stopped", function()
     {
         this.cpu_is_running = false;
@@ -232,6 +238,7 @@ V86.prototype.continue_init = async function(emulator, options)
 
     settings.acpi = options.acpi;
     settings.disable_jit = options.disable_jit;
+    settings.jit32 = options.jit32;
     settings.load_devices = true;
     settings.memory_size = options.memory_size || 64 * 1024 * 1024;
     settings.vga_memory_size = options.vga_memory_size || 8 * 1024 * 1024;

@@ -996,6 +996,21 @@ unsafe fn call_interrupt_vector_inner(
 
         if interrupt_nr << 3 | 7 > *idtr_size {
             dbg_log!("interrupt_nr={:x} idtr_size={:x}", interrupt_nr, *idtr_size);
+            #[cfg(feature = "x86_64")]
+            if interrupt_nr != 8 {
+                console_log!(
+                    "vector {:#x} sin IDT (soft={}) eip={:#x} prev_eip={:#x} cs={:#x}",
+                    interrupt_nr, is_software_int, *instruction_pointer, *previous_ip, *sreg.offset(CS as isize)
+                );
+                let mut bb = [0u8; 12];
+                for (k, x) in bb.iter_mut().enumerate() {
+                    *x = crate::cpu::memory::read8((*previous_ip as u32).wrapping_add(k as u32)) as u8;
+                }
+                console_log!(
+                    "  bytes={:02x?} eax={:#x} ecx={:#x} edx={:#x}",
+                    bb, read_reg32(EAX), read_reg32(ECX), read_reg32(EDX)
+                );
+            }
             if interrupt_nr == 8 || is_software_int == false && (interrupt_nr == 13 || interrupt_nr == 14) {
                 if interrupt_nr == 8 {
                     dbg_log!("Triple fault on #DF (idtr_size={:x}), resetting CPU", *idtr_size);
@@ -2270,7 +2285,7 @@ pub unsafe fn translate_address(
         if !is_instruction_fetch {
             if let Some(full) = crate::cpu::x86_64::FALLBACK_MEM_ADDR {
                 // la via clasica calculo los 32 bits bajos; reconstruir la direccion de 64 bits
-                let delta = (address as u32).wrapping_sub(full as u32) as i32 as i64;
+                let delta = (address as u32).wrapping_sub(crate::cpu::x86_64::FALLBACK_LEGACY_ADDR) as i32 as i64;
                 va = if delta.abs() < 4096 { full.wrapping_add(delta as u64) } else { (full & !0xFFFF_FFFF) | va };
             }
         }
@@ -3658,7 +3673,8 @@ pub unsafe fn cycle_internal() {
     let initial_eip = *instruction_pointer;
     let initial_state_flags = *state_flags;
 
-    match tlb_code[(initial_eip as u32 >> 12) as usize] {
+    let jit32_off = !crate::jit::JIT32_ENABLED || crate::jit::JIT64_DISABLE_MASK & (1 << 29) != 0;
+    match if jit32_off { None } else { tlb_code[(initial_eip as u32 >> 12) as usize] } {
         None => {},
         Some(c) => {
             let c = c.as_ref();
@@ -3786,13 +3802,13 @@ pub unsafe fn cycle_internal() {
         let initial_instruction_counter = *instruction_counter;
         jit_run_interpreted(phys_addr);
 
-        jit::jit_increase_hotness_and_maybe_compile(
+        if !jit32_off { jit::jit_increase_hotness_and_maybe_compile(
             initial_eip,
             phys_addr,
             get_seg_cs() as u32,
             initial_state_flags,
             *instruction_counter - initial_instruction_counter,
-        );
+        ); }
 
         profiler::stat_increment_by(
             stat::RUN_INTERPRETED_STEPS,
@@ -5687,6 +5703,10 @@ unsafe fn device_irq_changed() {
     }
     handle_irqs()
 }
+
+pub unsafe fn device_raise_irq_pub(i: u8) { device_raise_irq(i) }
+pub unsafe fn device_lower_irq_pub(i: u8) { device_lower_irq(i) }
+pub unsafe fn device_irq_changed_pub() { device_irq_changed() }
 
 #[no_mangle]
 unsafe fn device_raise_irq(i: u8) {

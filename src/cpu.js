@@ -1029,6 +1029,11 @@ CPU.prototype.init = function(settings, device_bus)
         this.set_jit_config(0, 1);
     }
 
+    if(settings.jit32 && this.wm.exports["jit32_set_enabled"])
+    {
+        this.wm.exports["jit32_set_enabled"](true);
+    }
+
     settings.cpuid_level && this.set_cpuid_level(settings.cpuid_level);
 
     this.acpi_enabled[0] = +settings.acpi;
@@ -1202,7 +1207,7 @@ CPU.prototype.init = function(settings, device_bus)
 
         if(this.acpi_enabled[0])
         {
-            this.devices.acpi = new ACPI(this);
+            this.devices.acpi = new ACPI(this, device_bus);
         }
 
         this.devices.rtc = new RTC(this);
@@ -2050,6 +2055,10 @@ CPU.prototype.run_hardware_timers = function(acpi_enabled, now)
     {
         acpi_time = this.devices.acpi.timer(now);
         apic_time = this.apic_timer(now);
+        if(this.wm.exports["hpet_timer"])
+        {
+            apic_time = Math.min(apic_time, this.wm.exports["hpet_timer"](now));
+        }
     }
 
     return Math.min(pit_time, rtc_time, acpi_time, apic_time);
@@ -2057,7 +2066,20 @@ CPU.prototype.run_hardware_timers = function(acpi_enabled, now)
 
 CPU.prototype.debug_init = function()
 {
-    if(!DEBUG) return;
+    if(!DEBUG)
+    {
+        // Salida de depuracion de SeaBIOS (bios/seabios-debug.bin) tambien sin DEBUG
+        if(this.io)
+        {
+            let line = "";
+            this.io.register_write(0x402, this, function(b)
+            {
+                if(b === 10) { console.log("[SeaBIOS] " + line); line = ""; }
+                else line += String.fromCharCode(b);
+            });
+        }
+        return;
+    }
 
     if(this.io)
     {

@@ -533,6 +533,25 @@ fn write32_internal(apic: &mut Apic, addr: u32, value: u32) {
 pub fn apic_timer(now: f64) -> f64 { timer(&mut get_apic(), now) }
 
 fn timer(apic: &mut Apic, now: f64) -> f64 {
+    // Modo TSC-deadline (LVT timer bits 18:17 = 2): interrupcion cuando el TSC alcanza
+    // IA32_TSC_DEADLINE. Linux y Windows lo usan si CPUID lo anuncia; antes nunca disparaba y,
+    // con ACPI (APIC activo), el sistema se quedaba sin reloj.
+    #[cfg(feature = "x86_64")]
+    if apic.lvt_timer & APIC_TIMER_MODE_MASK == _APIC_TIMER_MODE_TSC {
+        let deadline = unsafe { TSC_DEADLINE };
+        if deadline == 0 {
+            return 100.0;
+        }
+        let tsc = unsafe { crate::cpu::cpu::read_tsc() };
+        if tsc >= deadline {
+            unsafe { TSC_DEADLINE = 0; }
+            if apic.lvt_timer & IOAPIC_CONFIG_MASKED == 0 {
+                deliver(apic, (apic.lvt_timer & 0xFF) as u8, IOAPIC_DELIVERY_FIXED, false);
+            }
+            return 100.0;
+        }
+        return ((deadline - tsc) as f64 / crate::cpu::cpu::TSC_RATE).min(100.0);
+    }
     if apic.timer_initial_count == 0 || apic.timer_current_count == 0 {
         return 100.0;
     }
