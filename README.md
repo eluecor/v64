@@ -114,5 +114,11 @@ const emulator = new V86({
 
 ---
 
+## Windows 7 x64
+
+`v64.html` incluye un perfil **Windows 7 x64** (ACPI, IDE, 2 GB, CD primero) y discos
+persistentes en el almacenamiento privado del navegador (OPFS), que conservan la instalación
+entre sesiones. Los pasos están en [docs/windows7.md](docs/windows7.md).
+
 ## Licencia
 Distribuido bajo licencia **BSD-2-Clause** (ver [LICENSE](LICENSE)). Basado en el proyecto original [v86](https://github.com/copy/v86).
