@@ -92,9 +92,10 @@ disco (GB)» **antes** de pulsar el perfil. Windows 7 x64 pide al menos 20 GB.
 
 - **Deja la pestaña visible.** En segundo plano el navegador frena los temporizadores y todo va
   mucho más lento.
-- **No uses «Guardar estado» con el disco persistente.** El estado guardado no incluye el
-  disco: si restauras un estado antiguo sobre un disco que ya ha cambiado, Windows puede
-  corromper su sistema de archivos.
+- **Usa «Guardar instantánea», no «Guardar estado».** Con el disco persistente, «Guardar
+  estado» no incluye el disco: si restauras un estado antiguo sobre un disco que ya ha cambiado,
+  Windows puede corromper su sistema de archivos. «Guardar instantánea» sí guarda las dos cosas
+  juntas (apartado 5).
 - **Para apagar, usa Inicio → Apagar en Windows.** v64 detecta el apagado (ACPI) y se detiene
   solo; la barra de estado indica «Apagado por el sistema operativo (ACPI)». Cerrar la pestaña
   con Windows en marcha es como cortar la luz.
@@ -112,6 +113,39 @@ Con Windows ya instalado, basta con abrir v64.html, pulsar el perfil Windows 7 (
 - **Ratón y teclado:** haz clic en la pantalla para capturarlos. «Ctrl+Alt+Supr» tiene su
   propio botón en la barra.
 - **Red y sonido:** desactivados en el perfil.
+
+## 5. Instantáneas: continuar en segundos
+
+El arranque es lo más lento. Para no repetirlo:
+
+1. Con Windows en el escritorio, pulsa **«Guardar instantánea»**. Guarda la memoria, la CPU y el
+   punto exacto del disco.
+2. Otro día, abre v64.html, elige el mismo disco y pulsa **«Reanudar instantánea»**. La máquina
+   continúa donde estaba, **con el disco tal como estaba en ese momento**.
+
+Lo que escribas en el disco después de guardarla se descarta al reanudarla. Si quieres conservar
+esos cambios, guarda otra instantánea o arranca con «Iniciar». Solo hay una por disco, y necesita
+espacio para la memoria usada y para los cambios posteriores. «Borrar instantánea» lo libera.
+
+Probado con Ubuntu: 197 MB guardados en 1 s y reanudación en 11–12 s. Con Windows 7 no se ha
+podido medir.
+
+## 6. Aligerar Windows
+
+`tools/win7-ligero.cmd` desactiva lo que gasta CPU sin que lo veas: indexación de búsqueda,
+Superfetch, Aero y efectos visuales, desfragmentación programada, WinSAT, hibernación y
+salvapantallas. Cópialo dentro de Windows (por ejemplo, en una ISO), clic derecho → *Ejecutar
+como administrador* y reinicia. Para deshacerlo, ejecútalo con el argumento `deshacer`.
+
+No se ha probado en un Windows 7 real; **guarda una instantánea o exporta el disco antes**. En
+Ubuntu, el equivalente (`tools/xfce-ligero.sh`) redujo el arranque hasta el escritorio de 214 a
+165 s.
+
+## 7. Sin navegador (Node.js, sin permisos de administrador)
+
+`tools/v64-node.mjs` ejecuta el mismo núcleo con el disco en un fichero normal. De momento **solo
+muestra la consola serie, no la pantalla**, así que no sirve para usar Windows. Está pensado para
+Linux; ver el README.
 
 ## Dónde se guarda el disco
 

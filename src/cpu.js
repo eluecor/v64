@@ -389,7 +389,6 @@ CPU.prototype.wasm_patch = function()
     this.read8 = get_import("read8");
     this.read16 = get_import("read16");
     this.read32s = get_import("read32s");
-    this.write8 = get_import("write8");
     this.write16 = get_import("write16");
     this.write32 = get_import("write32");
     this.in_mapped_range = get_import("in_mapped_range");

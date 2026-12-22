@@ -83,7 +83,24 @@ cargo build --release --bin v64-native --features "native x86_64"
 
 ## Uso rápido
 
+### Sin navegador, con JIT y sin ser administrador (Node.js)
+
+Node.js 20 o posterior; en Windows y Linux basta con descomprimirlo en una carpeta del usuario.
+
+```bash
+node tools/v64-node.mjs --disk ubuntu.img --kernel vmlinuz --cmdline "console=ttyS0 root=/dev/sda rw"
+node tools/v64-node.mjs --disk ubuntu.img --kernel vmlinuz --cmdline "..." --state sesion.bin
+```
+
+Muestra la consola serie en el terminal y escribe en el fichero del disco. `Ctrl+A` `X` sale;
+`Ctrl+A` `S` guarda el estado en `--state`, y la siguiente ejecución continúa desde ahí. No
+arranques el disco por otro lado entre medias: el estado no guarda el contenido del disco. No hay
+pantalla gráfica ni red.
+
 ### En modo nativo (`v64-native`)
+
+> Solo intérprete (sin JIT) y necesita `root` en Linux: usa direcciones bajas de memoria que el
+> sistema reserva. Para una cuenta normal, usa Node.js (apartado anterior).
 ```bash
 # Arranque con SeaBIOS, 4 vCPUs, 512 MB RAM y disco
 ./build/release/v64-native --mem-mb 512 --cpus 4 --bios bios/seabios.bin --disk disco.img

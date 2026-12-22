@@ -343,7 +343,7 @@
     <h2>Configuración de máquina</h2>
 
     <button id="btn_preset_64" class="preset-btn" type="button">
-      Aplicar perfil moderno 64-bit (512 MB · 4 vCPUs · ACPI · NVMe + AHCI + xHCI + HDA)
+      Aplicar perfil moderno 64-bit (512 MB · 1 vCPU · ACPI · NVMe + AHCI + xHCI + HDA)
     </button>
     <button id="btn_preset_win7" class="preset-btn" type="button">
       Perfil Windows 7 x64 (2 GB · 1 vCPU · ACPI · IDE · disco persistente · CD primero)
@@ -494,7 +494,7 @@ $("opt_firmware").addEventListener("change", () => {
 $("btn_preset_64").addEventListener("click", () => {
   $("opt_ram").value = 512;
   $("opt_vram").value = 16;
-  $("opt_cpus").value = 4;
+  $("opt_cpus").value = 1;
   $("chk_acpi").checked = true;
   $("chk_nvme").checked = true;
   $("chk_ahci").checked = true;

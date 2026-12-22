@@ -77,6 +77,7 @@ pub struct WasmBuilder {
     idx_import_count: usize,      // for rewriting once finished
     idx_import_entries: usize,    // for searching the imports
 
+    uses_table: bool, // si algun cuerpo salta por la tabla de bloques
     import_table_size: usize, // the current import table size (to avoid reading 2 byte leb)
     import_count: u16,        // same as above
 
@@ -131,6 +132,7 @@ impl WasmBuilder {
             idx_import_count: 0,
             idx_import_entries: 0,
 
+            uses_table: false,
             import_table_size: 2,
             import_count: 0,
 
@@ -170,6 +172,7 @@ impl WasmBuilder {
     pub fn reset(&mut self) {
         self.output.drain(self.initial_static_size..);
         self.set_import_table_size(2);
+        self.uses_table = false;
         self.set_import_count(0);
         self.instruction_body.clear();
         self.free_locals_i32.clear();
@@ -245,7 +248,11 @@ impl WasmBuilder {
     pub fn finish_module(&mut self) -> usize {
         let n_func_imports = self.import_count as u32;
         self.write_memory_import();
-        self.write_table_import();
+        // Solo si hace falta: en V8 12 (Node 22) cada modulo que importa una tabla de 60000
+        // entradas retiene 1,4 MB
+        if self.uses_table {
+            self.write_table_import();
+        }
         let n = self.body_count;
 
         let mut sec = Vec::new();
@@ -613,6 +620,7 @@ impl WasmBuilder {
 
     /// return_call_indirect de una funcion (i32) -> (): en la pila, argumento e indice de tabla
     pub fn return_call_indirect_fn1(&mut self) {
+        self.uses_table = true;
         self.instruction_body.push(0x13);
         self.instruction_body.push(FunctionType::FN1.to_u8());
         self.instruction_body.push(0);
