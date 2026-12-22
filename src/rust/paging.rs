@@ -99,10 +99,65 @@ pub mod mmu64 {
     /// Current non-global TLB generation (1..=31) stored in `tag_and_perms` bits 7..11.
     pub static mut TLB64_NONGLOBAL_GEN: u64 = 1;
 
+    // --- TLB compacta del codigo generado (JTLB) ---------------------------------------------
+    // Copia de las traducciones de TLB64 para el contexto actual, con todo ya comprobado: una
+    // tabla por (escritura, usuario) y una sola comparacion de 64 bits en el codigo generado.
+    // La etiqueta es la pagina virtual | JTLB_CTX; cambiar JTLB_CTX invalida todo de golpe. Toda
+    // operacion que quite o cambie entradas de TLB64 (o cambie de CR3/PCID) la invalida.
+    pub const JTLB_SIZE: usize = 1024;
+    #[derive(Clone, Copy)]
+    #[repr(C, align(16))]
+    pub struct JtlbEntry {
+        pub tag: u64,
+        /// se suma a los 32 bits bajos de la direccion virtual y da el puntero en la memoria Wasm
+        pub addend: u32,
+        _pad: u32,
+    }
+    pub static mut JTLB: [[JtlbEntry; JTLB_SIZE]; 4] =
+        [[JtlbEntry { tag: 0, addend: 0, _pad: 0 }; JTLB_SIZE]; 4];
+    /// 1..=4095
+    pub static mut JTLB_CTX: u64 = 1;
+
+    pub unsafe fn jtlb_flush() {
+        JTLB_CTX += 1;
+        if JTLB_CTX > 0xFFF {
+            JTLB_CTX = 1;
+            for t in (*(&raw mut JTLB)).iter_mut() {
+                t.fill(JtlbEntry { tag: 0, addend: 0, _pad: 0 });
+            }
+        }
+    }
+
+    unsafe fn jtlb_flush_page(vaddr: u64) {
+        let i = (vaddr >> 12) as usize & (JTLB_SIZE - 1);
+        for t in (*(&raw mut JTLB)).iter_mut() {
+            t[i].tag = 0;
+        }
+    }
+
+    /// Si TLB64 tiene la traduccion con los permisos que exige el codigo generado, la copia a la
+    /// JTLB y devuelve el puntero en la memoria Wasm.
+    #[inline(always)]
+    pub unsafe fn jtlb_fill(vaddr: u64, write: bool, user: bool) -> Option<u32> {
+        let perms = TLB64_VALID
+            | TLB64_NOT_MMIO
+            | if user { TLB64_USER_OK } else { 0 }
+            | if write { TLB64_WRITE_OK | TLB64_NOT_CODE } else { 0 };
+        let phys = tlb64_lookup(vaddr, perms)?;
+        let host = (memory::mem8 as u32).wrapping_add(phys);
+        JTLB[write as usize | (user as usize) << 1][(vaddr >> 12) as usize & (JTLB_SIZE - 1)] = JtlbEntry {
+            tag: (vaddr & !0xFFF) | JTLB_CTX,
+            addend: host.wrapping_sub(vaddr as u32),
+            _pad: 0,
+        };
+        Some(host)
+    }
+
     /// Switches `CR3` with optional PCID (`CR4.PCIDE`).
     /// When `pcide` is true and bit 63 (`NO_FLUSH`) is set, existing TLB entries
     /// for other PCIDs are preserved without flushing.
     pub unsafe fn tlb64_set_cr3(new_cr3: u64, pcide: bool) {
+        jtlb_flush();
         crate::cpu::x86_64::invalidate_rip_cache_keep_dc();
         if pcide {
             let new_pcid = (new_cr3 & 0xFFF) as u16;
@@ -123,6 +178,7 @@ pub mod mmu64 {
     }
 
     pub unsafe fn tlb64_clear_pcid(pcid: u16) {
+        jtlb_flush();
         crate::cpu::x86_64::invalidate_rip_cache();
         let pcid_u32 = (pcid & 0xFFF) as u32;
         for entry in TLB64.iter_mut() {
@@ -179,6 +235,7 @@ pub mod mmu64 {
     }
 
     pub unsafe fn tlb64_invlpg(vaddr: u64) {
+        jtlb_flush_page(vaddr);
         crate::cpu::x86_64::JIT64_SLOWWHY[7] += 1;
         crate::cpu::x86_64::invalidate_rip_cache();
         let idx = tlb64_index(vaddr);
@@ -188,6 +245,7 @@ pub mod mmu64 {
     }
 
     pub unsafe fn tlb64_clear_non_global() {
+        jtlb_flush();
         crate::cpu::x86_64::invalidate_rip_cache();
         if TLB64_NONGLOBAL_GEN < 31 {
             TLB64_NONGLOBAL_GEN += 1;
@@ -204,6 +262,7 @@ pub mod mmu64 {
     /// Invalida las entradas TLB64 que apuntan a la pagina fisica `phys` (la pagina pasa a
     /// contener codigo compilado y hay que recalcular NOT_CODE).
     pub unsafe fn tlb64_drop_phys_page(phys: u32) {
+        jtlb_flush();
         crate::cpu::x86_64::invalidate_rip_cache();
         let target = phys & !0xFFF;
         for entry in TLB64.iter_mut() {
@@ -214,6 +273,7 @@ pub mod mmu64 {
     }
 
     pub unsafe fn tlb64_clear_all() {
+        jtlb_flush();
         crate::cpu::x86_64::JIT64_SLOWWHY[6] += 1;
         crate::cpu::x86_64::invalidate_rip_cache();
         TLB64_NONGLOBAL_GEN = 1;

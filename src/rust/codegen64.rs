@@ -169,35 +169,19 @@ unsafe fn gen_vec_ptr(
     write: bool,
     cpl3: bool,
 ) -> crate::wasmgen::wasm_builder::WasmLocal {
-    let mut required_perms = TLB64_VALID | TLB64_NOT_MMIO | if cpl3 { TLB64_USER_OK } else { 0 };
-    if write {
-        required_perms |= TLB64_WRITE_OK | TLB64_NOT_CODE;
-    }
-    let tlb_base = (&TLB64[0] as *const _) as u32;
-    emit_tlb64_index(builder, vaddr_local);
-    builder.const_i32(4);
-    builder.shl_i32();
-    let entry_ptr_local = builder.set_new_local();
-    emit_tlb64_fast_check_sz(builder, &entry_ptr_local, vaddr_local, tlb_base, required_perms, size);
+    let entry = emit_jtlb_check(builder, vaddr_local, size, write, cpl3);
     builder.if_i32();
-    builder.get_local(&entry_ptr_local);
-    builder.load_aligned_i32(tlb_base + 12);
-    builder.get_local_i64(vaddr_local);
-    builder.wrap_i64_to_i32();
-    builder.const_i32(0xFFF);
-    builder.and_i32();
-    builder.add_i32();
+    emit_jtlb_ptr(builder, &entry, vaddr_local, write, cpl3);
     builder.else_();
     builder.get_local_i64(vaddr_local);
     builder.const_i32((size as i32) | if write { 0x100 } else { 0 } | if cpl3 { 0x200 } else { 0 });
     builder.call_fn2_i64_i32_ret("jit64_vec_ptr_slow");
-    builder.block_end();
-    builder.free_local(entry_ptr_local);
-    let ptr = builder.tee_new_local();
+    // reutilizar el local de la entrada para el puntero del camino lento
+    builder.tee_local(&entry);
     builder.eqz_i32();
     builder.if_void();
     if !CUR_REGS.is_null() {
-        (*CUR_REGS).emit_store_all(builder);
+        (*CUR_REGS).emit_store_dirty(builder);
     }
     builder.const_i32((&CPU64.rip as *const u64) as i32);
     emit_rip(builder, CUR_INSTR_RIP);
@@ -207,7 +191,10 @@ unsafe fn gen_vec_ptr(
     builder.store_aligned_i32(0);
     builder.return_();
     builder.block_end();
-    ptr
+    builder.get_local(&entry);
+    builder.block_end();
+    builder.free_local(entry);
+    builder.set_new_local()
 }
 
 /// Direccion de la mitad baja (XMM) o alta (YMM[255:128]) de un registro vectorial.
@@ -638,7 +625,7 @@ unsafe fn emit_fault_exit(builder: &mut WasmBuilder) {
     builder.load_fixed_i32(fault_addr);
     builder.if_void();
     if !CUR_REGS.is_null() {
-        (*CUR_REGS).emit_store_all(builder);
+        (*CUR_REGS).emit_store_dirty(builder);
     }
     builder.const_i32((&CPU64.rip as *const u64) as i32);
     emit_rip(builder, CUR_INSTR_RIP);
@@ -716,6 +703,7 @@ impl LazyRegLocals64 {
     /// Guarda en memoria los registros modificados sin cambiar el estado de la cache (para
     /// salidas laterales y saltos atras: el camino que sigue conserva sus locales).
     pub unsafe fn emit_store_dirty(&self, builder: &mut WasmBuilder) {
+        emit_pending_flags(builder);
         for i in 0..16 {
             if self.dirty[i] {
                 if let Some(ref local) = self.locals[i] {
@@ -728,6 +716,7 @@ impl LazyRegLocals64 {
     }
 
     pub unsafe fn flush_and_free(&mut self, builder: &mut WasmBuilder) {
+        flush_pending_flags(builder);
         for i in 0..16 {
             if let Some(local) = self.locals[i].take() {
                 if self.dirty[i] {
@@ -821,189 +810,110 @@ pub fn gen_getof_sub_64(
     builder.wrap_i64_to_i32();
 }
 
-/// Emits the inline `TLB64` hash index calculation onto the Wasm stack (`i32`):
-/// `((vaddr >> 12) ^ (vaddr >> 29)) & TLB64_MASK`.
-fn emit_tlb64_index(builder: &mut WasmBuilder, vaddr_local: &WasmLocalI64) {
-    builder.get_local_i64(vaddr_local);
-    builder.const_i64(12);
-    builder.shr_u_i64();
-    builder.get_local_i64(vaddr_local);
-    builder.const_i64(29);
-    builder.shr_u_i64();
-    builder.xor_i64();
-    builder.wrap_i64_to_i32();
-    builder.const_i32(TLB64_MASK as i32);
-    builder.and_i32();
+/// Direccion de la tabla JTLB que corresponde al acceso.
+unsafe fn jtlb_base(write: bool, cpl3: bool) -> u32 {
+    use crate::paging::mmu64::JTLB;
+    (&raw const JTLB[write as usize | (cpl3 as usize) << 1]) as u32
 }
 
-/// Emits inline `TLB64` tag, permission, generation/global, and 4KB page-boundary check (`i32` 0/1).
-unsafe fn emit_tlb64_fast_check(
+/// Deja en la pila (i32) si la JTLB contiene la pagina de `vaddr` para este acceso y devuelve el
+/// local con el desplazamiento de la entrada. Se compara la pagina del ULTIMO byte con la
+/// etiqueta de la entrada del primero: un acceso que cruza de pagina falla la comparacion.
+unsafe fn emit_jtlb_check(
     builder: &mut WasmBuilder,
-    entry_ptr_local: &crate::wasmgen::wasm_builder::WasmLocal,
     vaddr_local: &WasmLocalI64,
-    tlb_base: u32,
-    required_perms: u64,
-) {
-    emit_tlb64_fast_check_sz(builder, entry_ptr_local, vaddr_local, tlb_base, required_perms, 8)
-}
-
-unsafe fn emit_tlb64_fast_check_sz(
-    builder: &mut WasmBuilder,
-    entry_ptr_local: &crate::wasmgen::wasm_builder::WasmLocal,
-    vaddr_local: &WasmLocalI64,
-    tlb_base: u32,
-    required_perms: u64,
     size: u32,
-) {
-    let gen_addr = (&TLB64_NONGLOBAL_GEN as *const u64) as u32;
-    if crate::jit::JIT64_VERIFY && required_perms & TLB64_WRITE_OK != 0 {
+    write: bool,
+    cpl3: bool,
+) -> crate::wasmgen::wasm_builder::WasmLocal {
+    use crate::paging::mmu64::{JTLB_CTX, JTLB_SIZE};
+    // indice = pagina & (JTLB_SIZE - 1), en bytes (entradas de 16)
+    builder.get_local_i64(vaddr_local);
+    builder.wrap_i64_to_i32();
+    builder.const_i32(8);
+    builder.shr_u_i32();
+    builder.const_i32(((JTLB_SIZE - 1) << 4) as i32);
+    builder.and_i32();
+    let entry = builder.set_new_local();
+    if crate::jit::JIT64_VERIFY && write {
         // verificacion: todas las escrituras por la via lenta (para registrarlas)
         builder.const_i32(0);
-        return;
+        return entry;
     }
-
-    // Load entry.tag_and_perms
-    builder.get_local(entry_ptr_local);
-    builder.load_aligned_i64(tlb_base);
-    let tag_local = builder.tee_new_local_i64();
-
-    // Base match: (tag & (!0xFFF | required_perms)) == (vaddr & !0xFFF) | required_perms
-    builder.const_i64((!0xFFF_u64 | required_perms) as i64);
-    builder.and_i64();
+    builder.get_local(&entry);
+    builder.load_aligned_i64(jtlb_base(write, cpl3));
     builder.get_local_i64(vaddr_local);
+    if size > 1 {
+        builder.const_i64(size as i64 - 1);
+        builder.add_i64();
+    }
     builder.const_i64(!0xFFF_i64);
     builder.and_i64();
-    builder.const_i64(required_perms as i64);
+    builder.load_fixed_i64((&raw const JTLB_CTX) as u32);
     builder.or_i64();
     builder.eq_i64();
-
-    // Generation or global check: (tag & TLB64_GLOBAL) != 0 || ((tag & TLB64_GEN_MASK) >> TLB64_GEN_SHIFT) == TLB64_NONGLOBAL_GEN
-    builder.get_local_i64(&tag_local);
-    builder.const_i64(TLB64_GLOBAL as i64);
-    builder.and_i64();
-    builder.const_i64(0);
-    builder.ne_i64();
-
-    builder.get_local_i64(&tag_local);
-    builder.const_i64(TLB64_GEN_MASK as i64);
-    builder.and_i64();
-    builder.const_i64(TLB64_GEN_SHIFT as i64);
-    builder.shr_u_i64();
-    builder.load_fixed_i64(gen_addr);
-    builder.eq_i64();
-    // Entradas no globales: el PCID de la entrada (bits 0..11 de phys_page_addr) debe ser
-    // el actual. Sin esto, con CR4.PCIDE y escrituras de CR3 sin vaciado (bit 63), el codigo
-    // generado usaba traducciones de otro proceso y escribia en paginas fisicas ajenas.
-    builder.get_local(entry_ptr_local);
-    builder.load_aligned_i32(tlb_base + 8);
-    builder.const_i32(0xFFF);
-    builder.and_i32();
-    builder.load_fixed_i32((&crate::paging::mmu64::TLB64_PCID32 as *const u32) as u32);
-    builder.eq_i32();
-    builder.and_i32();
-    builder.or_i32();
-    builder.and_i32();
-
-    // Page-boundary check: (vaddr & 0xFFF) <= 4096 - 8
-    builder.get_local_i64(vaddr_local);
-    builder.wrap_i64_to_i32();
-    builder.const_i32(0xFFF);
-    builder.and_i32();
-    builder.const_i32((0x1000 - size) as i32);
-    builder.leu_i32();
-    builder.and_i32();
-
-    builder.free_local_i64(tag_local);
+    entry
 }
 
-/// Emits an inline 64-bit memory read via `TLB64` fast-path with slow-path trampoline fallback.
-/// Leaves the loaded `i64` on the Wasm stack.
+/// Deja en la pila (i32) el puntero en la memoria Wasm (tras una comprobacion con exito).
+unsafe fn emit_jtlb_ptr(
+    builder: &mut WasmBuilder,
+    entry: &crate::wasmgen::wasm_builder::WasmLocal,
+    vaddr_local: &WasmLocalI64,
+    write: bool,
+    cpl3: bool,
+) {
+    builder.get_local(entry);
+    builder.load_aligned_i32(jtlb_base(write, cpl3) + 8);
+    builder.get_local_i64(vaddr_local);
+    builder.wrap_i64_to_i32();
+    builder.add_i32();
+}
+
+/// Lectura de 64 bits de memoria invitada; deja el valor (i64) en la pila.
 pub unsafe fn gen_safe_read64_tlb(
     builder: &mut WasmBuilder,
     vaddr_local: &WasmLocalI64,
     cpl3: bool,
 ) {
-    let required_perms = TLB64_VALID | TLB64_NOT_MMIO | if cpl3 { TLB64_USER_OK } else { 0 };
-    let tlb_base = (&TLB64[0] as *const _) as u32;
-
-    emit_tlb64_index(builder, vaddr_local);
-    builder.const_i32(4); // * 16 bytes per TlbEntry64
-    builder.shl_i32();
-    let entry_ptr_local = builder.set_new_local();
-
-    emit_tlb64_fast_check(builder, &entry_ptr_local, vaddr_local, tlb_base, required_perms);
-
+    let entry = emit_jtlb_check(builder, vaddr_local, 8, false, cpl3);
     builder.if_i64();
-    // Fast-path: load mem8_page_addr (offset 12 in TlbEntry64) + (vaddr & 0xFFF)
-    builder.get_local(&entry_ptr_local);
-    builder.load_aligned_i32(tlb_base + 12);
-    builder.get_local_i64(vaddr_local);
-    builder.wrap_i64_to_i32();
-    builder.const_i32(0xFFF);
-    builder.and_i32();
-    builder.add_i32();
+    emit_jtlb_ptr(builder, &entry, vaddr_local, false, cpl3);
     builder.load_unaligned_i64(0);
     builder.else_();
-    // Slow-path trampoline
     builder.get_local_i64(vaddr_local);
-    builder.const_i32(if cpl3 { 1 } else { 0 });
+    builder.const_i32(cpl3 as i32);
     builder.call_fn2_i64_i32_ret_i64("safe_read64_tlb_slow_jit");
+    let v = builder.set_new_local_i64();
+    emit_fault_exit(builder);
+    builder.get_local_i64(&v);
+    builder.free_local_i64(v);
     builder.block_end();
-    {
-        // el valor leido queda en la pila: guardarlo, comprobar fallo y volver a ponerlo
-        let v = builder.set_new_local_i64();
-        emit_fault_exit(builder);
-        builder.get_local_i64(&v);
-        builder.free_local_i64(v);
-    }
-
-    builder.free_local(entry_ptr_local);
+    builder.free_local(entry);
 }
 
-/// Emits an inline 64-bit memory write via `TLB64` fast-path with slow-path trampoline fallback.
+/// Escritura de 64 bits en memoria invitada.
 pub unsafe fn gen_safe_write64_tlb(
     builder: &mut WasmBuilder,
     vaddr_local: &WasmLocalI64,
     value_local: &WasmLocalI64,
     cpl3: bool,
 ) {
-    let required_perms =
-        TLB64_VALID | TLB64_WRITE_OK | TLB64_NOT_MMIO | TLB64_NOT_CODE | if cpl3 {
-            TLB64_USER_OK
-        }
-        else {
-            0
-        };
-    let tlb_base = (&TLB64[0] as *const _) as u32;
-
-    emit_tlb64_index(builder, vaddr_local);
-    builder.const_i32(4);
-    builder.shl_i32();
-    let entry_ptr_local = builder.set_new_local();
-
-    emit_tlb64_fast_check(builder, &entry_ptr_local, vaddr_local, tlb_base, required_perms);
-
+    let entry = emit_jtlb_check(builder, vaddr_local, 8, true, cpl3);
     builder.if_void();
-    builder.get_local(&entry_ptr_local);
-    builder.load_aligned_i32(tlb_base + 12);
-    builder.get_local_i64(vaddr_local);
-    builder.wrap_i64_to_i32();
-    builder.const_i32(0xFFF);
-    builder.and_i32();
-    builder.add_i32();
+    emit_jtlb_ptr(builder, &entry, vaddr_local, true, cpl3);
     builder.get_local_i64(value_local);
     builder.store_unaligned_i64(0);
     builder.else_();
-    builder.const_i32(if cpl3 { 1 } else { 0 });
+    builder.const_i32(cpl3 as i32);
     builder.get_local_i64(vaddr_local);
     builder.get_local_i64(value_local);
     builder.const_i32(0);
     builder.call_fn4_i32_i64_i64_i32_ret("safe_write64_tlb_slow_jit");
     builder.drop_();
-    builder.block_end();
     emit_fault_exit(builder);
-
-    builder.free_local(entry_ptr_local);
+    builder.block_end();
+    builder.free_local(entry);
 }
 
 unsafe fn gen_mem64_ea(
@@ -1170,6 +1080,9 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
     BLOCK_RIP0 = rip;
     LAST_FLAGS = None;
     PREV_FLAGS = None;
+    PENDING_FLAGS = None;
+    PENDING_LOCALS = None;
+    DEFER_FLAGS = false;
     builder.load_fixed_i64((&CPU64.rip as *const u64) as u32);
     RIP_BASE = Some(builder.set_new_local_i64());
     builder.const_i32(JIT64_LOOP_ITERS);
@@ -1179,6 +1092,14 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
     LOOP_LABEL = Some(builder.loop_void());
     let chain = crate::jit::JIT64_DISABLE_MASK & (1 << 28) == 0;
 
+    // Seguir por dentro de la pagina: saltos directos en cualquier sentido, llamadas y sus
+    // retornos. `visited` marca los inicios de instruccion ya compilados en este bloque (volver a
+    // uno es un bucle: lo atiende su propio bloque) y `calls` las llamadas abiertas (RIP y
+    // desplazamiento de retorno).
+    let follow = chain && crate::jit::JIT64_DISABLE_MASK & (1 << 20) == 0;
+    let mut visited = [0u64; 64];
+    let mut calls: Vec<(u64, u32)> = Vec::new();
+
     let mut n_interp = 0u32;
     LAST_BLOCK_EXIT = 8;
     'outer: while count + n_interp < 160 && page_off < 0xFF0 {
@@ -1186,7 +1107,12 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
         let count_before = count;
         let mut normal = false;
         let insn_start = page_off;
+        visited[(insn_start >> 6) as usize] |= 1 << (insn_start & 63);
         // flags conocidos: los de la instruccion anterior; esta los fija o los deja en None
+        #[allow(static_mut_refs)]
+        if let Some(f) = &PENDING_FLAGS {
+            LAST_FLAGS = Some((f.kind, f.size));
+        }
         PREV_FLAGS = LAST_FLAGS;
         LAST_FLAGS = None;
         #[allow(unreachable_code)]
@@ -1271,7 +1197,13 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 if off >= 0x1000 {
                     break;
                 }
-                (0x0F00u16 | memory::read8(page_base | off) as u16, off + 1)
+                let o2 = memory::read8(page_base | off) as u16;
+                if o2 == 0x38 && off + 1 < 0x1000 {
+                    (0x3800u16 | memory::read8(page_base | (off + 1)) as u16, off + 2)
+                }
+                else {
+                    (0x0F00u16 | o2, off + 1)
+                }
             }
             else {
                 (op as u16, off)
@@ -1285,9 +1217,21 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 cur_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
                 page_off = off;
                 count += 1;
+                if matches!(plan.kind, GKind::CallInd | GKind::JmpInd) {
+                    // RIP ya escrito: fin del bloque
+                    rip_already_written = true;
+                    break;
+                }
                 normal = true;
                 break;
             }
+        }
+        // El resto de emisores lee o escribe los flags en memoria, salvo estos, que no los tocan
+        // (saltos condicionales incluidos: emit_cc los toma de los locales)
+        let keeps_flags = matches!(op, 0x50..=0x5F | 0x70..=0x7F | 0xB8..=0xBF | 0xC3 | 0xE8 | 0xE9 | 0xEB)
+            || op == 0x0F && off < 0x1000 && matches!(memory::read8(page_base | off), 0x80..=0x8F);
+        if !keeps_flags {
+            flush_pending_flags(builder);
         }
         // SSE2 heredado: desplazamientos por inmediato 66 0F 71/72/73 (registro)
         if has_66 && !has_f2 && !has_f3 && !has_lock && seg == 0 && op == 0x0F
@@ -2150,6 +2094,28 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 builder.add_i64();
                 regs.set_i64(builder, 4);
                 let rip_addr = (&CPU64.rip as *const u64) as u32;
+                if let Some((ret_rip, ret_off)) = calls.pop().filter(|_| count + n_interp + 1 < 160) {
+                    // retorno de una llamada seguida dentro del bloque: si la direccion leida de
+                    // la pila es la esperada, continuar tras la llamada; si no, salir hacia ella
+                    builder.get_local_i64(&target_loc);
+                    emit_rip(builder, ret_rip);
+                    builder.ne_i64();
+                    builder.if_void();
+                    regs.emit_store_dirty(builder);
+                    builder.const_i32(rip_addr as i32);
+                    builder.get_local_i64(&target_loc);
+                    builder.store_aligned_i64(0);
+                    emit_ic_add(builder, count + 1);
+                    emit_chain_exit(builder);
+                    builder.block_end();
+                    builder.free_local_i64(target_loc);
+                    count += 1;
+                    cur_rip = ret_rip;
+                    page_off = ret_off;
+                    LAST_FLAGS = PREV_FLAGS;
+                    normal = true;
+                    break;
+                }
                 builder.const_i32(rip_addr as i32);
                 builder.get_local_i64(&target_loc);
                 builder.store_aligned_i64(0);
@@ -2180,6 +2146,19 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 builder.free_local_i64(ret_loc);
                 cur_rip = next_rip.wrapping_add(disp as u64);
                 count += 1;
+                let tgt_off = off as i64 + disp;
+                if follow
+                    && (0..0xFF0).contains(&tgt_off)
+                    && visited[(tgt_off >> 6) as usize] & 1 << (tgt_off & 63) == 0
+                    && calls.len() < 4
+                    && count + n_interp < 120
+                {
+                    // funcion en la misma pagina: seguir compilando dentro de ella
+                    calls.push((next_rip, off));
+                    page_off = tgt_off as u32;
+                    LAST_FLAGS = PREV_FLAGS;
+                    normal = true;
+                }
                 break;
             },
             0x70..=0x7F => {
@@ -2780,8 +2759,13 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                     LAST_BLOCK_EXIT = 10;
                     break 'outer;
                 }
-                if chain && disp > 0 && tgt_off < 0xFF0 && count + n_interp + 1 < 160 {
-                    // salto hacia delante en la misma pagina: seguir compilando en el destino
+                if chain
+                    && (disp > 0 || follow && tgt_off >= 0
+                        && visited[(tgt_off >> 6) as usize & 63] & 1 << (tgt_off & 63) == 0)
+                    && tgt_off < 0xFF0
+                    && count + n_interp + 1 < 160
+                {
+                    // destino en la misma pagina: seguir compilando alli
                     count += 1;
                     cur_rip = target;
                     page_off = tgt_off as u32;
@@ -2812,8 +2796,13 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                     LAST_BLOCK_EXIT = 10;
                     break 'outer;
                 }
-                if chain && disp > 0 && tgt_off < 0xFF0 && count + n_interp + 1 < 160 {
-                    // salto hacia delante en la misma pagina: seguir compilando en el destino
+                if chain
+                    && (disp > 0 || follow && tgt_off >= 0
+                        && visited[(tgt_off >> 6) as usize & 63] & 1 << (tgt_off & 63) == 0)
+                    && tgt_off < 0xFF0
+                    && count + n_interp + 1 < 160
+                {
+                    // destino en la misma pagina: seguir compilando alli
                     count += 1;
                     cur_rip = target;
                     page_off = tgt_off as u32;
@@ -2915,13 +2904,25 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
     builder.add_i32();
     builder.store_aligned_i32(0);
 
-    builder.return_();
+    // 7: instruccion interpretada que corta el bloque (syscall, iret, sti, hlt...): puede cambiar
+    // de modo o de nivel de privilegio, asi que la siguiente la decide el bucle principal
+    if LAST_BLOCK_EXIT == 7 {
+        builder.return_();
+    }
+    else {
+        emit_chain_exit(builder);
+    }
     #[allow(static_mut_refs)]
     if let Some(l) = RIP_BASE.take() {
         builder.free_local_i64(l);
     }
     #[allow(static_mut_refs)]
     {
+        if let Some(ls) = PENDING_LOCALS.take() {
+            for l in ls {
+                builder.free_local_i64(l);
+            }
+        }
         if let Some(l) = LOOP_BUDGET.take() {
             builder.free_local(l);
         }
@@ -2966,6 +2967,12 @@ enum GKind {
     Shxd(bool, Option<u8>), // SHLD(false)/SHRD(true), 32/64 bits
     Pushf,
     Push, // 6A/68 (p.imm) y FF /6 (r/m)
+    CallInd, // FF /2: termina el bloque (RIP escrito)
+    JmpInd,  // FF /4: termina el bloque (RIP escrito)
+    MovXmm(bool), // 66 0F 6E (false: xmm <- r/m) y 66 0F 7E (true: r/m <- xmm)
+    MovHalf(u8),  // 0F 12/13/16/17 y 66 0F D6 (mitades de 64 bits de un xmm)
+    Movbe(bool),  // 0F 38 F0 (false: carga) y F1 (true: escritura)
+    Bswap,
 }
 
 struct GPlan {
@@ -3279,6 +3286,54 @@ unsafe fn g_plan(
             p.rm_is_dst = false;
             with_modrm(&mut p);
         },
+        0xFF if matches!((rd(at) >> 3) & 7, 2 | 4) => {
+            if osize16 || crate::jit::JIT64_DISABLE_MASK & (1 << 21) != 0 {
+                return None;
+            }
+            p.kind = if (rd(at) >> 3) & 7 == 2 { GKind::CallInd } else { GKind::JmpInd };
+            p.size = 64;
+            p.rm_is_dst = false;
+            with_modrm(&mut p);
+        },
+        0x0F6E | 0x0F7E if osize16 => {
+            if crate::jit::JIT64_DISABLE_MASK & (1 << 21) != 0 {
+                return None;
+            }
+            p.kind = GKind::MovXmm(op == 0x0F7E);
+            p.size = if rex.w { 64 } else { 32 };
+            p.rm_is_dst = op == 0x0F7E;
+            with_modrm(&mut p);
+        },
+        0x0F12 | 0x0F13 | 0x0F16 | 0x0F17 | 0x0FD6 => {
+            let reg_form = rd(at) >> 6 == 3;
+            if crate::jit::JIT64_DISABLE_MASK & (1 << 21) != 0
+                || (op == 0x0FD6) && !osize16
+                || op != 0x0FD6 && reg_form && (osize16 || op & 1 != 0)
+            {
+                return None;
+            }
+            p.kind = GKind::MovHalf(op as u8);
+            p.size = 64;
+            p.rm_is_dst = matches!(op, 0x0F13 | 0x0F17 | 0x0FD6);
+            with_modrm(&mut p);
+        },
+        // 0F 38 F0/F1: el llamador pasa 0x38F0/0x38F1
+        0x38F0 | 0x38F1 => {
+            if rd(at) >> 6 == 3 || crate::jit::JIT64_DISABLE_MASK & (1 << 21) != 0 {
+                return None;
+            }
+            p.kind = GKind::Movbe(op == 0x38F1);
+            p.rm_is_dst = op == 0x38F1;
+            with_modrm(&mut p);
+        },
+        0x0FC8..=0x0FCF => {
+            if osize16 || crate::jit::JIT64_DISABLE_MASK & (1 << 21) != 0 {
+                return None;
+            }
+            p.kind = GKind::Bswap;
+            p.acc_form = true;
+            p.reg = rex.extend_rm((op & 7) as u32);
+        },
         0x9C => {
             if osize16 {
                 return None;
@@ -3441,6 +3496,34 @@ unsafe fn g_lazy(
     op2_const: u64,
     res: &WasmLocalI64,
 ) {
+    LAST_FLAGS = Some((kind, size));
+    if DEFER_FLAGS {
+        #[allow(static_mut_refs)]
+        if PENDING_LOCALS.is_none() {
+            let mut new = || {
+                builder.const_i64(0);
+                builder.set_new_local_i64()
+            };
+            PENDING_LOCALS = Some([new(), new(), new()]);
+        }
+        #[allow(static_mut_refs)]
+        let l = PENDING_LOCALS.as_ref().unwrap();
+        builder.get_local_i64(op1);
+        builder.set_local_i64(&l[0]);
+        if let Some(o) = op2 {
+            builder.get_local_i64(o);
+            builder.set_local_i64(&l[1]);
+        }
+        builder.get_local_i64(res);
+        builder.set_local_i64(&l[2]);
+        PENDING_FLAGS = Some(PendingFlags {
+            kind,
+            size,
+            op2_const: if op2.is_some() { None } else { Some(op2_const) },
+        });
+        return;
+    }
+    dbg_assert!(PENDING_FLAGS.is_none());
     builder.const_i32((&CPU64.lazy_flags.op1 as *const u64) as i32);
     builder.get_local_i64(op1);
     builder.store_aligned_i64(0);
@@ -3459,7 +3542,6 @@ unsafe fn g_lazy(
     builder.const_i32((&CPU64.lazy_flags.op_size as *const u32) as i32);
     builder.const_i32(size as i32);
     builder.store_aligned_i32(0);
-    LAST_FLAGS = Some((kind, size));
 }
 
 /// Direccion efectiva con en cuenta el inmediato para RIP-relativo.
@@ -3534,9 +3616,26 @@ unsafe fn g_emit(
             GKind::Alu(k) => k != 7,
             GKind::Mov | GKind::IncDec(_) | GKind::Shift(..) | GKind::Rot(..) | GKind::Shxd(..) => true,
             GKind::Xadd | GKind::Cmpxchg | GKind::Setcc(_) => true,
+            GKind::MovXmm(st) | GKind::Movbe(st) => st,
+            GKind::MovHalf(op) => matches!(op, 0x13 | 0x17 | 0xD6),
             GKind::Bt(sub, _) => sub != 4,
             _ => false,
         };
+    let neutral = matches!(
+        p.kind,
+        GKind::Mov | GKind::MovZx | GKind::MovSx | GKind::Lea | GKind::Cmov(_) | GKind::Setcc(_) | GKind::Leave
+            | GKind::Cbw | GKind::Cwd | GKind::Push | GKind::CallInd | GKind::JmpInd | GKind::MovXmm(_)
+            | GKind::MovHalf(_) | GKind::Movbe(_) | GKind::Bswap
+    );
+    DEFER_FLAGS = crate::jit::JIT64_DISABLE_MASK & (1 << 17) == 0
+        && match p.kind {
+            GKind::Alu(k) => k != 2 && k != 3,
+            GKind::Test | GKind::IncDec(_) => true,
+            _ => false,
+        };
+    if !neutral && !DEFER_FLAGS {
+        flush_pending_flags(builder);
+    }
     let mem_size = match p.kind {
         GKind::MovZx | GKind::MovSx => p.src_size,
         _ => size,
@@ -3685,7 +3784,7 @@ unsafe fn g_emit(
             }
         },
         GKind::IncDec(dec) => {
-            builder.call_fn0("jit64_save_cf");
+            emit_save_cf(builder);
             load_rm(builder, regs, size);
             let a = builder.set_new_local_i64();
             builder.get_local_i64(&a);
@@ -4112,6 +4211,100 @@ unsafe fn g_emit(
             builder.free_local_i64(addr);
             builder.free_local_i64(v);
         },
+        GKind::CallInd | GKind::JmpInd => {
+            load_rm(builder, regs, 64);
+            let target = builder.set_new_local_i64();
+            if p.kind == GKind::CallInd {
+                let rsp = regs.get(builder, 4);
+                builder.get_local_i64(&rsp);
+                builder.const_i64(8);
+                builder.sub_i64();
+                let addr = builder.set_new_local_i64();
+                let pt = gen_vec_ptr(builder, &addr, 8, true, cpl3);
+                builder.get_local(&pt);
+                emit_rip(builder, insn_rip.wrapping_add((p.end - insn_start) as u64));
+                builder.store_unaligned_i64(0);
+                builder.get_local_i64(&addr);
+                regs.set_i64(builder, 4);
+                builder.free_local(pt);
+                builder.free_local_i64(addr);
+            }
+            builder.const_i32((&CPU64.rip as *const u64) as i32);
+            builder.get_local_i64(&target);
+            builder.store_aligned_i64(0);
+            builder.free_local_i64(target);
+        },
+        GKind::MovXmm(store) => {
+            let x = vreg_addr(p.reg, false);
+            if store {
+                builder.load_fixed_i64(x);
+                g_mask(builder, size);
+                let v = builder.set_new_local_i64();
+                store_rm(builder, regs, &v);
+                builder.free_local_i64(v);
+            }
+            else {
+                load_rm(builder, regs, size);
+                let v = builder.set_new_local_i64();
+                builder.const_i32(x as i32);
+                builder.get_local_i64(&v);
+                builder.store_aligned_i64(0);
+                builder.const_i32(x as i32 + 8);
+                builder.const_i64(0);
+                builder.store_aligned_i64(0);
+                builder.free_local_i64(v);
+            }
+        },
+        GKind::MovHalf(op) => {
+            // registro xmm del campo reg y, en la forma de registro, el del campo r/m
+            let x = vreg_addr(p.reg, false);
+            let y = vreg_addr(rm_reg, false);
+            match (op, &ptr) {
+                (0x13 | 0x17 | 0xD6, Some(pt)) => {
+                    builder.get_local(pt);
+                    builder.load_fixed_i64(if op == 0x17 { x + 8 } else { x });
+                    builder.store_unaligned_i64(0);
+                },
+                (0xD6, None) => {
+                    builder.const_i32(y as i32);
+                    builder.load_fixed_i64(x);
+                    builder.store_aligned_i64(0);
+                    builder.const_i32(y as i32 + 8);
+                    builder.const_i64(0);
+                    builder.store_aligned_i64(0);
+                },
+                (_, src) => {
+                    // MOVLPS/MOVHPS (memoria), MOVHLPS (12) y MOVLHPS (16) entre registros
+                    builder.const_i32(if op == 0x16 { x + 8 } else { x } as i32);
+                    match src {
+                        Some(pt) => {
+                            builder.get_local(pt);
+                            builder.load_unaligned_i64(0);
+                        },
+                        None => builder.load_fixed_i64(if op == 0x12 { y + 8 } else { y }),
+                    }
+                    builder.store_aligned_i64(0);
+                },
+            }
+        },
+        GKind::Movbe(_) | GKind::Bswap => {
+            if p.kind == GKind::Movbe(false) {
+                load_rm(builder, regs, size);
+            }
+            else {
+                // rex.present = true: aqui el registro nunca es AH..BH (tamano >= 16)
+                g_load_reg(builder, regs, p.reg, size, true);
+            }
+            emit_bswap(builder, size);
+            let v = builder.set_new_local_i64();
+            if p.kind == GKind::Movbe(true) {
+                store_rm(builder, regs, &v);
+            }
+            else {
+                g_store_reg(builder, regs, p.reg, size, true, &v);
+            }
+            builder.free_local_i64(v);
+        },
         GKind::Pushf => {
             let rsp = regs.get(builder, 4);
             builder.get_local_i64(&rsp);
@@ -4154,13 +4347,37 @@ unsafe fn g_emit(
     }
     match p.kind {
         GKind::Mov | GKind::MovZx | GKind::MovSx | GKind::Lea | GKind::Cmov(_) | GKind::Setcc(_)
-        | GKind::Leave | GKind::Cbw | GKind::Cwd | GKind::Push => LAST_FLAGS = PREV_FLAGS,
+        | GKind::Leave | GKind::Cbw | GKind::Cwd | GKind::Push | GKind::MovXmm(_)
+        | GKind::MovHalf(_) | GKind::Movbe(_) | GKind::Bswap => LAST_FLAGS = PREV_FLAGS,
         // fijados dentro de un `if` en tiempo de ejecucion (cuenta CL) o por ayudantes
         GKind::Shift(_, None) | GKind::Shxd(_, None) => LAST_FLAGS = None,
         GKind::Shift(_, Some(0)) | GKind::Shxd(_, Some(0)) => LAST_FLAGS = PREV_FLAGS,
         _ => {},
     }
     Some(p.end)
+}
+
+/// Invierte los bytes del i64 de la pila (valor de `size` bits sin signo)
+fn emit_bswap(builder: &mut WasmBuilder, size: u32) {
+    for (mask, sh) in [(0x00FF_00FF_00FF_00FFu64, 8), (0x0000_FFFF_0000_FFFF, 16), (0xFFFF_FFFF, 32)] {
+        let v = builder.set_new_local_i64();
+        builder.get_local_i64(&v);
+        builder.const_i64(mask as i64);
+        builder.and_i64();
+        builder.const_i64(sh);
+        builder.shl_i64();
+        builder.get_local_i64(&v);
+        builder.const_i64(sh);
+        builder.shr_u_i64();
+        builder.const_i64(mask as i64);
+        builder.and_i64();
+        builder.or_i64();
+        builder.free_local_i64(v);
+    }
+    if size < 64 {
+        builder.const_i64(64 - size as i64);
+        builder.shr_u_i64();
+    }
 }
 
 /// Operacion binaria SSE2/AVX2 sobre dos v128 en la pila (a = destino/vvvv, b = origen) ->
@@ -4372,6 +4589,90 @@ fn emit_vec_shift_imm(builder: &mut WasmBuilder, op: u8, sub: u8, n: u8) -> bool
 static mut LAST_FLAGS: Option<(u32, u32)> = None;
 static mut PREV_FLAGS: Option<(u32, u32)> = None;
 
+/// Flags de la ultima operacion aritmetica guardados solo en locales de Wasm: la mayoria los pisa
+/// la siguiente operacion sin que nadie los lea, y escribirlos en memoria eran cinco escrituras
+/// por instruccion. Se vuelcan a CPU64.lazy_flags al salir del bloque (salidas laterales, fallos
+/// de pagina, fin) y antes de cualquier instruccion que los lea por otra via.
+struct PendingFlags {
+    kind: u32,
+    size: u32,
+    op2_const: Option<u64>,
+}
+static mut PENDING_FLAGS: Option<PendingFlags> = None;
+/// locales [op1, op2, res], reservados hasta el final de la funcion
+static mut PENDING_LOCALS: Option<[WasmLocalI64; 3]> = None;
+/// g_lazy puede dejar los flags pendientes (la instruccion los fija de forma incondicional)
+static mut DEFER_FLAGS: bool = false;
+
+/// Escribe los flags pendientes en memoria sin olvidarlos (salidas laterales y fallos).
+#[allow(static_mut_refs)]
+unsafe fn emit_pending_flags(builder: &mut WasmBuilder) {
+    let Some(f) = &PENDING_FLAGS else { return };
+    let l = PENDING_LOCALS.as_ref().unwrap();
+    builder.const_i32((&raw const CPU64.lazy_flags.op1) as i32);
+    builder.get_local_i64(&l[0]);
+    builder.store_aligned_i64(0);
+    builder.const_i32((&raw const CPU64.lazy_flags.op2) as i32);
+    match f.op2_const {
+        Some(c) => builder.const_i64(c as i64),
+        None => builder.get_local_i64(&l[1]),
+    }
+    builder.store_aligned_i64(0);
+    builder.const_i32((&raw const CPU64.lazy_flags.res) as i32);
+    builder.get_local_i64(&l[2]);
+    builder.store_aligned_i64(0);
+    builder.const_i32((&raw const CPU64.lazy_flags.op_kind) as i32);
+    builder.const_i32(f.kind as i32);
+    builder.store_aligned_i32(0);
+    builder.const_i32((&raw const CPU64.lazy_flags.op_size) as i32);
+    builder.const_i32(f.size as i32);
+    builder.store_aligned_i32(0);
+}
+
+/// Escribe los flags pendientes en memoria; desde aqui el valor bueno es el de la memoria.
+unsafe fn flush_pending_flags(builder: &mut WasmBuilder) {
+    emit_pending_flags(builder);
+    PENDING_FLAGS = None;
+}
+
+/// Empuja op1 (0), op2 (1) o res (2) de los flags perezosos: del local si estan pendientes.
+#[allow(static_mut_refs)]
+unsafe fn push_flag_operand(builder: &mut WasmBuilder, which: usize) {
+    if let Some(f) = &PENDING_FLAGS {
+        if which == 1 {
+            if let Some(c) = f.op2_const {
+                builder.const_i64(c as i64);
+                return;
+            }
+        }
+        builder.get_local_i64(&PENDING_LOCALS.as_ref().unwrap()[which]);
+        return;
+    }
+    let a = match which {
+        0 => &raw const CPU64.lazy_flags.op1,
+        1 => &raw const CPU64.lazy_flags.op2,
+        _ => &raw const CPU64.lazy_flags.res,
+    };
+    builder.load_fixed_i64(a as u32);
+}
+
+/// Guarda el CF actual en saved_cf (antes de INC/DEC, que lo conservan).
+unsafe fn emit_save_cf(builder: &mut WasmBuilder) {
+    match PREV_FLAGS {
+        // INC/DEC anterior: saved_cf ya es el CF actual
+        Some((4 | 5, _)) => {},
+        Some((1 | 2 | 3, _)) if crate::jit::JIT64_DISABLE_MASK & (1 << 17) == 0 => {
+            builder.const_i32((&raw const CPU64.lazy_flags.saved_cf) as i32);
+            emit_cc(builder, 2);
+            builder.store_aligned_i32(0);
+        },
+        _ => {
+            flush_pending_flags(builder);
+            builder.call_fn0("jit64_save_cf");
+        },
+    }
+}
+
 /// Empuja (i32) la condicion `cc` evaluada en linea a partir de lazy_flags si el tipo de la
 /// ultima operacion es conocido; si no, llama a jit64_eval_cc.
 unsafe fn emit_cc(builder: &mut WasmBuilder, cc: u8) {
@@ -4382,21 +4683,20 @@ unsafe fn emit_cc(builder: &mut WasmBuilder, cc: u8) {
             }
         }
     }
+    flush_pending_flags(builder);
     builder.const_i32(cc as i32);
     builder.call_fn1_ret("jit64_eval_cc");
 }
 
 unsafe fn emit_cc_inline(builder: &mut WasmBuilder, cc: u8, kind: u32, size: u32) -> bool {
-    let op1 = (&raw const CPU64.lazy_flags.op1) as u32;
-    let op2 = (&raw const CPU64.lazy_flags.op2) as u32;
-    let res = (&raw const CPU64.lazy_flags.res) as u32;
+    let (op1, op2, res) = (0, 1, 2);
     let top = size as i64 - 1;
     let zero = |b: &mut WasmBuilder| {
-        b.load_fixed_i64(res);
+        push_flag_operand(b, res);
         b.eqz_i64();
     };
     let sign = |b: &mut WasmBuilder| {
-        b.load_fixed_i64(res);
+        push_flag_operand(b, res);
         b.const_i64(top);
         b.shr_u_i64();
         b.wrap_i64_to_i32();
@@ -4429,12 +4729,12 @@ unsafe fn emit_cc_inline(builder: &mut WasmBuilder, cc: u8, kind: u32, size: u32
         (2, 2..=7) | (2, 0xC..=0xF) => {
             let signed = cc >= 0xC;
             let sh = 64 - size as i64;
-            builder.load_fixed_i64(op1);
+            push_flag_operand(builder, op1);
             if signed && sh != 0 {
                 builder.const_i64(sh);
                 builder.shl_i64();
             }
-            builder.load_fixed_i64(op2);
+            push_flag_operand(builder, op2);
             if signed && sh != 0 {
                 builder.const_i64(sh);
                 builder.shl_i64();
@@ -4482,8 +4782,8 @@ unsafe fn emit_cc_inline(builder: &mut WasmBuilder, cc: u8, kind: u32, size: u32
         },
         // ADD: CF = res < op1 (sin signo)
         (1, 2) | (1, 3) | (1, 6) | (1, 7) => {
-            builder.load_fixed_i64(res);
-            builder.load_fixed_i64(op1);
+            push_flag_operand(builder, res);
+            push_flag_operand(builder, op1);
             builder.ltu_i64();
             if cc == 6 || cc == 7 {
                 zero(builder);
@@ -4515,6 +4815,24 @@ unsafe fn emit_ic_add(builder: &mut WasmBuilder, n: u32) {
     builder.store_aligned_i32(0);
 }
 
+/// Fin de una salida del bloque (registros, RIP y contador ya guardados): salta directamente al
+/// siguiente bloque con una llamada de cola. `jit64_chain` devuelve el indice de tabla del bloque
+/// de CPU64.rip, o el de una funcion vacia si hay que volver al bucle principal. Cada salida tiene
+/// asi su propio salto indirecto (la CPU anfitriona lo predice; el del despachador era uno solo
+/// para todos los bloques). Solo se activa con el bit 18 de la mascara: medido con programas
+/// reales de Ubuntu era un 20 % mas lento que volver al despachador.
+unsafe fn emit_chain_exit(builder: &mut WasmBuilder) {
+    if crate::jit::JIT64_TAILCALL && crate::jit::JIT64_DISABLE_MASK & (1 << 18) != 0 {
+        builder.const_i32(0);
+        builder.const_i32((*crate::cpu::global_pointers::cpl == 3) as i32);
+        builder.call_fn1_ret("jit64_chain");
+        builder.return_call_indirect_fn1();
+    }
+    else {
+        builder.return_();
+    }
+}
+
 /// Salida del bloque hacia `target` (registros sucios guardados, contador sumado, return)
 unsafe fn emit_side_exit(builder: &mut WasmBuilder, regs: &LazyRegLocals64, target: u64, n: u32) {
     regs.emit_store_dirty(builder);
@@ -4522,7 +4840,7 @@ unsafe fn emit_side_exit(builder: &mut WasmBuilder, regs: &LazyRegLocals64, targ
     emit_rip(builder, target);
     builder.store_aligned_i64(0);
     emit_ic_add(builder, n);
-    builder.return_();
+    emit_chain_exit(builder);
 }
 
 /// Salto atras al inicio del bloque: guarda registros, suma el contador y vuelve al principio

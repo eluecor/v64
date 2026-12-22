@@ -8136,6 +8136,9 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
             // POPFQ
             let new_flags = pop64_user()?;
             let mask = if *cpl == 0 { 0x3F_7FD5u64 } else { 0x25_4DD5u64 };
+            if new_flags & mask & !CPU64.rflags & FLAG_INTERRUPT as u64 != 0 {
+                crate::cpu::cpu::IRQ_CHECK_PENDING = true;
+            }
             CPU64.rflags = (CPU64.rflags & !mask) | (new_flags & mask) | 0x2;
             CPU64.lazy_flags.set_materialized(CPU64.rflags);
             sync_x64_if_to_legacy();
@@ -8461,6 +8464,10 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
         0xFB => {
             // STI
             if i32::from(*cpl) <= crate::cpu::cpu::getiopl() {
+                if CPU64.rflags & FLAG_INTERRUPT as u64 == 0 {
+                    // las interrupciones entran tras la instruccion siguiente (sombra de STI)
+                    crate::cpu::cpu::STI_SHADOW = true;
+                }
                 CPU64.rflags |= FLAG_INTERRUPT as u64;
                 sync_x64_if_to_legacy();
             }
@@ -8966,6 +8973,14 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                             // MONITOR (C8) / MWAIT (C9)
                             if *cpl != 0 {
                                 trigger_gp(0);
+                            }
+                            else if modrm == 0xC9
+                                && CPU64.rflags & FLAG_INTERRUPT as u64 != 0
+                                && !crate::cpu::smp::has_online_aps()
+                            {
+                                // Con una sola CPU nadie mas puede escribir la linea vigilada:
+                                // solo despierta una interrupcion, igual que HLT
+                                *crate::cpu::global_pointers::in_hlt = true;
                             }
                             Ok(true)
                         },
@@ -14232,14 +14247,20 @@ unsafe fn jit64_slow_classify(vaddr: u64, req: u64, size: u64) {
 /// Slow-path trampoline for JIT 64-bit memory reads via `TLB64` / PML4.
 #[no_mangle]
 pub unsafe extern "C" fn safe_read64_tlb_slow_jit(vaddr: u64, cpl3: i32) -> u64 {
-    crate::jit::JIT64_STATS[4] += 1;
     let user = cpl3 != 0;
+    if (vaddr & 0xFFF) <= 0x1000 - 8 {
+        if let Some(p) = crate::paging::mmu64::jtlb_fill(vaddr, false, user) {
+            return *(p as *const u64);
+        }
+    }
+    crate::jit::JIT64_STATS[4] += 1;
     {
         use crate::paging::mmu64::*;
         jit64_slow_classify(vaddr, TLB64_VALID | TLB64_NOT_MMIO | if user { TLB64_USER_OK } else { 0 }, 8);
     }
     let Some(phys0) = jit64_translate(vaddr, false, user) else { return 0 };
     if (vaddr & 0xFFF) <= 0x1000 - 8 {
+        crate::paging::mmu64::jtlb_fill(vaddr, false, user);
         return memory::read64s(phys0) as u64;
     }
     // Page-crossing 64-bit read
@@ -14259,8 +14280,14 @@ pub unsafe extern "C" fn safe_write64_tlb_slow_jit(
     value: u64,
     _reserved: i32,
 ) -> i32 {
-    crate::jit::JIT64_STATS[5] += 1;
     let user = cpl3 != 0;
+    if (vaddr & 0xFFF) <= 0x1000 - 8 && !crate::jit::JIT64_VERIFY {
+        if let Some(p) = crate::paging::mmu64::jtlb_fill(vaddr, true, user) {
+            *(p as *mut u64) = value;
+            return 0;
+        }
+    }
+    crate::jit::JIT64_STATS[5] += 1;
     // comprobar ambas paginas antes de escribir nada
     if jit64_translate(vaddr, true, user).is_none() {
         return 1;
@@ -14272,6 +14299,9 @@ pub unsafe extern "C" fn safe_write64_tlb_slow_jit(
     if (vaddr & 0xFFF) <= 0x1000 - 8 && !memory::in_mapped_range(phys0) {
         crate::jit::jit_dirty_page(crate::page::Page::page_of(phys0));
         mem64_write64(phys0, value);
+        if !crate::jit::JIT64_VERIFY {
+            crate::paging::mmu64::jtlb_fill(vaddr, true, user);
+        }
         return 0;
     }
     for i in 0..8u64 {
@@ -14318,6 +14348,11 @@ pub unsafe extern "C" fn jit64_vec_ptr_slow(vaddr: u64, flags: i32) -> i32 {
     if (vaddr & 0xFFF) + size > 0x1000 {
         return 0;
     }
+    if !crate::jit::JIT64_VERIFY {
+        if let Some(p) = crate::paging::mmu64::jtlb_fill(vaddr, write, user) {
+            return p as i32;
+        }
+    }
     if translate_address_vaddr(vaddr, write, user, true, false, false).is_err() {
         return 0;
     }
@@ -14328,6 +14363,9 @@ pub unsafe extern "C" fn jit64_vec_ptr_slow(vaddr: u64, flags: i32) -> i32 {
     if write {
         crate::jit::jit_dirty_page(crate::page::Page::page_of(phys));
         memory::wlog(phys, size as u32);
+    }
+    if !crate::jit::JIT64_VERIFY {
+        crate::paging::mmu64::jtlb_fill(vaddr, write, user);
     }
     (memory::mem8 as u32).wrapping_add(phys) as i32
 }

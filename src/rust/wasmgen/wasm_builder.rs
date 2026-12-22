@@ -245,6 +245,7 @@ impl WasmBuilder {
     pub fn finish_module(&mut self) -> usize {
         let n_func_imports = self.import_count as u32;
         self.write_memory_import();
+        self.write_table_import();
         let n = self.body_count;
 
         let mut sec = Vec::new();
@@ -599,6 +600,22 @@ impl WasmBuilder {
 
         let new_table_size = self.import_table_size + 7;
         self.set_import_table_size(new_table_size);
+    }
+
+    /// Tabla de funciones de los bloques ("e"."t"), para saltar de un bloque a otro
+    fn write_table_import(&mut self) {
+        // modulo "e", nombre "t", tipo tabla, funcref, sin maximo, minimo 0
+        self.output
+            .extend_from_slice(&[1, b'e', 1, b't', 0x01, 0x70, 0x00, 0x00]);
+        self.set_import_count(self.import_count + 1);
+        self.set_import_table_size(self.import_table_size + 8);
+    }
+
+    /// return_call_indirect de una funcion (i32) -> (): en la pila, argumento e indice de tabla
+    pub fn return_call_indirect_fn1(&mut self) {
+        self.instruction_body.push(0x13);
+        self.instruction_body.push(FunctionType::FN1.to_u8());
+        self.instruction_body.push(0);
     }
 
     fn write_import_entry(&mut self, fn_name: &str, type_index: FunctionType) -> u16 {

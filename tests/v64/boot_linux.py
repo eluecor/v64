@@ -83,6 +83,9 @@ async ([wasm, bz, rd, cmdline, extra]) => {
   if (extra && extra.jit64_disable) {
     emu.add_listener('emulator-ready', () => emu.v86.cpu.wm.exports.jit64_set_disable_mask(extra.jit64_disable));
   }
+  if (extra && extra.jit64_stats) {
+    emu.add_listener('emulator-ready', () => emu.v86.cpu.wm.exports.jit64_set_stats(1));
+  }
   if (extra && extra.jit64_cap) {
     emu.add_listener('emulator-ready', () => emu.v86.cpu.wm.exports.jit64_set_table_cap(extra.jit64_cap));
   }
@@ -124,29 +127,38 @@ with sync_playwright() as p:
         os.makedirs(a.frames, exist_ok=True)
     next_frame, nframe = 0.0, 0
     s = ""
-    if a.profile:
-        time.sleep(a.profile_at)
-        cdp = pg.context.new_cdp_session(pg)
-        cdp.send("Profiler.enable")
-        cdp.send("Profiler.setSamplingInterval", {"interval": 100})
-        cdp.send("Profiler.start")
-        time.sleep(a.profile)
-        prof = cdp.send("Profiler.stop")["profile"]
-        nodes = {n["id"]: n for n in prof["nodes"]}
-        counts = {}
-        for sid in prof.get("samples", []):
-            n = nodes[sid]
-            key = n["callFrame"]["functionName"] or "(anon)"
-            if key.startswith("wasm-function") and not n["callFrame"]["url"].split("/")[-1].startswith("v86"): key = "JIT-GENERADO"; counts[key] = counts.get(key, 0) + 1; continue
-            key += " " + n["callFrame"]["url"].split("/")[-1][:30]
-            counts[key] = counts.get(key, 0) + 1
-        tot = sum(counts.values()) or 1
-        print("PROFILE total muestras", tot)
-        for k, v in sorted(counts.items(), key=lambda x: -x[1])[:35]:
-            print(f"PROFILE {100.0*v/tot:5.1f}% {k}")
-        sys.stdout.flush()
+    prof_state = [0, None, 0.0]  # 0 pendiente, 1 en curso, 2 hecho
+    def poll_profile():
+        # --profile N --profile-at T: T segundos despues del marcador (con la carga ya lanzada)
+        if not a.profile or prof_state[0] == 2 or seen_at is None:
+            return
+        if prof_state[0] == 0 and time.time() - seen_at >= a.profile_at:
+            cdp = pg.context.new_cdp_session(pg)
+            cdp.send("Profiler.enable")
+            cdp.send("Profiler.start")
+            prof_state[:] = [1, cdp, time.time()]
+        elif prof_state[0] == 1 and time.time() - prof_state[2] >= a.profile:
+            prof = prof_state[1].send("Profiler.stop")["profile"]
+            prof_state[0] = 2
+            nodes = {n["id"]: n for n in prof["nodes"]}
+            counts = {}
+            for sid in prof.get("samples", []):
+                cf = nodes[sid]["callFrame"]
+                key = cf["functionName"] or "(anon)"
+                url = cf["url"].split("/")[-1]
+                if key.startswith("wasm-function") and not url.startswith("v86"):
+                    key = "JIT-GENERADO"
+                else:
+                    key += " " + url[:30]
+                counts[key] = counts.get(key, 0) + 1
+            tot = sum(counts.values()) or 1
+            print("PROFILE total muestras", tot)
+            for k, v in sorted(counts.items(), key=lambda x: -x[1])[:35]:
+                print(f"PROFILE {100.0*v/tot:5.1f}% {k}")
+            sys.stdout.flush()
     while time.time() - t0 < a.secs:
         pg.wait_for_timeout(2000)
+        poll_profile()
         # Volcado incremental de la consola de la pagina (por si la prueba se interrumpe)
         if time.time() - getattr(a, "_last_dump", 0) > 30:
             a._last_dump = time.time()

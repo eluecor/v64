@@ -349,7 +349,19 @@ CPU.prototype.create_jit_imports = function()
         jit_imports[name] = this.wm.exports[name];
     }
 
+    // tabla de los bloques: los modulos del JIT64 saltan de un bloque a otro con llamadas de cola
+    jit_imports["t"] = this.wm.wasm_table;
+
     this.jit_imports = jit_imports;
+
+    if(this.wm.exports["jit64_set_tailcall"])
+    {
+        // modulo minimo con return_call: (func return_call 0)
+        const tail_call_module = new Uint8Array([
+            0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 0x12, 0, 0x0b,
+        ]);
+        this.wm.exports["jit64_set_tailcall"](WebAssembly.validate(tail_call_module));
+    }
 };
 
 CPU.prototype.wasm_patch = function()

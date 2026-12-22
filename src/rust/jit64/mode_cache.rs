@@ -77,12 +77,16 @@ struct CacheSlot {
     state: SlotState,
 }
 
-const CACHE_SIZE: usize = 16384;
+// Debe ser holgada respecto a WASM_TABLE_SIZE: con 16384 huecos para 16000 bloques las cadenas
+// se llenaban y las inserciones pisaban bloques vivos, que se recompilaban continuamente.
+const CACHE_SIZE: usize = 1 << 17;
 const CACHE_MASK: usize = CACHE_SIZE - 1;
 const MAX_PROBE: usize = 8;
 
 pub struct ModeAwareJitCache {
     slots: Box<[CacheSlot; CACHE_SIZE]>,
+    /// claves registradas de cada pagina (para invalidarla sin recorrer toda la tabla)
+    by_page: std::collections::HashMap<u32, Vec<(u16, JitModeKey)>>,
 }
 
 impl ModeAwareJitCache {
@@ -101,7 +105,7 @@ impl ModeAwareJitCache {
             .into_boxed_slice()
             .try_into()
             .unwrap_or_else(|_| unreachable!());
-        Self { slots }
+        Self { slots, by_page: std::collections::HashMap::new() }
     }
 
     #[inline(always)]
@@ -128,6 +132,10 @@ impl ModeAwareJitCache {
     }
 
     pub fn insert(&mut self, key: JitBlockKey, wasm_table_index: u32) {
+        let keys = self.by_page.entry(key.phys_page.as_u32()).or_default();
+        if !keys.contains(&(key.page_offset, key.mode)) {
+            keys.push((key.page_offset, key.mode));
+        }
         let base = Self::hash(key);
         let mut first_tombstone: Option<usize> = None;
         for d in 0..MAX_PROBE {
@@ -161,15 +169,22 @@ impl ModeAwareJitCache {
     }
 
     pub fn invalidate_page(&mut self, phys_page: PhysPage) {
-        for slot in self.slots.iter_mut() {
-            if slot.state == SlotState::Occupied && slot.key.phys_page == phys_page {
-                slot.state = SlotState::Tombstone;
-                slot.wasm_table_index = 0;
+        let Some(keys) = self.by_page.remove(&phys_page.as_u32()) else { return };
+        for (page_offset, mode) in keys {
+            let key = JitBlockKey { phys_page, page_offset, mode };
+            let base = Self::hash(key);
+            for d in 0..MAX_PROBE {
+                let slot = &mut self.slots[(base + d) & CACHE_MASK];
+                if slot.state == SlotState::Occupied && slot.key == key {
+                    slot.state = SlotState::Tombstone;
+                    slot.wasm_table_index = 0;
+                }
             }
         }
     }
 
     pub fn clear(&mut self) {
+        self.by_page.clear();
         for slot in self.slots.iter_mut() {
             slot.state = SlotState::Empty;
             slot.wasm_table_index = 0;
