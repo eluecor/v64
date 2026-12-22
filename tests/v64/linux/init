@@ -1,0 +1,14 @@
+#!/bin/busybox sh
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sys /sys
+/bin/busybox mount -t devtmpfs dev /dev 2>/dev/null
+/bin/busybox mkdir -p /usr/bin /usr/sbin
+/bin/busybox --install -s
+echo
+echo "=============================================="
+echo " V64-LINUX-USERSPACE-OK"
+echo " $(uname -a)"
+echo " CPUs: $(grep -c ^processor /proc/cpuinfo)  RAM: $(grep MemTotal /proc/meminfo)"
+echo "=============================================="
+echo "v64 test: $(( 0x7fffffff * 4 ))"
+exec /bin/busybox setsid /bin/busybox cttyhack /bin/busybox sh

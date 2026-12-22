@@ -156,8 +156,30 @@ export function load_kernel(mem8, bzimage, initrd, cmdline)
 
     if(initrd)
     {
-        ramdisk_address = INITRD_ADDRESS;
         ramdisk_size = initrd.byteLength;
+
+        // El kernel usa [pref_address, pref_address + init_size) para descomprimirse y
+        // reubicarse (protocolo de arranque >= 2.10). Un kernel x86-64 grande (p. ej.
+        // Ubuntu: init_size ~ 65 MB) pisaria un initrd fijo en 64 MB, y el kernel
+        // diria "invalid magic at start of compressed archive". Se coloca por encima.
+        ramdisk_address = INITRD_ADDRESS;
+        const pref_address = bzimage32[0x258 >> 2];
+        const init_size = bzimage32[0x260 >> 2];
+        if(pref_address && init_size)
+        {
+            const kernel_end = pref_address + init_size;
+            const aligned = Math.ceil(kernel_end / (1 << 20)) * (1 << 20);
+            if(aligned > ramdisk_address && aligned + ramdisk_size <= mem8.length &&
+               aligned + ramdisk_size - 1 <= (initrd_addr_max >>> 0))
+            {
+                ramdisk_address = aligned;
+            }
+            else if(aligned > ramdisk_address)
+            {
+                dbg_log("Aviso: no hay memoria para el initrd por encima del kernel (fin=" + h(kernel_end) + ")");
+            }
+        }
+        dbg_log("initrd en " + h(ramdisk_address) + " (" + ramdisk_size + " bytes)");
 
         dbg_assert(KERNEL_HIGH_ADDRESS + protected_mode_kernel.length < ramdisk_address);
 

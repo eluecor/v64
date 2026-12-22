@@ -94,19 +94,83 @@ pub mod mmu64 {
     pub static mut TLB64_CR3: u64 = 0;
     pub static mut TLB64_CR2: u64 = 0;
     pub static mut TLB64_PCID: u16 = 0;
+    /// Copia de `TLB64_PCID` como u32, leida por el codigo generado por el JIT64.
+    pub static mut TLB64_PCID32: u32 = 0;
     /// Current non-global TLB generation (1..=31) stored in `tag_and_perms` bits 7..11.
     pub static mut TLB64_NONGLOBAL_GEN: u64 = 1;
+
+    // --- TLB compacta del codigo generado (JTLB) ---------------------------------------------
+    // Copia de las traducciones de TLB64 para el contexto actual, con todo ya comprobado: una
+    // tabla por (escritura, usuario) y una sola comparacion de 64 bits en el codigo generado.
+    // La etiqueta es la pagina virtual | JTLB_CTX; cambiar JTLB_CTX invalida todo de golpe. Toda
+    // operacion que quite o cambie entradas de TLB64 (o cambie de CR3/PCID) la invalida.
+    pub const JTLB_SIZE: usize = 1024;
+    #[derive(Clone, Copy)]
+    #[repr(C, align(16))]
+    pub struct JtlbEntry {
+        pub tag: u64,
+        /// se suma a los 32 bits bajos de la direccion virtual y da el puntero en la memoria Wasm
+        pub addend: u32,
+        _pad: u32,
+    }
+    pub static mut JTLB: [[JtlbEntry; JTLB_SIZE]; 4] =
+        [[JtlbEntry { tag: 0, addend: 0, _pad: 0 }; JTLB_SIZE]; 4];
+    /// 1..=4095
+    pub static mut JTLB_CTX: u64 = 1;
+
+    unsafe fn dispatch_epoch_bump() {
+        crate::jit::JIT64_DISPATCH_EPOCH = crate::jit::JIT64_DISPATCH_EPOCH.wrapping_add(1).max(1);
+    }
+
+    pub unsafe fn jtlb_flush() {
+        dispatch_epoch_bump();
+        JTLB_CTX += 1;
+        if JTLB_CTX > 0xFFF {
+            JTLB_CTX = 1;
+            for t in (*(&raw mut JTLB)).iter_mut() {
+                t.fill(JtlbEntry { tag: 0, addend: 0, _pad: 0 });
+            }
+        }
+    }
+
+    unsafe fn jtlb_flush_page(vaddr: u64) {
+        dispatch_epoch_bump();
+        let i = (vaddr >> 12) as usize & (JTLB_SIZE - 1);
+        for t in (*(&raw mut JTLB)).iter_mut() {
+            t[i].tag = 0;
+        }
+    }
+
+    /// Si TLB64 tiene la traduccion con los permisos que exige el codigo generado, la copia a la
+    /// JTLB y devuelve el puntero en la memoria Wasm.
+    #[inline(always)]
+    pub unsafe fn jtlb_fill(vaddr: u64, write: bool, user: bool) -> Option<u32> {
+        let perms = TLB64_VALID
+            | TLB64_NOT_MMIO
+            | if user { TLB64_USER_OK } else { 0 }
+            | if write { TLB64_WRITE_OK | TLB64_NOT_CODE } else { 0 };
+        let phys = tlb64_lookup(vaddr, perms)?;
+        let host = (memory::mem8 as u32).wrapping_add(phys);
+        JTLB[write as usize | (user as usize) << 1][(vaddr >> 12) as usize & (JTLB_SIZE - 1)] = JtlbEntry {
+            tag: (vaddr & !0xFFF) | JTLB_CTX,
+            addend: host.wrapping_sub(vaddr as u32),
+            _pad: 0,
+        };
+        Some(host)
+    }
 
     /// Switches `CR3` with optional PCID (`CR4.PCIDE`).
     /// When `pcide` is true and bit 63 (`NO_FLUSH`) is set, existing TLB entries
     /// for other PCIDs are preserved without flushing.
     pub unsafe fn tlb64_set_cr3(new_cr3: u64, pcide: bool) {
-        crate::cpu::x86_64::invalidate_rip_cache();
+        jtlb_flush();
+        crate::cpu::x86_64::invalidate_rip_cache_keep_dc();
         if pcide {
             let new_pcid = (new_cr3 & 0xFFF) as u16;
             let no_flush = (new_cr3 & (1u64 << 63)) != 0;
             TLB64_CR3 = new_cr3 & !(1u64 << 63);
             TLB64_PCID = new_pcid;
+            TLB64_PCID32 = new_pcid as u32;
             if !no_flush {
                 tlb64_clear_pcid(new_pcid);
             }
@@ -114,11 +178,13 @@ pub mod mmu64 {
         else {
             TLB64_CR3 = new_cr3;
             TLB64_PCID = 0;
+            TLB64_PCID32 = 0;
             tlb64_clear_non_global();
         }
     }
 
     pub unsafe fn tlb64_clear_pcid(pcid: u16) {
+        jtlb_flush();
         crate::cpu::x86_64::invalidate_rip_cache();
         let pcid_u32 = (pcid & 0xFFF) as u32;
         for entry in TLB64.iter_mut() {
@@ -175,6 +241,8 @@ pub mod mmu64 {
     }
 
     pub unsafe fn tlb64_invlpg(vaddr: u64) {
+        jtlb_flush_page(vaddr);
+        crate::cpu::x86_64::JIT64_SLOWWHY[7] += 1;
         crate::cpu::x86_64::invalidate_rip_cache();
         let idx = tlb64_index(vaddr);
         if (TLB64[idx].tag_and_perms & !0xFFF) == (vaddr & !0xFFF) {
@@ -183,6 +251,7 @@ pub mod mmu64 {
     }
 
     pub unsafe fn tlb64_clear_non_global() {
+        jtlb_flush();
         crate::cpu::x86_64::invalidate_rip_cache();
         if TLB64_NONGLOBAL_GEN < 31 {
             TLB64_NONGLOBAL_GEN += 1;
@@ -196,7 +265,22 @@ pub mod mmu64 {
         }
     }
 
+    /// Invalida las entradas TLB64 que apuntan a la pagina fisica `phys` (la pagina pasa a
+    /// contener codigo compilado y hay que recalcular NOT_CODE).
+    pub unsafe fn tlb64_drop_phys_page(phys: u32) {
+        jtlb_flush();
+        crate::cpu::x86_64::invalidate_rip_cache();
+        let target = phys & !0xFFF;
+        for entry in TLB64.iter_mut() {
+            if entry.tag_and_perms != 0 && (entry.phys_page_addr & !0xFFF) == target {
+                *entry = TlbEntry64::INVALID;
+            }
+        }
+    }
+
     pub unsafe fn tlb64_clear_all() {
+        jtlb_flush();
+        crate::cpu::x86_64::JIT64_SLOWWHY[6] += 1;
         crate::cpu::x86_64::invalidate_rip_cache();
         TLB64_NONGLOBAL_GEN = 1;
         for entry in TLB64.iter_mut() {
@@ -368,7 +452,8 @@ pub mod mmu64 {
 
         if (pdpte as i32 & PAGE_TABLE_PSE_MASK) != 0 {
             // 1 GB huge page
-            if (pdpte & 0x3FFF_F000) != 0 {
+            if (pdpte & 0x3FFF_E000) != 0 {
+                // bit 12 = PAT (no reservado)
                 return pf64(vaddr, true, for_writing, user, jit, is_instruction_fetch, true, side_effects);
             }
             if !check_perms(
@@ -419,7 +504,8 @@ pub mod mmu64 {
 
             if (pde as i32 & PAGE_TABLE_PSE_MASK) != 0 {
                 // 2 MB huge page
-                if (pde & 0x1F_F000) != 0 {
+                if (pde & 0x1F_E000) != 0 {
+                    // bit 12 = PAT (no reservado)
                     return pf64(vaddr, true, for_writing, user, jit, is_instruction_fetch, true, side_effects);
                 }
                 if !check_perms(
@@ -511,14 +597,32 @@ pub mod mmu64 {
             }
         }
 
-        if side_effects && !(smap && allow_user && !user) && !(pke && allow_user && crate::cpu::x86_64::CPU64.pkru != 0) {
+        // Claves de proteccion: la entrada de TLB se cachea si la clave de la pagina permite
+        // leer (sin escritura si WD esta activo). WRPKRU vacia la TLB, asi que la entrada
+        // nunca sobrevive a un cambio de PKRU. Antes no se cacheaba ninguna pagina de usuario
+        // con PKRU != 0, que es lo normal en Linux: todo acceso en modo usuario recorria tablas.
+        let (pk_ad, pk_wd) = if pke && allow_user {
+            let key = ((leaf_pte >> 59) & 0xF) as u32;
+            let pkru = crate::cpu::x86_64::CPU64.pkru;
+            (((pkru >> (key * 2)) & 1) != 0, ((pkru >> (key * 2 + 1)) & 1) != 0)
+        }
+        else {
+            (false, false)
+        };
+        if side_effects && !(smap && allow_user && !user) && !pk_ad {
             let is_mmio = memory::in_mapped_range(phys_page_base);
             let has_code = !is_mmio && jit::jit_page_has_code(Page::page_of(phys_page_base));
             let mut perms = TLB64_VALID;
             if allow_user {
                 perms |= TLB64_USER_OK;
             }
-            if allow_write && (for_writing || !is_mmio) {
+            // Solo se concede escritura en la TLB si la PTE ya tiene el bit Dirty (o si este
+            // acceso es una escritura, que lo acaba de marcar). Si no, una escritura posterior
+            // no pasaria por el recorrido de tablas y el bit Dirty nunca se activaria.
+            if allow_write
+                && !pk_wd
+                && (for_writing || (!is_mmio && leaf_pte & PAGE_TABLE_DIRTY_MASK as u64 != 0))
+            {
                 perms |= TLB64_WRITE_OK;
             }
             if !(no_exec && nxe) && !(smep && allow_user) {

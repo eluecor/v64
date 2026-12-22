@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>v64</title>
+<style>
+body { margin: 0; background: #16181d; color: #c9cdd6; font: 13px system-ui, sans-serif; }
+header { display: flex; gap: 12px; align-items: center; padding: 6px 12px; background: #20232b; }
+header button { background: #30343f; color: inherit; border: 1px solid #444a58; border-radius: 4px; padding: 3px 10px; font: inherit; cursor: pointer; }
+#pantalla { display: inline-block; margin: 12px; line-height: 0; }
+#pantalla div { white-space: pre; font: 14px monospace; line-height: 14px; }
+#pantalla canvas { image-rendering: pixelated; }
+</style>
+</head>
+<body>
+<header>
+  <strong>v64</strong>
+  <span id="estado" role="status">Conectando…</span>
+  <button id="cad" type="button">Ctrl+Alt+Supr</button>
+  <button id="completa" type="button">Pantalla completa</button>
+  <span>Haz clic en la pantalla para capturar el ratón; Esc lo suelta.</span>
+</header>
+<div id="pantalla"><canvas></canvas><div></div></div>
+<script>var DEBUG = false;</script>
+<script type="module">
+import { ScreenAdapter } from "/src/browser/screen.js";
+import { KeyboardAdapter } from "/src/browser/keyboard.js";
+import { MouseAdapter } from "/src/browser/mouse.js";
+
+const $ = id => document.getElementById(id), box = $("pantalla"), clave = location.search;
+const estado = t => { $("estado").textContent = t; };
+
+// Bus minimo para los adaptadores de teclado y raton: lo que envian va a la maquina
+const listeners = {};
+let out = [], sending = false;
+const flush = async () => {
+    if(sending || !out.length) return;
+    sending = true;
+    // juntar los movimientos seguidos del raton
+    const batch = [];
+    for(const m of out)
+    {
+        const p = batch[batch.length - 1];
+        if(m[0] === "mouse-delta" && p && p[0] === "mouse-delta") p[1] = [p[1][0] + m[1][0], p[1][1] + m[1][1]];
+        else batch.push(m);
+    }
+    out = [];
+    try { await fetch("/entrada" + clave, { method: "POST", body: JSON.stringify(batch) }); } catch(e) {}
+    sending = false;
+    flush();
+};
+const LOCAL = ["emulator-started", "emulator-stopped", "mouse-enable", "vmware-absolute-mouse"];
+const bus = {
+    register(name, fn, self) { (listeners[name] ||= []).push(fn.bind(self)); },
+    unregister() {},
+    send(name, value) {
+        if(LOCAL.includes(name)) for(const f of listeners[name] || []) f(value);
+        else if(name !== "mouse-pointer-lock") { out.push([name, value]); flush(); }
+    },
+};
+let screen = new ScreenAdapter({ container: box }, () => {});
+new KeyboardAdapter(bus);
+new MouseAdapter(bus, box);
+bus.send("emulator-started");
+box.addEventListener("click", () => { if(!absolute) box.requestPointerLock(); });
+let absolute = false;
+$("completa").onclick = () => box.requestFullscreen();
+$("cad").onclick = () => { for(const c of [0x1D, 0x38, 0xE0, 0x53, 0xE0, 0xD3, 0xB8, 0x9D]) out.push(["keyboard-code", c]); flush(); $("cad").blur(); };
+
+const calls = {
+    put_chars(list) { for(const c of list) screen.put_char(...c); },
+    set_font_bitmap(h, w9, dbl, copy, b64) { screen.set_font_bitmap(h, w9, dbl, copy, Uint8Array.from(atob(b64), c => c.charCodeAt(0)), true); },
+    bus(m) { if(m[0] === "vmware-absolute-mouse") absolute = m[1]; bus.send(...m); },
+};
+function message(type, b)
+{
+    if(type === 0)
+    {
+        const [name, args] = JSON.parse(new TextDecoder().decode(b));
+        if(calls[name]) calls[name](...(name === "bus" ? [args] : args)); else screen[name](...args);
+        return;
+    }
+    const v = new DataView(b.buffer, b.byteOffset), [x, y, w, h] = [0, 4, 8, 12].map(o => v.getUint32(o, true));
+    screen.update_buffer([{ image_data: new ImageData(new Uint8ClampedArray(b.buffer, b.byteOffset + 16, w * h * 4), w, h),
+        screen_x: x, screen_y: y, buffer_x: 0, buffer_y: 0, buffer_width: w, buffer_height: h }]);
+}
+async function connect()
+{
+    const r = await fetch("/pantalla" + clave);
+    if(!r.ok) throw new Error(await r.text());
+    estado("Conectado");
+    const reader = r.body.getReader();
+    let chunks = [], have = 0;
+    const take = n => { // junta exactamente n bytes
+        const o = new Uint8Array(n);
+        let at = 0;
+        while(at < n)
+        {
+            const c = chunks[0], k = Math.min(c.length, n - at);
+            o.set(c.subarray(0, k), at); at += k;
+            if(k === c.length) chunks.shift(); else chunks[0] = c.subarray(k);
+        }
+        have -= n;
+        return o;
+    };
+    let head;
+    for(;;)
+    {
+        const { value, done } = await reader.read();
+        if(done) return;
+        chunks.push(value); have += value.length;
+        for(;;)
+        {
+            if(!head) { if(have < 5) break; const h = take(5); head = [new DataView(h.buffer).getUint32(0, true), h[4]]; }
+            if(have < head[0]) break;
+            const b = take(head[0]), type = head[1];
+            head = undefined;
+            message(type, b);
+        }
+    }
+}
+for(;;)
+{
+    try { await connect(); } catch(e) {}
+    estado("Sin conexión con la máquina. Reintentando…");
+    await new Promise(r => setTimeout(r, 1500));
+}
+</script>
+</body>
+</html>

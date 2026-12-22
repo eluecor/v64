@@ -690,9 +690,9 @@ PCI.prototype.raise_device_irq = function(pci_id, fallback_irq, vector_idx)
         if((msix & 0xFF) === 0x11 && (msix & 0x80000000) !== 0 && (msix & 0x40000000) === 0 && dev && dev.msix_read_vector)
         {
             var vec = dev.msix_read_vector(vector_idx || 0);
-            if(vec && !vec.masked && (vec.addr & 0xFFF00000) === 0xFEE00000 && this.cpu.wasm_exports && this.cpu.wasm_exports.apic_deliver_msi)
+            if(vec && !vec.masked && (vec.addr & 0xFFF00000) === 0xFEE00000 && this.cpu.wm.exports && this.cpu.wm.exports.apic_deliver_msi)
             {
-                this.cpu.wasm_exports.apic_deliver_msi(vec.addr >>> 0, vec.data >>> 0);
+                this.cpu.wm.exports.apic_deliver_msi(vec.addr >>> 0, vec.data >>> 0);
                 return;
             }
         }
@@ -702,9 +702,9 @@ PCI.prototype.raise_device_irq = function(pci_id, fallback_irq, vector_idx)
             var addr = space[0x44 >>> 2] >>> 0;
             var is_64 = (cap & 0x800000) !== 0;
             var data = space[(is_64 ? 0x4C : 0x48) >>> 2] & 0xFFFF;
-            if((addr & 0xFFF00000) === 0xFEE00000 && this.cpu.wasm_exports && this.cpu.wasm_exports.apic_deliver_msi)
+            if((addr & 0xFFF00000) === 0xFEE00000 && this.cpu.wm.exports && this.cpu.wm.exports.apic_deliver_msi)
             {
-                this.cpu.wasm_exports.apic_deliver_msi(addr, data);
+                this.cpu.wm.exports.apic_deliver_msi(addr, data);
                 return;
             }
         }

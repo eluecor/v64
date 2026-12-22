@@ -1,0 +1,168 @@
+// Pruebas de extremo a extremo de v64 sobre Bun o Node: arranca Linux de verdad y comprueba
+// resultados. Antes: bash tests/v64/smoke/preparar.sh y make build/v86_64.wasm.
+//
+//   node tests/v64/smoke/prueba.mjs [filtro]        bun tests/v64/smoke/prueba.mjs
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+import url from "node:url";
+import { FileDisk, LayerDisk } from "../../../tools/host/discos.mjs";
+
+const ROOT = path.join(path.dirname(url.fileURLToPath(import.meta.url)), "../../..");
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "v64-prueba-"));
+const md5 = b => crypto.createHash("md5").update(b).digest("hex");
+const ok = (c, m) => { if(!c) throw new Error(m); };
+
+class Machine
+{
+    static all = [];
+    constructor(...extra)
+    {
+        this.out = ""; this.n = 0;
+        this.p = spawn(process.env.V64_EXE || process.execPath, [...(process.env.V64_EXE ? [] : [path.join(ROOT, "tools/v64-node.mjs")]), "--mem", "512", "--kernel", path.join(ROOT, "build/smoke/vmlinuz"),
+            "--initrd", path.join(ROOT, "build/smoke/initrd.gz"), "--cmdline", "console=ttyS0 nokaslr tsc=reliable quiet", ...extra], { stdio: ["pipe", "pipe", "pipe"] });
+        Machine.all.push(this);
+        this.p.stdout.on("data", d => { this.out += d; });
+        this.p.stderr.on("data", d => { this.err = (this.err || "") + d; });
+        this.done = new Promise(r => this.p.on("exit", c => { this.code = c; r(c); }));
+    }
+    async wait(text, secs = 90, from = 0)
+    {
+        const t0 = Date.now();
+        while(!this.out.includes(text, from))
+        {
+            if(this.code !== undefined || Date.now() - t0 > secs * 1e3)
+            {
+                this.p.kill("SIGKILL");
+                throw new Error(`no llega "${text.trim()}" (salida ${this.code})\n${this.out.slice(-1200)}\n${this.err || ""}`);
+            }
+            await new Promise(r => setTimeout(r, 50));
+        }
+    }
+    async boot() { await this.wait("~ # "); return this; }
+    /** Ejecuta una orden y devuelve lo que escribe */
+    async run(cmd, secs)
+    {
+        const k = ++this.n, from = this.out.length;
+        this.p.stdin.write(`stty -echo; echo I$((${k}+0))N; ${cmd}; echo F$((${k}+0))N; stty echo\n`);
+        await this.wait(`F${k}N\r\n`, secs, from);
+        const o = this.out.slice(from).replace(/\r/g, "");
+        return o.slice(o.indexOf(`I${k}N\n`) + `I${k}N\n`.length, o.indexOf(`F${k}N\n`)).trim();
+    }
+    async off() { this.p.stdin.write("poweroff -f\n"); const t = setTimeout(() => this.p.kill("SIGKILL"), 20000); await this.done; clearTimeout(t); ok(this.code === 0, "no se apago por ACPI"); }
+}
+
+process.on("SIGTERM", () => { for(const m of Machine.all) m.p.kill("SIGKILL"); process.exit(1); });
+
+async function cpu(program, expected)
+{
+    const m = await new Machine().boot();
+    const got = await m.run(program, 600);
+    const parse = t => new Map(t.split("\n").map(l => l.trim().split(/\s+/)).filter(a => a.length > 1).map(a => [a[0], a.slice(1).join(" ")]));
+    const want = parse(fs.readFileSync(path.join(ROOT, "tests/v64/difftest", expected), "utf8")), have = parse(got);
+    const bad = [...want].filter(([k, v]) => have.get(k) !== v).map(([k]) => k);
+    ok(!bad.length, `${bad.length} distintos: ${bad.slice(0, 20).map(k => `${k} ${have.get(k)} (esperado ${want.get(k)})`).join("; ")}`);
+    await m.off();
+}
+
+const tests = {
+    async "CPU de 64 bits: 1221 casos frente a una CPU real"() { await cpu("/bin/difftest", "esperado.txt"); },
+    async "programas de 32 bits en un nucleo de 64: 424 casos"() { await cpu("/bin/difftest32", "esperado32.txt"); },
+    async "varias vCPU y estado guardado a mitad de trabajo"()
+    {
+        const state = path.join(TMP, "estado.bin"), a = await new Machine("--cpus", "3", "--state", state).boot();
+        ok(await a.run("grep -c ^processor /proc/cpuinfo") === "3", "no se ven 3 CPU");
+        await a.run("for j in 1 2 3; do (for i in 1 2 3 4 5 6 7 8; do md5sum /bin/busybox; done > /tmp/s$j; echo listo > /tmp/f$j) & done");
+        a.p.stdin.write("\x01s"); await a.wait("estado guardado");
+        a.p.stdin.write("\x01x"); await a.done;
+        const b = new Machine("--cpus", "3", "--state", state);
+        const o = await b.run("while [ ! -e /tmp/f1 -o ! -e /tmp/f2 -o ! -e /tmp/f3 ]; do sleep 1; done; cat /tmp/s1 /tmp/s2 /tmp/s3 | sort | uniq -c; md5sum /bin/busybox", 120);
+        const sum = o.match(/([0-9a-f]{32})  \/bin\/busybox$/)[1];
+        ok(o.split("\n")[0].trim() === `24 ${sum}  /bin/busybox`, "sumas distintas tras reanudar:\n" + o);
+        await b.off();
+    },
+    async "disco con capa: el base no cambia"()
+    {
+        const base = path.join(TMP, "base.img"), layer = path.join(TMP, "d.capa"), flat = path.join(TMP, "junto.img");
+        const data = crypto.randomBytes(24 << 20); fs.writeFileSync(base, data);
+        const m = await new Machine("--disk", base, "--layer", layer).boot();
+        ok((await m.run("md5sum < /dev/sda")).startsWith(md5(data)), "lectura distinta");
+        await m.run("head -c 3000000 /dev/urandom > /tmp/x; dd if=/tmp/x of=/dev/sda bs=4096 seek=777 2>/dev/null; dd if=/tmp/x of=/dev/sda bs=512 seek=3 count=9 2>/dev/null; sync; echo 3 > /proc/sys/vm/drop_caches");
+        const want = (await m.run("md5sum < /dev/sda")).slice(0, 32);
+        await m.off();
+        ok(md5(fs.readFileSync(base)) === md5(data), "el disco base ha cambiado");
+        const l = new LayerDisk(layer); l.flatten(flat);
+        ok(md5(fs.readFileSync(flat)) === want, "la imagen junta no coincide con lo que veia el invitado");
+        ok(fs.statSync(layer).size < 8 << 20, "la capa guarda demasiado");
+        ok(new FileDisk(flat, false).byteLength === data.length, "tamano");
+    },
+    async "red: descarga, subida, puerto abierto y accesos denegados"()
+    {
+        const file = crypto.randomBytes(6e6);
+        const srv = http.createServer((q, r) => {
+            if(q.method === "POST") { const h = crypto.createHash("md5"); q.on("data", d => h.update(d)); q.on("end", () => r.end(h.digest("hex"))); }
+            else r.end(file);
+        });
+        await new Promise(r => srv.listen(0, "127.0.0.1", r));
+        const port = srv.address().port, net = "ip link set eth0 up; udhcpc -i eth0 -n -q -s /tmp/u >/dev/null 2>&1; ip -4 addr show eth0 | grep -o 'inet [0-9.]*'";
+        const dhcp = "printf '#!/bin/sh\\n[ \"$1\" = bound ] && ip addr add $ip/24 dev $interface && ip route add default via $router\\nexit 0\\n' > /tmp/u; chmod +x /tmp/u; ";
+        const fwd = 20000 + Math.floor(Math.random() * 20000);
+        for(const nic of ["virtio", "ne2k"])
+        {
+            const m = await new Machine("--net", nic, "--host-access", "--forward", `${fwd}:7777`).boot();
+            await m.run("for k in 8390 ne2k-pci; do insmod /mod/$k.ko; done 2>/dev/null");
+            ok((await m.run(dhcp + net)).includes("10.0.2.15"), nic + ": sin DHCP");
+            ok((await m.run("ping -c 1 10.0.2.2")).includes("1 packets received"), nic + ": ping");
+            ok((await m.run(`wget -q -O - http://10.0.2.2:${port}/ | md5sum`, 120)).startsWith(md5(file)), nic + ": descarga distinta");
+            const up = await m.run(`head -c 700000 /dev/urandom | base64 > /tmp/s; md5sum < /tmp/s; wget -q -O - --post-file=/tmp/s http://10.0.2.2:${port}/`, 60);
+            ok(up.split("\n")[0].slice(0, 32) === up.split("\n")[1], nic + ": subida distinta\n" + up);
+            await m.run("mkdir /w; echo hola > /w/index.html; httpd -p 7777 -h /w; sleep 1");
+            for(let k = 0; k < 20; k++)
+            {
+                ok(await (await fetch(`http://127.0.0.1:${fwd}/`, { headers: { connection: "close" } })).text() === "hola\n", nic + ": puerto abierto");
+            }
+            await m.off();
+        }
+        const m = await new Machine().boot();
+        await m.run(dhcp + net);
+        ok(await m.run(`(wget -T 5 -q -O - http://10.0.2.2:${port}/; wget -T 5 -q -O - http://127.0.0.1:${port}/) 2>/dev/null | wc -c`) === "0", "el invitado llega a este equipo sin --host-access");
+        await m.off();
+        srv.close();
+    },
+    async "carpeta compartida y carpeta como CD"()
+    {
+        const dir = path.join(TMP, "comun"), secret = path.join(TMP, "secreto.txt"), big = crypto.randomBytes(3e6);
+        fs.mkdirSync(path.join(dir, "sub dir/otro"), { recursive: true });
+        fs.writeFileSync(path.join(dir, "sub dir/año ñ.txt"), "hola"); fs.writeFileSync(path.join(dir, "g.bin"), big); fs.writeFileSync(secret, "NO SE DEBE VER");
+        if(process.platform !== "win32") { fs.symlinkSync(secret, path.join(dir, "escape")); fs.symlinkSync(TMP, path.join(dir, "escapedir")); }
+        const m = await new Machine("--share", dir, "--cd", dir).boot();
+        const mount = "for k in netfs 9pnet 9pnet_virtio 9p isofs; do insmod /mod/$k.ko; done 2>/dev/null; mkdir -p /c /i; mount -t 9p -o trans=virtio,version=9p2000.L host9p /c && mount -t iso9660 -o ro /dev/sr0 /i; ";
+        const sums = await m.run(mount + "md5sum < /c/g.bin; md5sum < /i/g.bin; ls /i; cat '/c/sub dir/'*.txt");
+        ok(sums.split(md5(big)).length === 3 && sums.includes("hola") && sums.includes("sub dir"), "contenido distinto:\n" + sums);
+        const w = await m.run("cd /c; cp g.bin 'sub dir/copia.bin'; echo b >> 'sub dir/copia.bin'; mkdir n; mv 'sub dir/copia.bin' n/; ls n; rm g.bin; cd /; sync");
+        ok(w === "copia.bin", w);
+        ok(md5(fs.readFileSync(path.join(dir, "n/copia.bin"))) === md5(Buffer.concat([big, Buffer.from("b\n")])) && !fs.existsSync(path.join(dir, "g.bin")), "los cambios no llegan a este equipo");
+        // Salir de la carpeta por un enlace o por ".."
+        const esc = await m.run("cat /c/escape /c/escapedir/secreto.txt /c/../secreto.txt 2>/dev/null; echo x > /c/escapedir/nuevo 2>/dev/null; true");
+        ok(!esc.includes("NO SE") && !fs.existsSync(path.join(TMP, "nuevo")), "el invitado sale de la carpeta compartida");
+        await m.off();
+        const r = await new Machine("--share", dir, "--share-ro").boot();
+        await r.run(mount + "echo mal > /c/nuevo; rm -rf /c/n");
+        ok(!fs.existsSync(path.join(dir, "nuevo")) && fs.existsSync(path.join(dir, "n/copia.bin")), "--share-ro permite escribir");
+        await r.off();
+    },
+};
+
+let failed = 0;
+for(const [name, fn] of Object.entries(tests))
+{
+    if(process.argv[2] && !name.includes(process.argv[2])) continue;
+    const t0 = Date.now();
+    try { await fn(); console.log(`ok     ${name} (${((Date.now() - t0) / 1e3).toFixed(0)} s)`); }
+    catch(e) { failed++; for(const m of Machine.all) m.p.kill("SIGKILL"); console.log(`FALLO  ${name}: ${e.message}`); }
+}
+fs.rmSync(TMP, { recursive: true, force: true });
+process.exit(failed ? 1 : 0);

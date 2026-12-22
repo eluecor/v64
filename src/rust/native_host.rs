@@ -51,6 +51,13 @@ static mut DISK_SECTORS: u64 = 0;
 static mut UEFI_PFLASH: Vec<u8> = Vec::new();
 static mut UEFI_PFLASH_BASE: u32 = 0xFFFF_FFFF;
 
+/// Estado del JIT (lo usa tambien el interprete), sin compilar: los bloques son modulos WebAssembly y
+/// este binario no lleva un motor que los ejecute
+pub unsafe fn init() {
+    crate::jit::rust_init();
+    crate::jit::set_jit_config(0, 1);
+}
+
 pub unsafe fn attach_uefi_pflash(data: Vec<u8>) {
     let len = data.len() as u64;
     UEFI_PFLASH_BASE = (0x1_0000_0000u64.saturating_sub(len)) as u32;
@@ -537,6 +544,7 @@ pub unsafe extern "C" fn io_port_read8(port: i32) -> i32 {
             }
         },
         0x92 => PORT92_A20 as i32,
+        0x402 => 0xE9, // SeaBIOS escribe ahi sus mensajes si lee este valor
         0x3F8..=0x3FF => match port - 0x3F8 {
             2 => 0x01, // IIR: no interrupt pending
             3 => COM1_LCR as i32,
@@ -687,7 +695,7 @@ pub unsafe extern "C" fn io_port_write8(port: i32, value: i32) {
         0x3FB => COM1_LCR = v,
         0x3FC => COM1_MCR = v,
         0x3FF => COM1_SCR = v,
-        0xE9 => {
+        0xE9 | 0x402 => {
             // Bochs/QEMU debugcon port
             let mut out = std::io::stdout();
             let _ = out.write_all(&[v]);
@@ -958,6 +966,9 @@ pub extern "C" fn codegen_finalize(
 
 #[no_mangle]
 pub extern "C" fn jit_clear_func(_wasm_table_index: u32) {}
+
+#[no_mangle]
+pub extern "C" fn codegen_finalize_batch(_id: u32, _ptr: u32, _len: u32, _idx_ptr: u32, _count: u32) {}
 
 // Pure-Rust SoftFloat F80 host shims for standalone native builds
 #[no_mangle]

@@ -103,6 +103,9 @@ export function V86(options)
         "codegen_finalize": (wasm_table_index, start, state_flags, ptr, len) => {
             cpu.codegen_finalize(wasm_table_index, start, state_flags, ptr, len);
         },
+        "codegen_finalize_batch": (id, ptr, len, idx_ptr, count) => {
+            cpu.codegen_finalize_batch(id, ptr, len, idx_ptr, count);
+        },
         "jit_clear_func": (wasm_table_index) => cpu.jit_clear_func(wasm_table_index),
         "jit_clear_all_funcs": () => cpu.jit_clear_all_funcs(),
 
@@ -191,6 +194,12 @@ export function V86(options)
 
 V86.prototype.continue_init = async function(emulator, options)
 {
+    // ACPI S5: el sistema operativo se ha apagado (p. ej. "Apagar" en Windows o `poweroff`)
+    this.bus.register("acpi-poweroff", function()
+    {
+        this.stop();
+    }, this);
+
     this.bus.register("emulator-stopped", function()
     {
         this.cpu_is_running = false;
@@ -229,6 +238,10 @@ V86.prototype.continue_init = async function(emulator, options)
 
     settings.acpi = options.acpi;
     settings.disable_jit = options.disable_jit;
+    settings.jit32 = options.jit32;
+    settings.jit64_disable = options.jit64_disable;
+    settings.jit64_verify = options.jit64_verify;
+    settings.modern32 = options.modern32;
     settings.load_devices = true;
     settings.memory_size = options.memory_size || 64 * 1024 * 1024;
     settings.vga_memory_size = options.vga_memory_size || 8 * 1024 * 1024;
@@ -310,7 +323,12 @@ V86.prototype.continue_init = async function(emulator, options)
         this.absolute_pointer_enabled = enabled;
     }, this);
 
-    if(screen_options.container)
+    if(screen_options.adapter)
+    {
+        // pantalla propia del anfitrion (tools/host/pantalla.mjs)
+        this.screen_adapter = screen_options.adapter;
+    }
+    else if(screen_options.container)
     {
         this.screen_adapter = new ScreenAdapter(screen_options, () => this.v86.cpu.devices.vga && this.v86.cpu.devices.vga.screen_fill_buffer());
     }
@@ -723,7 +741,7 @@ V86.prototype.zstd_decompress_worker = async function(decompressed_size, src)
                         "io_port_write8", "io_port_write16", "io_port_write32",
                         "mmap_read8", "mmap_read32",
                         "mmap_write8", "mmap_write16", "mmap_write32", "mmap_write64", "mmap_write128",
-                        "codegen_finalize",
+                        "codegen_finalize", "codegen_finalize_batch",
                         "jit_clear_func", "jit_clear_all_funcs",
                     ].map(f => [f, () => console.error("zstd worker unexpectedly called " + f)]));
 

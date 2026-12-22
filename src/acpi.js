@@ -13,11 +13,13 @@ const PMTIMER_FREQ_SECONDS = 3579545;
 /**
  * @constructor
  * @param {CPU} cpu
+ * @param {BusConnector=} bus
  */
-export function ACPI(cpu)
+export function ACPI(cpu, bus)
 {
     /** @type {CPU} */
     this.cpu = cpu;
+    this.bus = bus;
 
     var io = cpu.io;
 
@@ -81,6 +83,20 @@ export function ACPI(cpu)
     io.register_write(0xB004, this, undefined, function(value)
     {
         dbg_log("ACPI status write: " + h(value), LOG_ACPI);
+        // SLP_EN (bit 13) con SLP_TYP (bits 10-12): el SSDT de SeaBIOS define S5 (apagado) = 0.
+        // Solo existen S0 y S5; cualquier otra peticion de suspension se trata como apagado.
+        if(value & (1 << 13))
+        {
+            const slp_typ = (value >> 10) & 7;
+            console.log("ACPI: el sistema operativo pide apagar (SLP_TYP=" + slp_typ + ")");
+            this.status = value & ~(1 << 13);
+            this.pm1_status |= 1 << 15; // WAK_STS
+            if(this.bus)
+            {
+                this.bus.send("acpi-poweroff", slp_typ);
+            }
+            return;
+        }
         this.status = value;
     });
 
@@ -91,6 +107,22 @@ export function ACPI(cpu)
         //dbg_log("pmtimer read: " + h(value >>> 0), LOG_ACPI);
         return value;
     });
+
+    // Conexion en caliente PCI de PIIX4 (DSDT/SSDT de SeaBIOS): PCIU (0xAE00, ranuras con
+    // dispositivo nuevo), PCID (0xAE04, ranuras a retirar) y B0EJ (0xAE08, expulsar). Sin estos
+    // puertos se leia 0xFFFFFFFF: el AML veia "retirar" en todas las ranuras y Linux (acpiphp)
+    // desconectaba el controlador IDE (no habia disco con ACPI).
+    for(let port = 0xAE00; port < 0xAE10; port++)
+    {
+        io.register_read(port, this, function() { return 0; }, function() { return 0; }, function() { return 0; });
+        io.register_write(port, this, function() {}, function() {}, function(value)
+        {
+            if(port === 0xAE08 && value)
+            {
+                dbg_log("ACPI: peticion de expulsion PCI ignorada: " + h(value >>> 0), LOG_ACPI);
+            }
+        });
+    }
 
     // ACPI, gpe
     io.register_read(0xAFE0, this, function()

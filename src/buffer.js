@@ -1,6 +1,7 @@
 import { CPU } from "./cpu.js";
 import { load_file, get_file_size } from "./lib.js";
 import { dbg_assert, dbg_log } from "./log.js";
+import { OPFSBuffer } from "./opfs_disk.js";
 
 // The smallest size the emulated hardware can emit
 const BLOCK_SIZE = 256;
@@ -741,6 +742,11 @@ export function buffer_from_object(obj, zstd_decompress_worker)
 {
     // TODO: accept Uint8Array, ArrayBuffer, File, url rather than { url }
 
+    if(obj.opfs)
+    {
+        // Disco persistente en OPFS (ver opfs_disk.js): { opfs: "nombre", size: bytes }
+        return new OPFSBuffer(obj.opfs, obj.size, obj.rollback);
+    }
     if(obj.buffer instanceof ArrayBuffer)
     {
         return new SyncBuffer(obj.buffer);

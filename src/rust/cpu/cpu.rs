@@ -841,10 +841,25 @@ unsafe fn maybe_enter_64bit_cs(is_64: bool) {
     if is_long_mode_active() {
         let was_64 = crate::cpu::x86_64::CPU64.cs_l;
         crate::cpu::x86_64::CPU64.cs_l = is_64;
+        if is_64 {
+            update_cs_size(true);
+        }
         if !was_64 && is_64 {
-            crate::cpu::x86_64::sync_legacy_to_x64();
+            crate::cpu::x86_64::leave_compat_mode();
+        }
+        else if was_64 && !is_64 {
+            // salto lejano ejecutado por la via clasica: los registros ya estan alli
+            crate::cpu::x86_64::load_compat_segments();
         }
     }
+}
+
+#[inline(always)]
+unsafe fn in_64bit_mode() -> bool {
+    #[cfg(feature = "x86_64")]
+    return is_64bit_mode();
+    #[cfg(not(feature = "x86_64"))]
+    return false;
 }
 
 #[cfg(feature = "x86_64")]
@@ -861,14 +876,110 @@ pub unsafe fn is_compatibility_mode() -> bool {
 
 static mut INTERRUPT_RECURSION_DEPTH: u32 = 0;
 
+/// Registro circular (solo depuracion) de las ultimas instrucciones en modo 64 bits:
+/// (rip, rsp, via clasica). Se vuelca en un triple fault.
+#[cfg(feature = "x86_64")]
+pub static mut TRACE64: [(u64, u64, bool); 64] = [(0, 0, false); 64];
+#[cfg(feature = "x86_64")]
+pub static mut TRACE64_POS: usize = 0;
+
+#[cfg(feature = "x86_64")]
+#[inline(always)]
+unsafe fn trace64_record(fallback: bool) {
+    if DEBUG {
+        let i = TRACE64_POS % 64;
+        TRACE64[i] = (crate::cpu::x86_64::CPU64.rip, crate::cpu::x86_64::CPU64.reg64[4], fallback);
+        TRACE64_POS = TRACE64_POS.wrapping_add(1);
+    }
+}
+
+/// Punto de vigilancia de depuracion (config::DEBUG_WATCH_VADDR): tras cada instruccion
+/// en modo usuario, registra cualquier cambio del valor de 64 bits en esa direccion.
+#[cfg(feature = "x86_64")]
+static mut WATCH_LAST: Option<u64> = None;
+
+#[cfg(feature = "x86_64")]
+#[inline(always)]
+unsafe fn watch64_check(rip_before: u64) {
+    if !DEBUG || *cpl != 3 {
+        return;
+    }
+    if rip_before >= crate::config::DEBUG_TRACE_RIP_START && rip_before < crate::config::DEBUG_TRACE_RIP_END {
+        let c = &crate::cpu::x86_64::CPU64;
+        dbg_log!(
+            "TRAZA rip={:#x} -> {:#x} rsi={:#x} rdi={:#x} rdx={:#x} fs_base={:#x} ymm0={:08x?}{:08x?} ymm1={:08x?}{:08x?}",
+            rip_before, c.rip, c.reg64[6], c.reg64[7], c.reg64[2], c.fs_base,
+            c.reg_xmm[0].u32, c.reg_ymm_hi[0].u32, c.reg_xmm[1].u32, c.reg_ymm_hi[1].u32
+        );
+    }
+    if crate::config::DEBUG_WATCH_VADDR == 0 {
+        return;
+    }
+    let va = crate::config::DEBUG_WATCH_VADDR;
+    let v = match crate::paging::mmu64::translate_address64(va, false, true, false, false, false) {
+        Ok(pa) => Some(memory::read64s(pa) as u64),
+        Err(()) => None,
+    };
+    if v != WATCH_LAST {
+        let mut b = [0u8; 10];
+        for (j, x) in b.iter_mut().enumerate() {
+            *x = match crate::paging::mmu64::translate_address64(rip_before + j as u64, false, true, false, false, false) {
+                Ok(pa) => memory::read8(pa) as u8,
+                Err(()) => 0xEE,
+            };
+        }
+        dbg_log!(
+            "WATCH {:#x}: {:x?} -> {:x?} tras rip={:#x} bytes={:02x?}",
+            va, WATCH_LAST, v, rip_before, b
+        );
+        WATCH_LAST = v;
+    }
+}
+
+#[cfg(feature = "x86_64")]
+pub unsafe fn trace64_dump() {
+    if !DEBUG || TRACE64_POS == 0 {
+        return;
+    }
+    dbg_log!("---- ultimas instrucciones en modo 64 bits (antigua -> reciente) ----");
+    let n = TRACE64_POS.min(64);
+    for k in 0..n {
+        let (rip, rsp, fb) = TRACE64[(TRACE64_POS - n + k) % 64];
+        let mut b = [0u8; 8];
+        for (j, x) in b.iter_mut().enumerate() {
+            *x = match crate::paging::mmu64::translate_address64(rip + j as u64, false, false, false, false, false) {
+                Ok(pa) => memory::read8(pa) as u8,
+                Err(()) => 0xEE,
+            };
+        }
+        dbg_log!("  rip={:#x} rsp={:#x} {} {:02x?}", rip, rsp, if fb { "CLASICA" } else { "64    " }, b);
+    }
+    TRACE64_POS = 0;
+}
+
+/// Interrupciones y excepciones entregadas (para saber si una instruccion ha terminado en una)
+pub static mut EXCEPTIONS_DELIVERED: u32 = 0;
+
 pub unsafe fn call_interrupt_vector(
     interrupt_nr: i32,
     is_software_int: bool,
     error_code: Option<i32>,
 ) {
+    EXCEPTIONS_DELIVERED = EXCEPTIONS_DELIVERED.wrapping_add(1);
+    // La entrega (pila del nucleo, IDT) ya no usa las direcciones de 32 bits de la instruccion
+    #[cfg(feature = "x86_64")]
+    {
+        crate::cpu::x86_64::COMPAT_EXEC = false;
+    }
     if INTERRUPT_RECURSION_DEPTH >= 3 {
         // Triple fault / unmapped stack during exception delivery: reset cleanly instead of stack overflow
         dbg_log!("Triple fault (recursive interrupt {:x}), resetting CPU", interrupt_nr);
+        #[cfg(feature = "x86_64")]
+        {
+            console_log!("TRIPLE FAULT (interrupcion recursiva {:#x}): reinicio de la CPU", interrupt_nr);
+            crate::cpu::x86_64::exc64_dump();
+            trace64_dump();
+        }
         reset_cpu();
         return;
     }
@@ -906,9 +1017,29 @@ unsafe fn call_interrupt_vector_inner(
 
         if interrupt_nr << 3 | 7 > *idtr_size {
             dbg_log!("interrupt_nr={:x} idtr_size={:x}", interrupt_nr, *idtr_size);
+            #[cfg(feature = "x86_64")]
+            if interrupt_nr != 8 {
+                console_log!(
+                    "vector {:#x} sin IDT (soft={}) eip={:#x} prev_eip={:#x} cs={:#x}",
+                    interrupt_nr, is_software_int, *instruction_pointer, *previous_ip, *sreg.offset(CS as isize)
+                );
+                let mut bb = [0u8; 12];
+                for (k, x) in bb.iter_mut().enumerate() {
+                    *x = crate::cpu::memory::read8((*previous_ip as u32).wrapping_add(k as u32)) as u8;
+                }
+                console_log!(
+                    "  bytes={:02x?} eax={:#x} ecx={:#x} edx={:#x}",
+                    bb, read_reg32(EAX), read_reg32(ECX), read_reg32(EDX)
+                );
+            }
             if interrupt_nr == 8 || is_software_int == false && (interrupt_nr == 13 || interrupt_nr == 14) {
                 if interrupt_nr == 8 {
                     dbg_log!("Triple fault on #DF (idtr_size={:x}), resetting CPU", *idtr_size);
+                    #[cfg(feature = "x86_64")]
+                    {
+                        console_log!("TRIPLE FAULT en #DF (idtr_size={:#x})", *idtr_size);
+                        crate::cpu::x86_64::exc64_dump();
+                    }
                     reset_cpu();
                 }
                 else {
@@ -2090,6 +2221,12 @@ pub unsafe fn translate_address_write(address: i32) -> OrPageFault<PhysAddr> {
     translate_address(address, true, *cpl == 3, false, true, false)
 }
 pub unsafe fn translate_address_write_jit(address: i32, wasm_table_index: u16) -> OrPageFault<PhysAddr> {
+    #[cfg(feature = "x86_64")]
+    if is_64bit_mode() {
+        let p = translate_address(address, true, *cpl == 3, true, true, false)?;
+        jit::jit_dirty_page(Page::page_of(p));
+        return Ok(p);
+    }
     let mut entry = tlb_data[(address as u32 >> 12) as usize];
     let user = *cpl == 3;
     if entry & (TLB_VALID | if user { TLB_NO_USER } else { 0 } | TLB_READONLY) != TLB_VALID {
@@ -2133,7 +2270,7 @@ pub unsafe fn translate_address_vaddr(
     is_instruction_fetch: bool,
 ) -> OrPageFault<PhysAddr> {
     #[cfg(feature = "x86_64")]
-    if is_long_mode_active() {
+    if is_long_mode_active() && !crate::cpu::x86_64::COMPAT_EXEC {
         return crate::paging::mmu64::translate_address64(
             address,
             for_writing,
@@ -2164,9 +2301,17 @@ pub unsafe fn translate_address(
     is_instruction_fetch: bool,
 ) -> OrPageFault<PhysAddr> {
     #[cfg(feature = "x86_64")]
-    if is_long_mode_active() {
+    if is_64bit_mode() {
+        let mut va = address as u32 as u64;
+        if !is_instruction_fetch {
+            if let Some(full) = crate::cpu::x86_64::FALLBACK_MEM_ADDR {
+                // la via clasica calculo los 32 bits bajos; reconstruir la direccion de 64 bits
+                let delta = (address as u32).wrapping_sub(crate::cpu::x86_64::FALLBACK_LEGACY_ADDR) as i32 as i64;
+                va = if delta.abs() < 4096 { full.wrapping_add(delta as u64) } else { (full & !0xFFFF_FFFF) | va };
+            }
+        }
         return crate::paging::mmu64::translate_address64(
-            address as u32 as u64,
+            va,
             for_writing,
             user,
             jit,
@@ -2198,6 +2343,11 @@ pub unsafe fn translate_address(
 pub unsafe fn translate_address_write_and_can_skip_dirty(
     address: i32,
 ) -> OrPageFault<(PhysAddr, bool)> {
+    #[cfg(feature = "x86_64")]
+    if is_64bit_mode() {
+        let p = translate_address(address, true, *cpl == 3, false, true, false)?;
+        return Ok((p, false));
+    }
     let mut entry = tlb_data[(address as u32 >> 12) as usize];
     let user = *cpl == 3;
     if entry & (TLB_VALID | if user { TLB_NO_USER } else { 0 } | TLB_READONLY) != TLB_VALID {
@@ -2248,7 +2398,10 @@ pub unsafe fn do_page_walk(
         profiler::stat_increment(stat::TLB_MISS);
 
         let pae = cr4 & CR4_PAE != 0;
-        let pae_reserved_mask = 0x7FFF_FFFF_0000_0000 | if nxe { 0 } else { PAGE_TABLE_NX_MASK };
+        // Con LMA=1 los bits 52 a 62 estan libres para el sistema operativo (y las claves de
+        // proteccion); en PAE de 32 bits son reservados
+        let pae_reserved_mask = if is_long_mode_active() { 0x000F_FFFF_0000_0000 } else { 0x7FFF_FFFF_0000_0000 }
+            | if nxe { 0 } else { PAGE_TABLE_NX_MASK };
 
         let (page_dir_addr, page_dir_entry) = if pae {
             let pdpt_entry = if is_long_mode_active() {
@@ -2529,6 +2682,17 @@ pub unsafe fn full_clear_tlb() {
     };
 }
 
+/// Vacia solo la TLB clasica, sin tocar la de 64 bits
+pub unsafe fn clear_legacy_tlb() {
+    *last_virt_eip = -1;
+    for i in 0..valid_tlb_entries_count {
+        let page = valid_tlb_entries[i as usize];
+        clear_tlb_code(page);
+        tlb_data[page as usize] = 0;
+    }
+    valid_tlb_entries_count = 0;
+}
+
 #[no_mangle]
 pub unsafe fn clear_tlb() {
     profiler::stat_increment(stat::CLEAR_TLB);
@@ -2664,6 +2828,11 @@ pub unsafe fn trigger_pagefault(
     }
     profiler::stat_increment(stat::PAGE_FAULT);
     *cr.offset(2) = addr;
+    // En Long Mode el kernel lee CR2 de TLB64_CR2 (64 bits): mantenerlo coherente.
+    #[cfg(feature = "x86_64")]
+    if is_long_mode_active() && !is_64bit_mode() {
+        crate::paging::mmu64::TLB64_CR2 = addr as u32 as u64;
+    }
     // invalidate tlb entry
     let page = ((addr as u32) >> 12) as i32;
     clear_tlb_code(page);
@@ -2846,11 +3015,34 @@ pub unsafe fn lookup_segment_selector(
 
     let descriptor_address = selector.descriptor_offset() as i32 + table_offset as i32;
 
+    // En Long Mode la GDT puede estar por encima de 4 GB (Linux la tiene en
+    // 0xffffffff8...): usar la base de 64 bits y la MMU de 64 bits.
+    #[cfg(feature = "x86_64")]
+    if is_long_mode_active() {
+        let va = crate::cpu::x86_64::descriptor_address64(selector.raw);
+        let pa = crate::paging::mmu64::translate_address64(va, false, false, false, true, false)?;
+        let descriptor = SegmentDescriptor::of_u64(memory::read64s(pa) as u64);
+        return Ok(Ok((descriptor, va as i32)));
+    }
+
     let descriptor = SegmentDescriptor::of_u64(memory::read64s(translate_address_system_read(
         descriptor_address,
     )?) as u64);
 
     Ok(Ok((descriptor, descriptor_address)))
+}
+
+/// Direccion fisica del byte de acceso (offset 5) de un descriptor de la GDT/LDT.
+/// En Long Mode la GDT se traduce con su base de 64 bits y la MMU de 64 bits.
+unsafe fn descriptor_access_byte_phys(selector: SegmentSelector, descriptor_address: i32) -> u32 {
+    #[cfg(feature = "x86_64")]
+    if is_long_mode_active() {
+        let va = crate::cpu::x86_64::descriptor_address64(selector.raw) + 5;
+        return crate::paging::mmu64::translate_address64(va, true, false, false, true, false)
+            .unwrap();
+    }
+    let _ = selector;
+    translate_address_system_write(descriptor_address + 5).unwrap()
 }
 
 #[inline(never)]
@@ -2965,7 +3157,7 @@ pub unsafe fn switch_seg(reg: i32, selector_raw: i32) -> bool {
         descriptor = descriptor.set_accessed();
 
         memory::write8(
-            translate_address_system_write(descriptor_address + 5).unwrap(),
+            descriptor_access_byte_phys(selector, descriptor_address),
             descriptor.access_byte() as i32,
         );
     }
@@ -2981,8 +3173,11 @@ pub unsafe fn switch_seg(reg: i32, selector_raw: i32) -> bool {
         let was_64 = crate::cpu::x86_64::CPU64.cs_l;
         let now_64 = descriptor.is_64();
         crate::cpu::x86_64::CPU64.cs_l = now_64;
+        if now_64 {
+            update_cs_size(true);
+        }
         if !was_64 && now_64 {
-            crate::cpu::x86_64::sync_legacy_to_x64();
+            crate::cpu::x86_64::leave_compat_mode();
         }
     }
 
@@ -3040,7 +3235,7 @@ pub unsafe fn load_tr(selector: i32) {
 
     // Mark task as busy
     memory::write8(
-        translate_address_system_write(descriptor_address + 5).unwrap(),
+        descriptor_access_byte_phys(selector, descriptor_address),
         descriptor.set_busy().access_byte() as i32,
     );
 }
@@ -3091,6 +3286,16 @@ pub unsafe fn load_ldt(selector: i32) -> OrPageFault<()> {
     );
     *segment_limits.offset(LDTR as isize) = descriptor.effective_limit();
     *segment_offsets.offset(LDTR as isize) = descriptor.base();
+    // En Long Mode el descriptor ocupa 16 bytes: los 32 bits altos de la base estan en el segundo
+    #[cfg(feature = "x86_64")]
+    {
+        crate::cpu::x86_64::CPU64.ldtr_base = descriptor.base() as u32 as u64;
+        if is_long_mode_active() {
+            let va = crate::cpu::x86_64::descriptor_address64(selector.raw) + 8;
+            let pa = crate::paging::mmu64::translate_address64(va, false, false, false, true, false)?;
+            crate::cpu::x86_64::CPU64.ldtr_base |= (memory::read32s(pa) as u32 as u64) << 32;
+        }
+    }
     *sreg.offset(LDTR as isize) = selector.raw;
 
     Ok(())
@@ -3137,6 +3342,8 @@ pub unsafe fn set_cr0(cr0: i32) {
         if (*efer & EFER_LME) != 0 && (cr0 & CR0_PG) != 0 {
             if (*efer & EFER_LMA) == 0 {
                 *efer |= EFER_LMA;
+                // Al activar LMA se esta en modo compatibilidad hasta cargar un CS con L=1.
+                crate::cpu::x86_64::CPU64.cs_l = false;
                 crate::cpu::x86_64::sync_legacy_to_x64();
             }
         }
@@ -3183,9 +3390,12 @@ pub unsafe fn set_cr3(cr3: i32) {
 
 /// Devuelve la entrada PDPT para una direccion de 32 bits en modo compatibilidad,
 /// recorriendo PML5[0] (si LA57) y PML4[0]. `None` si alguna entrada no esta presente.
+#[cfg(not(feature = "x86_64"))]
+unsafe fn long_mode_compat_pdpte(_addr: i32) -> Option<u64> { None }
+#[cfg(feature = "x86_64")]
 pub unsafe fn long_mode_compat_pdpte(addr: i32) -> Option<u64> {
     const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
-    let mut table = (*cr.offset(3) as u32 as u64) & ADDR_MASK;
+    let mut table = crate::paging::mmu64::TLB64_CR3 & ADDR_MASK;
     if *cr.offset(4) & CR4_LA57 != 0 {
         let pml5e = memory::read64s(table as u32) as u64;
         if pml5e as i32 & PAGE_TABLE_PRESENT_MASK == 0 {
@@ -3372,9 +3582,78 @@ unsafe fn run_legacy_fallback_in_64bit_mode() {
     let saved_is_32 = *is_32;
     let saved_cs = *sreg.offset(CS as isize);
     *is_32 = true;
+    // Detectar prefijo 0x66 (tamano de operando de 16 bits) antes del opcode: al
+    // devolver los registros, una escritura de 16 bits conserva los bits 16..63.
+    {
+        let rip = crate::cpu::x86_64::CPU64.rip;
+        let mut has66 = false;
+        for i in 0..15u64 {
+            let b = match crate::paging::mmu64::translate_address64(rip + i, false, *cpl == 3, false, false, true) {
+                Ok(pa) => memory::read8(pa),
+                Err(()) => break,
+            };
+            match b {
+                0x66 => has66 = true,
+                0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x67 | 0xF0 | 0xF2 | 0xF3 => {},
+                0x40..=0x4F => {
+                    if b & 8 != 0 {
+                        has66 = false; // REX.W manda sobre 0x66
+                    }
+                },
+                _ => break,
+            }
+        }
+        crate::cpu::x86_64::FALLBACK_OSIZE16 = has66;
+    }
+    {
+        // Registrar una vez cada opcode (y 0F xx) que cae a la via clasica en modo 64
+        // (tambien en release: estas instrucciones pueden calcular mal direcciones).
+        static mut SEEN: [u64; 16] = [0; 16];
+        let rip = crate::cpu::x86_64::CPU64.rip;
+        let rd = |va: u64| match crate::paging::mmu64::translate_address64(va, false, *cpl == 3, false, false, false) {
+            Ok(pa) => memory::read8(pa) as usize,
+            Err(()) => 0xFFFF,
+        };
+        // Saltar prefijos (segmento, 66, 67, LOCK, REP, REX) para identificar el opcode.
+        let mut i = 0u64;
+        let mut has66 = 0usize;
+        while i < 15 {
+            match rd(rip + i) {
+                0x66 => has66 = 512,
+                0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x67 | 0xF0 | 0xF2 | 0xF3 | 0x40..=0x4F => {},
+                _ => break,
+            }
+            i += 1;
+        }
+        let b0 = rd(rip + i);
+        let key = has66 | if b0 == 0x0F { 256 + (rd(rip + i + 1) & 0xFF) } else { b0 & 0xFF };
+        let key = key & 0x3FF;
+        if b0 != 0xFFFF && SEEN[key / 64] & (1 << (key % 64)) == 0 {
+            SEEN[key / 64] |= 1 << (key % 64);
+            let mut b = [0usize; 8];
+            for (j, x) in b.iter_mut().enumerate() {
+                *x = rd(rip + j as u64) & 0xFF;
+            }
+            console_log!(
+                "64-bit via clasica: opcode {}{}{:#04x} (rip={:#x}) bytes={:02x?}",
+                if key & 512 != 0 { "66 " } else { "" },
+                if key & 256 != 0 { "0F " } else { "" },
+                key & 0xFF, rip, b
+            );
+        }
+    }
+    match crate::cpu::x86_64::fallback_compute_mem_addr() {
+        Ok(a) => crate::cpu::x86_64::FALLBACK_MEM_ADDR = a,
+        Err(()) => {
+            // la captura fallo y el fallo ya se entrego
+            *is_32 = saved_is_32;
+            return;
+        },
+    }
     if let Ok(opcode) = read_imm8() {
         run_instruction(opcode | (is_osize_32() as i32) << 8);
     }
+    crate::cpu::x86_64::FALLBACK_MEM_ADDR = None;
     // Si la instruccion cambio de segmento de codigo, el nuevo tamano ya lo fijo ella.
     if *sreg.offset(CS as isize) == saved_cs {
         *is_32 = saved_is_32;
@@ -3385,7 +3664,19 @@ pub unsafe fn cycle_internal() {
     profiler::stat_increment(stat::CYCLE_INTERNAL);
     #[cfg(feature = "x86_64")]
     if is_64bit_mode() {
-        match crate::cpu::x86_64::step64_exclusive_opcode() {
+        let __rip_before = crate::cpu::x86_64::CPU64.rip;
+        let __rsp_before = crate::cpu::x86_64::CPU64.reg64[4];
+        let __r = crate::cpu::x86_64::step64_exclusive_opcode();
+        if DEBUG {
+            let fb = matches!(__r, Ok(false));
+            let i = TRACE64_POS % 64;
+            TRACE64[i] = (__rip_before, __rsp_before, fb);
+            TRACE64_POS = TRACE64_POS.wrapping_add(1);
+        }
+        if DEBUG && !matches!(__r, Ok(false)) {
+            watch64_check(__rip_before);
+        }
+        match __r {
             Ok(true) => {
                 *instruction_counter = (*instruction_counter).wrapping_add(1);
                 return;
@@ -3426,7 +3717,14 @@ pub unsafe fn cycle_internal() {
     let initial_eip = *instruction_pointer;
     let initial_state_flags = *state_flags;
 
-    match tlb_code[(initial_eip as u32 >> 12) as usize] {
+    let jit32_off = match crate::jit::JIT32_MODE {
+        0 => true,
+        1 => *cr & CR0_PG == 0,
+        _ => false,
+    };
+    #[cfg(feature = "x86_64")]
+    let jit32_off = jit32_off || crate::jit::JIT64_DISABLE_MASK & (1 << 29) != 0;
+    match if jit32_off { None } else { tlb_code[(initial_eip as u32 >> 12) as usize] } {
         None => {},
         Some(c) => {
             let c = c.as_ref();
@@ -3554,13 +3852,13 @@ pub unsafe fn cycle_internal() {
         let initial_instruction_counter = *instruction_counter;
         jit_run_interpreted(phys_addr);
 
-        jit::jit_increase_hotness_and_maybe_compile(
+        if !jit32_off { jit::jit_increase_hotness_and_maybe_compile(
             initial_eip,
             phys_addr,
             get_seg_cs() as u32,
             initial_state_flags,
             *instruction_counter - initial_instruction_counter,
-        );
+        ); }
 
         profiler::stat_increment_by(
             stat::RUN_INTERPRETED_STEPS,
@@ -3590,6 +3888,17 @@ unsafe fn jit_run_interpreted(mut phys_addr: u32) {
 
     jit_block_boundary = false;
     let mut i = 0;
+    // Con varias vCPU hay que poder parar en cualquier instruccion: los bucles de espera de un
+    // cerrojo saltan siempre desde el mismo punto y la otra CPU no avanzaria
+    #[cfg(feature = "x86_64")]
+    let smp_limit = if crate::cpu::smp::has_online_aps() {
+        32 + (crate::cpu::smp::slice_jitter() & 127)
+    }
+    else {
+        u32::MAX
+    };
+    #[cfg(not(feature = "x86_64"))]
+    let smp_limit = u32::MAX;
 
     loop {
         if CHECK_MISSED_ENTRY_POINTS {
@@ -3613,6 +3922,9 @@ unsafe fn jit_run_interpreted(mut phys_addr: u32) {
             || Page::page_of(start_eip as u32) != Page::page_of(*instruction_pointer as u32)
                 // Limit the number of iterations, as jumps within the same page are not counted as
                 // block boundaries for the interpreter, but only on the next backwards jump
+            || i >= smp_limit
+            // la instruccion ha saltado a un nucleo de 64 bits (interrupcion, fallo de pagina...)
+            || in_64bit_mode()
             || (i >= INTERPRETER_ITERATION_LIMIT
                 && (start_eip as u32) >= (*instruction_pointer as u32))
         {
@@ -3668,10 +3980,19 @@ pub unsafe fn main_loop() -> f64 {
 
     let start = js::microtick();
 
+    #[cfg(feature = "x86_64")]
+    let several = crate::cpu::smp::has_online_aps();
+    #[cfg(not(feature = "x86_64"))]
+    let several = false;
+
     if *in_hlt {
-        if *flags & FLAG_INTERRUPT != 0 {
+        if *flags & FLAG_INTERRUPT != 0 || several {
             let t = js::run_hardware_timers(*acpi_enabled, start);
             handle_irqs();
+            #[cfg(feature = "x86_64")]
+            if *in_hlt && several {
+                crate::cpu::smp::schedule_next_vcpu();
+            }
             if *in_hlt {
                 profiler::stat_increment(stat::MAIN_LOOP_IDLE);
                 return t;
@@ -3689,6 +4010,10 @@ pub unsafe fn main_loop() -> f64 {
         let now = js::microtick();
         let t = js::run_hardware_timers(*acpi_enabled, now);
         handle_irqs();
+        #[cfg(feature = "x86_64")]
+        if *in_hlt && crate::cpu::smp::has_online_aps() {
+            crate::cpu::smp::schedule_next_vcpu();
+        }
         if *in_hlt {
             return t;
         }
@@ -3700,6 +4025,119 @@ pub unsafe fn main_loop() -> f64 {
 
     return 0.0;
 }
+
+/// Histograma de opcodes ejecutados por el interprete en modo 64 bits (diagnostico)
+#[cfg(feature = "x86_64")]
+pub static mut OPHIST_ON: bool = false;
+/// Muestreo de RIP del invitado (perfilado del sistema emulado): una muestra cada 64 vueltas
+/// del bucle principal (bloque o instruccion interpretada).
+pub static mut RIPSAMP_ON: bool = false;
+static mut RIPSAMP_N: u32 = 0;
+static mut RIPSAMP: Option<std::collections::HashMap<u64, u32>> = None;
+#[no_mangle]
+pub unsafe fn ripsamp_enable(on: bool) { RIPSAMP_ON = on; }
+#[inline(never)]
+#[allow(static_mut_refs)]
+unsafe fn ripsamp_record(rip: u64) {
+    RIPSAMP.get_or_insert_with(std::collections::HashMap::new).entry(rip).and_modify(|c| *c += 1).or_insert(1);
+}
+#[no_mangle]
+#[allow(static_mut_refs)]
+#[cfg(feature = "x86_64")]
+pub unsafe fn ripsamp_text() -> u32 {
+    use std::fmt::Write;
+    let mut out = String::new();
+    if let Some(m) = RIPSAMP.as_ref() {
+        let mut v: Vec<(u32, u64)> = m.iter().map(|(r, c)| (*c, *r)).collect();
+        v.sort_by(|a, b| b.cmp(a));
+        let total: u64 = v.iter().map(|x| x.0 as u64).sum();
+        let _ = writeln!(out, "total {}", total);
+        for (c, r) in v.iter().take(3000) {
+            let _ = writeln!(out, "{:x} {}", r, c);
+        }
+    }
+    let bytes = out.into_bytes();
+    let n = bytes.len() as u32;
+    IRQ_RING_TEXT.clear();
+    IRQ_RING_TEXT.extend_from_slice(&n.to_le_bytes());
+    IRQ_RING_TEXT.extend_from_slice(&bytes);
+    IRQ_RING_TEXT.as_ptr() as u32
+}
+#[cfg(feature = "x86_64")]
+pub static mut OPHIST: [u32; 4096] = [0; 4096];
+
+#[no_mangle]
+#[cfg(feature = "x86_64")]
+pub unsafe fn ophist_enable(on: bool) { OPHIST_ON = on; }
+
+#[cfg(feature = "x86_64")]
+pub unsafe fn ophist_record_pub(rip: u64, is_user: bool) { ophist_record(rip, is_user) }
+
+#[cfg(feature = "x86_64")]
+unsafe fn ophist_record(rip: u64, is_user: bool) {
+    static mut N: u32 = 0;
+    N = N.wrapping_add(1);
+    if N & 31 != 0 { return; }
+    let _ = is_user;
+    let c = &crate::cpu::x86_64::CPU64;
+    if !(c.rip_cache_valid && c.rip_cache_page == rip & !0xFFF) { return; }
+    let p = c.rip_cache_phys_base | (rip as u32 & 0xFFF);
+    if (p & 0xFFF) > 0xFF0 { return; }
+    let mut i = 0;
+    let mut b = memory::read8(p) as u8;
+    let mut pfx = 0u32;
+    while matches!(b, 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3 | 0x2E | 0x3E | 0x26 | 0x36 | 0x64 | 0x65) && i < 6 {
+        if b == 0x66 { pfx = 1 } else if b == 0xF3 { pfx = 2 } else if b == 0xF2 { pfx = 3 }
+        i += 1;
+        b = memory::read8(p + i) as u8;
+    }
+    if (0x40..=0x4F).contains(&b) { i += 1; b = memory::read8(p + i) as u8; }
+    let key = if b == 0x0F {
+        let o = memory::read8(p + i + 1) as u32;
+        if o == 0x38 { 1280 + (memory::read8(p + i + 2) as u32) } else if o == 0x3A { 1536 + (memory::read8(p + i + 2) as u32) } else { 256 + o }
+    } else if b == 0xC5 {
+        512 + memory::read8(p + i + 2) as u32
+    } else if b == 0xC4 {
+        let map = memory::read8(p + i + 1) & 0x1F;
+        let o = memory::read8(p + i + 3) as u32;
+        match map { 1 => 512 + o, 2 => 768 + o, 3 => 1024 + o, _ => 1792 + o }
+    } else { b as u32 };
+    let _ = pfx;
+    // opcodes de grupo: separar por el campo reg del ModRM (clave 4096 + op*8 + reg)
+    let grp = matches!(b, 0x80 | 0x81 | 0x83 | 0xC0 | 0xC1 | 0xD0 | 0xD1 | 0xD2 | 0xD3 | 0xF6 | 0xF7 | 0xFE | 0xFF | 0x8F | 0xC6 | 0xC7);
+    if grp {
+        let reg = (memory::read8(p + i + 1) as u32 >> 3) & 7;
+        OPHIST[(2048 + ((b as u32) << 3 | reg)) as usize] += 1;
+    }
+    else {
+        OPHIST[(key & 2047) as usize] += 1;
+    }
+}
+
+#[no_mangle]
+#[cfg(feature = "x86_64")]
+pub unsafe fn ophist_text() -> u32 {
+    use std::fmt::Write;
+    let mut v: Vec<(u32, usize)> = (0..4096).map(|k| (OPHIST[k], k)).filter(|x| x.0 > 0).collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    let total: u64 = v.iter().map(|x| x.0 as u64).sum();
+    let mut out = String::new();
+    let _ = writeln!(out, "total {}", total);
+    for (n, k) in v.iter().take(70) {
+        let name = if *k >= 2048 { format!("{:02x} /{}", (k - 2048) >> 3, (k - 2048) & 7) } else { match k >> 8 { 0 => format!("{:02x}", k & 255), 1 => format!("0f {:02x}", k & 255), 2 => format!("VEX.0f {:02x}", k & 255), 3 => format!("VEX.0f38 {:02x}", k & 255), 4 => format!("VEX.0f3a {:02x}", k & 255), 5 => format!("0f38 {:02x}", k & 255), 6 => format!("0f3a {:02x}", k & 255), _ => format!("VEX.? {:02x}", k & 255) } };
+        let _ = writeln!(out, "{:6.2}% {}", 100.0 * *n as f64 / total.max(1) as f64, name);
+    }
+    #[allow(static_mut_refs)]
+    {
+        IRQ_RING_TEXT.clear();
+        IRQ_RING_TEXT.extend_from_slice(&(out.len() as u32).to_le_bytes());
+        IRQ_RING_TEXT.extend_from_slice(out.as_bytes());
+        IRQ_RING_TEXT.as_ptr() as u32
+    }
+}
+
+#[cfg(feature = "x86_64")]
+pub unsafe fn cycle_64bit_fallback_pub() { cycle_64bit_fallback() }
 
 #[cfg(feature = "x86_64")]
 #[inline(never)]
@@ -3724,10 +4162,166 @@ unsafe fn cycle_64bit_fallback() {
     };
     *eip_phys = (phys_rip ^ prev_eip as u32) as i32;
     *last_virt_eip = prev_eip & !0xFFF;
+    IN_64BIT_FALLBACK = true;
     run_legacy_fallback_in_64bit_mode();
+    IN_64BIT_FALLBACK = false;
     *instruction_counter = (*instruction_counter).wrapping_add(1);
     crate::cpu::x86_64::sync_legacy_step_to_x64(prev_eip, &prev_reg32);
 }
+
+#[cfg(feature = "x86_64")]
+#[derive(Clone, Copy)]
+struct Snap64 {
+    reg: [u64; 16],
+    rip: u64,
+    rflags: u64,
+    xmm: [reg128; 16],
+    ymm_hi: [reg128; 16],
+}
+
+#[cfg(feature = "x86_64")]
+unsafe fn snap64() -> Snap64 {
+    let c = &mut crate::cpu::x86_64::CPU64;
+    let fl = c.lazy_flags.materialize_into_rflags(c.rflags);
+    Snap64 { reg: c.reg64, rip: c.rip, rflags: fl, xmm: c.reg_xmm, ymm_hi: c.reg_ymm_hi }
+}
+
+#[cfg(feature = "x86_64")]
+unsafe fn restore64(s: &Snap64) {
+    let c = &mut crate::cpu::x86_64::CPU64;
+    c.reg64 = s.reg;
+    c.rip = s.rip;
+    c.rflags = s.rflags;
+    c.lazy_flags.set_materialized(s.rflags);
+    c.reg_xmm = s.xmm;
+    c.reg_ymm_hi = s.ymm_hi;
+    crate::cpu::x86_64::invalidate_rip_cache();
+}
+
+/// Ejecuta el bloque JIT64, luego repite las mismas instrucciones con el interprete desde el
+/// estado inicial y compara. Se queda con el resultado del interprete.
+#[cfg(feature = "x86_64")]
+unsafe fn jit64_verify_dispatch(cur_rip: u64, is_user: bool) -> bool {
+    static mut REPORTED: u32 = 0;
+    let pre = snap64();
+    let ic0 = *instruction_counter;
+    memory::WLOG.clear();
+    memory::WLOG_SIDE = false;
+    memory::WLOG_ON = true;
+    let ok = crate::jit::jit64_try_dispatch(cur_rip, is_user);
+    memory::WLOG_ON = false;
+    if !ok {
+        // Un bloque que se detiene en un fallo de pagina ya ha ejecutado (y confirmado) sus
+        // instrucciones anteriores: RIP ha cambiado y el bucle principal no debe volver a
+        // despachar el bloque de `cur_rip` desde este estado (corrompia el nucleo).
+        return crate::cpu::x86_64::CPU64.rip != cur_rip;
+    }
+    let idx = crate::jit::JIT64_LAST_INDEX as usize;
+    // cada bloque se verifica solo sus primeras ejecuciones (si no, el arranque es eterno)
+    if crate::jit::JIT64_VERIFY_TIMES[idx] >= 4 || crate::jit::JIT64_BLOCK_INTERP[idx] {
+        return true;
+    }
+    if memory::WLOG_SIDE {
+        // E/S o MMIO: no se puede repetir con el interprete sin efectos dobles
+        return true;
+    }
+    crate::jit::JIT64_VERIFY_TIMES[idx] = crate::jit::JIT64_VERIFY_TIMES[idx].saturating_add(1);
+    let count = crate::jit::JIT64_BLOCK_COUNT[idx];
+    let post_jit = snap64();
+    let ic_jit = *instruction_counter;
+    // valores escritos por el JIT y deshacer sus escrituras
+    let jit_log = std::mem::take(&mut memory::WLOG);
+    let mut jit_vals: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
+    let mut orig: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
+    for &(a, _) in jit_log.iter() {
+        jit_vals.insert(a, *memory::mem8.offset(a as isize));
+    }
+    for &(a, old) in jit_log.iter().rev() {
+        *memory::mem8.offset(a as isize) = old;
+        orig.insert(a, old);
+    }
+    full_clear_tlb();
+    restore64(&pre);
+    memory::WLOG.clear();
+    memory::WLOG_ON = true;
+    let mut steps = 0;
+    // con bucles dentro del bloque se ejecutan muchas mas instrucciones que su longitud
+    let _ = count;
+    let target = ic_jit.wrapping_sub(ic0).min(1 << 20).max(1);
+    while steps < target {
+        match crate::cpu::x86_64::step64_exclusive_opcode() {
+            Ok(true) => {},
+            Ok(false) => cycle_64bit_fallback(),
+            Err(()) => break,
+        }
+        steps += 1;
+    }
+    memory::WLOG_ON = false;
+    let int_log = std::mem::take(&mut memory::WLOG);
+    for &(a, old) in int_log.iter().rev() {
+        if !jit_vals.contains_key(&a) {
+            orig.insert(a, old);
+        }
+    }
+    *instruction_counter = ic0.wrapping_add(steps);
+    let post_int = snap64();
+    let mut diff = String::new();
+    use std::fmt::Write;
+    if post_int.rip != post_jit.rip {
+        let _ = write!(diff, " rip int={:#x} jit={:#x}", post_int.rip, post_jit.rip);
+    }
+    for r in 0..16 {
+        if post_int.reg[r] != post_jit.reg[r] {
+            let _ = write!(diff, " r{}: int={:#x} jit={:#x}", r, post_int.reg[r], post_jit.reg[r]);
+        }
+    }
+    if (post_int.rflags ^ post_jit.rflags) & 0x8C5 != 0 {
+        let _ = write!(diff, " flags int={:#x} jit={:#x}", post_int.rflags & 0x8D5, post_jit.rflags & 0x8D5);
+    }
+    for r in 0..16 {
+        if post_int.xmm[r].u64 != post_jit.xmm[r].u64 {
+            let _ = write!(diff, " xmm{}: int={:x?} jit={:x?}", r, post_int.xmm[r].u64, post_jit.xmm[r].u64);
+        }
+    }
+    for r in 0..16 {
+        if post_int.ymm_hi[r].u64 != post_jit.ymm_hi[r].u64 {
+            let _ = write!(diff, " ymmhi{}: int={:x?} jit={:x?}", r, post_int.ymm_hi[r].u64, post_jit.ymm_hi[r].u64);
+        }
+    }
+    let mut nmem = 0;
+    let mut addrs: Vec<u32> = orig.keys().copied().collect();
+    addrs.sort();
+    for a in addrs {
+        let iv = *memory::mem8.offset(a as isize);
+        let jv = *jit_vals.get(&a).unwrap_or(&orig[&a]);
+        if iv != jv {
+            if nmem < 8 {
+                let _ = write!(diff, " mem[{:#x}] int={:02x} jit={:02x} orig={:02x}", a, iv, jv, orig[&a]);
+            }
+            nmem += 1;
+        }
+    }
+    if nmem > 8 {
+        let _ = write!(diff, " (+{} bytes)", nmem - 8);
+    }
+    if !diff.is_empty() && REPORTED < 60 {
+        REPORTED += 1;
+        let mut bytes = String::new();
+        if let Ok(p) = crate::paging::mmu64::translate_address64(cur_rip, false, is_user, false, false, false) {
+            for k in 0..32u32 {
+                let _ = write!(bytes, "{:02x}", memory::read8(p + k));
+            }
+        }
+        console_log!(
+            "JIT64-VERIFY rip={:#x} n={} pasos={} ic_jit={} fl={:#x} bytes: {}|{}",
+            cur_rip, count, steps, ic_jit.wrapping_sub(ic0), pre.rflags, bytes, diff
+        );
+    }
+    true
+}
+
+#[cfg(feature = "x86_64")]
+static mut JIT64_PREV_JUMPED: bool = true;
 
 pub unsafe fn do_many_cycles_native() {
     profiler::stat_increment(stat::DO_MANY_CYCLES);
@@ -3735,36 +4329,110 @@ pub unsafe fn do_many_cycles_native() {
     let initial_instruction_counter = *instruction_counter;
     #[cfg(feature = "x86_64")]
     if is_64bit_mode() {
+        let mut irq_poll_counter: u32 = 0;
         while (*instruction_counter).wrapping_sub(initial_instruction_counter) < LOOP_COUNTER as u32
             && !*in_hlt
         {
+            // Entregar IRQ pendientes con frecuencia: si solo se hace entre lotes (tras
+            // run_hardware_timers), la IRQ0 del PIT siempre esta pendiente en ese momento y,
+            // por prioridad, las del PIC esclavo (disco IRQ14) nunca llegan a entregarse.
+            irq_poll_counter += 1;
+            if irq_poll_counter >= 512 {
+                irq_poll_counter = 0;
+                IRQ_CHECK_PENDING = true;
+                // Fin del turno de esta vCPU (tambien si solo ejecuta bloques compilados)
+                if !STI_SHADOW && crate::cpu::smp::has_online_aps() {
+                    irq_poll_counter = crate::cpu::smp::slice_jitter() & 255;
+                    crate::cpu::smp::SLICE64_LEFT -= 1;
+                    if crate::cpu::smp::SLICE64_LEFT == 0 {
+                        crate::cpu::smp::SLICE64_LEFT = 16 + (crate::cpu::smp::slice_jitter() & 15);
+                        crate::cpu::smp::schedule_next_vcpu();
+                        JIT64_PREV_JUMPED = true;
+                    }
+                }
+            }
+            let sti_shadow = STI_SHADOW;
+            if sti_shadow {
+                // la instruccion siguiente a STI se interpreta sola; despues, sondear
+                STI_SHADOW = false;
+                IRQ_CHECK_PENDING = true;
+                JIT64_PREV_JUMPED = false;
+            }
+            else if IRQ_CHECK_PENDING {
+                IRQ_CHECK_PENDING = false;
+                if is_64bit_mode() {
+                    crate::cpu::x86_64::sync_x64_if_to_legacy_pub();
+                }
+                handle_irqs();
+                JIT64_PREV_JUMPED = true;
+                if *in_hlt {
+                    break;
+                }
+            }
             if !is_64bit_mode() {
                 cycle_internal();
                 continue;
             }
             let cur_rip = crate::cpu::x86_64::CPU64.rip;
             let is_user = *cpl == 3;
-            if crate::jit::jit64_try_dispatch(cur_rip, is_user) {
+            if crate::jit::JIT64_VERIFY && !sti_shadow {
+                if jit64_verify_dispatch(cur_rip, is_user) {
+                    continue;
+                }
+            }
+            if RIPSAMP_ON {
+                RIPSAMP_N = RIPSAMP_N.wrapping_add(1);
+                if RIPSAMP_N & 63 == 0 {
+                    ripsamp_record(cur_rip);
+                }
+            }
+            // Los bloques empiezan en destinos de salto (o tras otro bloque): no intentar el
+            // despacho en cada instruccion interpretada secuencial (era ~20% del tiempo)
+            if JIT64_PREV_JUMPED && crate::jit::jit64_try_dispatch(cur_rip, is_user) {
+                JIT64_PREV_JUMPED = true;
+                irq_poll_counter += crate::jit::JIT64_CHAIN_MAX.saturating_sub(crate::jit::JIT64_CHAIN_LEFT);
+                if DEBUG {
+                    // Bloque JIT64 ejecutado: se marca con rsp = u64::MAX
+                    let i = TRACE64_POS % 64;
+                    TRACE64[i] = (cur_rip, u64::MAX, false);
+                    TRACE64_POS = TRACE64_POS.wrapping_add(1);
+                }
                 continue;
             }
-            match crate::cpu::x86_64::step64_exclusive_opcode() {
+            if JIT64_PREV_JUMPED {
+                // se va a interpretar un destino de salto: candidato a inicio de bloque
+                crate::jit::jit64_note_target(cur_rip, is_user);
+            }
+            let __rsp_before = crate::cpu::x86_64::CPU64.reg64[4];
+            let __r = crate::cpu::x86_64::step64_exclusive_opcode();
+            if DEBUG {
+                let i = TRACE64_POS % 64;
+                TRACE64[i] = (cur_rip, __rsp_before, matches!(__r, Ok(false)));
+                TRACE64_POS = TRACE64_POS.wrapping_add(1);
+            }
+            if DEBUG && !matches!(__r, Ok(false)) {
+                watch64_check(cur_rip);
+            }
+            if crate::jit::JIT64_STATS_ON { crate::jit::JIT64_STATS[7] += 1; }
+            JIT64_PREV_JUMPED = crate::cpu::x86_64::CPU64.rip.wrapping_sub(cur_rip) > 15;
+            match __r {
                 Ok(true) => {
                     let next_ic = (*instruction_counter).wrapping_add(1);
                     *instruction_counter = next_ic;
                     if (next_ic & 63) == 0 {
                         crate::jit::jit64_record_hotness(cur_rip, is_user);
                     }
-                    if (next_ic & 255) == 0 && crate::cpu::smp::has_online_aps() {
-                        crate::cpu::smp::schedule_next_vcpu();
-                    }
                 },
                 Err(()) => {},
                 Ok(false) => cycle_64bit_fallback(),
             }
-            if *in_hlt && crate::cpu::smp::has_online_aps() {
+            if (*in_hlt || crate::cpu::smp::YIELD) && crate::cpu::smp::has_online_aps() {
+                crate::cpu::smp::YIELD = false;
                 crate::cpu::smp::schedule_next_vcpu();
+                JIT64_PREV_JUMPED = true;
             }
         }
+        crate::jit::jit64_flush_batch();
         return;
     }
     while (*instruction_counter).wrapping_sub(initial_instruction_counter) < LOOP_COUNTER as u32
@@ -3772,8 +4440,16 @@ pub unsafe fn do_many_cycles_native() {
     {
         cycle_internal();
         #[cfg(feature = "x86_64")]
-        if ((*instruction_counter & 255) == 0 || *in_hlt) && crate::cpu::smp::has_online_aps() {
-            crate::cpu::smp::schedule_next_vcpu();
+        if is_64bit_mode() {
+            return; // seguir en el bucle de 64 bits, con su JIT
+        }
+        #[cfg(feature = "x86_64")]
+        if crate::cpu::smp::has_online_aps() {
+            crate::cpu::smp::SLICE_LEFT -= 1;
+            if crate::cpu::smp::SLICE_LEFT == 0 || *in_hlt {
+                crate::cpu::smp::SLICE_LEFT = 8 + (crate::cpu::smp::slice_jitter() & 15);
+                crate::cpu::smp::schedule_next_vcpu();
+            }
         }
     }
 }
@@ -4985,7 +5661,12 @@ pub unsafe fn store_current_tsc() { *current_tsc = read_tsc(); }
 #[no_mangle]
 pub unsafe fn handle_irqs() {
     if *flags & FLAG_INTERRUPT != 0 {
-        if let Some(irq) = pic::pic_acknowledge_irq() {
+        // El PIC clasico solo esta conectado a la primera CPU
+        #[cfg(feature = "x86_64")]
+        let pic_irq = if crate::cpu::smp::SMP.active_vcpu == 0 { pic::pic_acknowledge_irq() } else { None };
+        #[cfg(not(feature = "x86_64"))]
+        let pic_irq = pic::pic_acknowledge_irq();
+        if let Some(irq) = pic_irq {
             pic_call_irq(irq)
         }
         else if *acpi_enabled {
@@ -5010,6 +5691,8 @@ pub unsafe fn handle_irqs_not_in_jit() {
 }
 
 unsafe fn pic_call_irq(interrupt_nr: u8) {
+    #[cfg(feature = "x86_64")]
+    if interrupt_nr & 7 >= 6 && interrupt_nr >= 0x28 { irq_ring_add(b'D', interrupt_nr); }
     *previous_ip = *instruction_pointer; // XXX: What if called after instruction (port IO)
     if *in_hlt {
         js::stop_idling();
@@ -5018,25 +5701,151 @@ unsafe fn pic_call_irq(interrupt_nr: u8) {
     call_interrupt_vector(interrupt_nr as i32, false, None);
 }
 
+/// En modo 64 bits una IRQ no puede entregarse en mitad de una instruccion (p. ej. dentro
+/// de un IN/OUT o de un REP INS, o durante la via clasica, cuya sincronizacion posterior
+/// sobrescribiria RIP/RSP y perderia la interrupcion). Se aplaza al limite de instruccion.
+#[cfg(feature = "x86_64")]
+pub static mut IRQ_CHECK_PENDING: bool = false;
+/// STI acaba de activar las interrupciones: ejecutar una instruccion mas y entonces atenderlas.
+/// Los nucleos esperan con `sti; hlt` o `sti; mwait; cli`: si solo se sondea cada N bloques, la
+/// ventana de una instruccion puede no coincidir nunca con el sondeo.
+#[cfg(feature = "x86_64")]
+pub static mut STI_SHADOW: bool = false;
+#[cfg(feature = "x86_64")]
+pub static mut IN_64BIT_FALLBACK: bool = false;
+
+/// Anillo de diagnostico de eventos de IRQ 14/15 (disco): (tipo, irq, rip, IF, estado PIC)
+#[cfg(feature = "x86_64")]
+pub static mut IRQ_RING: [(u8, u8, u64, u8, [u8; 8], u32); 256] = [(0, 0, 0, 0, [0; 8], 0); 256];
+#[cfg(feature = "x86_64")]
+pub static mut IRQ_RING_FROZEN: bool = false;
+#[cfg(feature = "x86_64")]
+pub static mut IRQ_RING_POS: usize = 0;
+
+#[cfg(feature = "x86_64")]
+pub unsafe fn irq_ring_add(kind: u8, irq: u8) {
+    if IRQ_RING_FROZEN { return; }
+    let i = IRQ_RING_POS % 256;
+    IRQ_RING[i] = (
+        kind,
+        irq,
+        crate::cpu::x86_64::CPU64.rip,
+        ((*flags & FLAG_INTERRUPT) != 0) as u8 | ((crate::cpu::x86_64::CPU64.rflags as i32 & FLAG_INTERRUPT != 0) as u8) << 1
+            | (crate::cpu::x86_64::CPU64.in_instruction as u8) << 2 | (*in_hlt as u8) << 3,
+        pic::debug_state(),
+        *instruction_counter,
+    );
+    IRQ_RING_POS += 1;
+}
+
+#[cfg(feature = "x86_64")]
+static mut IRQ_RING_TEXT: Vec<u8> = Vec::new();
+
+/// Estado basico de la CPU como texto (para el arnes)
+#[no_mangle]
+#[cfg(feature = "x86_64")]
+pub unsafe fn dbg_cpu_text() -> u32 {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = write!(out, "lm={} m64={} rip={:#x} eip={:#x} cpl={} cr0={:#x} cr3={:#x} ic={} hlt={} IF={} pm={}",
+        is_long_mode_active(), is_64bit_mode(), crate::cpu::x86_64::CPU64.rip, *instruction_pointer,
+        *cpl, *cr, *cr.offset(3), *instruction_counter, *in_hlt, *flags & FLAG_INTERRUPT != 0, *protected_mode);
+    if let Ok(p) = crate::paging::mmu64::translate_address64(crate::cpu::x86_64::CPU64.rip, false, false, false, false, false) {
+        let _ = write!(out, " bytes:");
+        for k in 0..8u32 { let _ = write!(out, " {:02x}", memory::read8(p + k)); }
+    }
+    let st = crate::jit::JIT64_STATS;
+    let _ = write!(out, " jit64[bloques={} compil={} vaciados={} instr_bloques={} lect_lentas={} escr_lentas={} eval_cc={} interp={} dc_hit={} dc_miss={} miss_sinpag={} miss_sinbloque={} dispatch_llamadas={} encadenados={}] lentas_por={:?}", st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10], st[11], st[12], st[14], crate::cpu::x86_64::JIT64_SLOWWHY);
+    let _ = write!(out, " regs:");
+    for r in 0..16 { let _ = write!(out, " {:x}", crate::cpu::x86_64::CPU64.reg64[r]); }
+    let _ = write!(out, " salidas={:?} salidas_instr={:?} transiciones={:?} fallos_dc={:?}", crate::jit::JIT64_EXIT_HIST, crate::jit::JIT64_EXIT_INSNS, crate::jit::JIT64_TRANS, crate::jit::JIT64_MISS);
+    #[allow(static_mut_refs)]
+    {
+        IRQ_RING_TEXT.clear();
+        IRQ_RING_TEXT.extend_from_slice(&(out.len() as u32).to_le_bytes());
+        IRQ_RING_TEXT.extend_from_slice(out.as_bytes());
+        IRQ_RING_TEXT.as_ptr() as u32
+    }
+}
+
+/// Devuelve un puntero a [len: u32][texto] con el contenido del anillo (para el arnes)
+#[no_mangle]
+#[cfg(feature = "x86_64")]
+pub unsafe fn irq_ring_text() -> u32 {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "IRQ-RING total={}", IRQ_RING_POS);
+    for k in 0..256 {
+        let idx = (IRQ_RING_POS + k) % 256;
+        let (kind, irq, rip, fl, st, ic) = IRQ_RING[idx];
+        if kind == 0 { continue; }
+        let _ = writeln!(out,
+            "IRQ-EV {} irq={:#x} rip={:#x} IF(leg/64/ininst/hlt)={:04b} M[irr={:02x} isr={:02x} imr={:02x} val={:02x}] S[irr={:02x} isr={:02x} imr={:02x} val={:02x}] ic={}",
+            kind as char, irq, rip, fl, st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], ic
+        );
+    }
+    #[allow(static_mut_refs)]
+    {
+        IRQ_RING_TEXT.clear();
+        IRQ_RING_TEXT.extend_from_slice(&(out.len() as u32).to_le_bytes());
+        IRQ_RING_TEXT.extend_from_slice(out.as_bytes());
+        IRQ_RING_TEXT.as_ptr() as u32
+    }
+}
+
+#[no_mangle]
+#[cfg(feature = "x86_64")]
+pub unsafe fn irq_ring_dump() {
+    console_log!("IRQ-RING total={}", IRQ_RING_POS);
+    for k in 0..256 {
+        let idx = (IRQ_RING_POS + k) % 256;
+        let (kind, irq, rip, fl, st, ic) = IRQ_RING[idx];
+        if kind == 0 { continue; }
+        console_log!(
+            "IRQ-EV {} irq={} rip={:#x} IF(leg/64/ininst/hlt)={:04b} M[irr={:02x} isr={:02x} imr={:02x} val={:02x}] S[irr={:02x} isr={:02x} imr={:02x} val={:02x}] ic={}",
+            kind as char, irq, rip, fl, st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], ic
+        );
+    }
+}
+
+#[inline(always)]
+unsafe fn device_irq_changed() {
+    #[cfg(feature = "x86_64")]
+    if is_long_mode_active() && (crate::cpu::x86_64::CPU64.in_instruction || IN_64BIT_FALLBACK) {
+        IRQ_CHECK_PENDING = true;
+        return;
+    }
+    handle_irqs()
+}
+
+pub unsafe fn device_raise_irq_pub(i: u8) { device_raise_irq(i) }
+pub unsafe fn device_lower_irq_pub(i: u8) { device_lower_irq(i) }
+pub unsafe fn device_irq_changed_pub() { device_irq_changed() }
+
 #[no_mangle]
 unsafe fn device_raise_irq(i: u8) {
+    #[cfg(feature = "x86_64")]
+    if i >= 14 { irq_ring_add(b'R', i); }
     pic::set_irq(i);
     if *acpi_enabled {
         ioapic::set_irq(i);
     }
-    handle_irqs()
+    device_irq_changed()
 }
 
 #[no_mangle]
 unsafe fn device_lower_irq(i: u8) {
+    #[cfg(feature = "x86_64")]
+    if i >= 14 { irq_ring_add(b'L', i); }
     pic::clear_irq(i);
     if *acpi_enabled {
         ioapic::clear_irq(i);
     }
-    handle_irqs()
+    device_irq_changed()
 }
 
 pub fn io_port_read8(port: i32) -> i32 {
+    unsafe { memory::wlog_side() };
     unsafe {
         match port {
             0x20 => pic::port20_read() as i32,
@@ -5049,18 +5858,43 @@ pub fn io_port_read8(port: i32) -> i32 {
         }
     }
 }
-pub fn io_port_read16(port: i32) -> i32 { unsafe { js::io_port_read16(port) } }
-pub fn io_port_read32(port: i32) -> i32 { unsafe { js::io_port_read32(port) } }
+pub fn io_port_read16(port: i32) -> i32 { unsafe { memory::wlog_side(); js::io_port_read16(port) } }
+pub fn io_port_read32(port: i32) -> i32 { unsafe { memory::wlog_side(); js::io_port_read32(port) } }
 
 pub fn io_port_write8(port: i32, value: i32) {
+    unsafe { memory::wlog_side() };
     unsafe {
+        #[cfg(feature = "x86_64")]
+        match port {
+            0x1F7 => irq_ring_add(b'C', value as u8),
+            0xC020 => irq_ring_add(b'B', value as u8),
+            0x3F6 => {
+                irq_ring_add(b'S', value as u8);
+                // el primer SRST en modo largo es el sondeo normal de libata; el segundo, la
+                // recuperacion de errores tras el timeout: congelar el anillo ahi
+                static mut SRST_LM: u32 = 0;
+                if value & 4 != 0 && is_long_mode_active() {
+                    SRST_LM += 1;
+                    if SRST_LM >= 2 { IRQ_RING_FROZEN = true; }
+                }
+            },
+            _ => {},
+        }
         match port {
             0x20 | 0x21 | 0xA0 | 0xA1 | 0x4D0 | 0x4D1 => {
                 match port {
                     0x20 => pic::port20_write(value as u8),
                     0x21 => pic::port21_write(value as u8),
-                    0xA0 => pic::portA0_write(value as u8),
-                    0xA1 => pic::portA1_write(value as u8),
+                    0xA0 => {
+                        pic::portA0_write(value as u8);
+                        #[cfg(feature = "x86_64")]
+                        irq_ring_add(b'E', value as u8);
+                    },
+                    0xA1 => {
+                        pic::portA1_write(value as u8);
+                        #[cfg(feature = "x86_64")]
+                        irq_ring_add(b'M', value as u8);
+                    },
                     0x4D0 => pic::port4D0_write(value as u8),
                     0x4D1 => pic::port4D1_write(value as u8),
                     _ => dbg_assert!(false),
@@ -5071,8 +5905,8 @@ pub fn io_port_write8(port: i32, value: i32) {
         }
     }
 }
-pub fn io_port_write16(port: i32, value: i32) { unsafe { js::io_port_write16(port, value) } }
-pub fn io_port_write32(port: i32, value: i32) { unsafe { js::io_port_write32(port, value) } }
+pub fn io_port_write16(port: i32, value: i32) { unsafe { memory::wlog_side(); js::io_port_write16(port, value) } }
+pub fn io_port_write32(port: i32, value: i32) { unsafe { memory::wlog_side(); js::io_port_write32(port, value) } }
 
 #[no_mangle]
 #[cfg(debug_assertions)]
@@ -5095,6 +5929,8 @@ pub unsafe fn check_page_switch(block_addr: u32, next_block_addr: u32) {
 
 #[no_mangle]
 pub unsafe fn reset_cpu() {
+    #[cfg(feature = "x86_64")]
+    crate::cpu::smp::reset();
     for i in 0..8 {
         *segment_is_null.offset(i) = false;
         *segment_limits.offset(i) = 0;
@@ -5137,6 +5973,16 @@ pub unsafe fn reset_cpu() {
     *idtr_offset = 0;
 
     *gdtr_size = 0;
+    #[cfg(feature = "x86_64")]
+    {
+        crate::cpu::x86_64::CPU64.gdtr_base = 0;
+        crate::cpu::x86_64::CPU64.idtr_base = 0;
+        // Tras un reinicio (p. ej. triple fault en modo 64) no debe sobrevivir el bit L
+        // de CS: si no, al reactivar Long Mode se decodificaria codigo de 32 bits como 64.
+        crate::cpu::x86_64::CPU64.cs_l = false;
+        crate::cpu::x86_64::CPU64.tr_base = 0;
+        crate::paging::mmu64::tlb64_clear_all();
+    }
     *gdtr_offset = 0;
 
     *cr = 1 << 30 | 1 << 29 | 1 << 4;

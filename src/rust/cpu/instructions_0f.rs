@@ -12,6 +12,7 @@ unsafe fn unimplemented_sse() {
 use crate::config;
 #[cfg(feature = "x86_64")]
 use crate::cpu::apic;
+use crate::cpu::arith::{lzcnt16, lzcnt32, tzcnt16, tzcnt32};
 use crate::cpu::arith::{
     bsf16, bsf32, bsr16, bsr32, bt_mem, bt_reg, btc_mem, btc_reg, btr_mem, btr_reg, bts_mem,
     bts_reg, cmpxchg16, cmpxchg32, cmpxchg8, popcnt, shld16, shld32, shrd16, shrd32, xadd16,
@@ -225,9 +226,25 @@ pub unsafe fn instr16_0F01_1_mem(addr: i32) { sidt(addr, 0xFFFFFF) }
 pub unsafe fn instr32_0F01_1_mem(addr: i32) { sidt(addr, -1) }
 
 #[no_mangle]
-pub unsafe fn instr16_0F01_2_reg(_r: i32) { trigger_ud(); }
+pub unsafe fn instr16_0F01_2_reg(r: i32) {
+    // XGETBV y XSETBV
+    if r <= 1 {
+        modern_instruction(false);
+    }
+    else {
+        trigger_ud();
+    }
+}
 #[no_mangle]
-pub unsafe fn instr32_0F01_2_reg(_r: i32) { trigger_ud(); }
+pub unsafe fn instr32_0F01_2_reg(r: i32) {
+    // XGETBV y XSETBV
+    if r <= 1 {
+        modern_instruction(false);
+    }
+    else {
+        trigger_ud();
+    }
+}
 
 unsafe fn lgdt(addr: i32, mask: i32) {
     if 0 != *cpl {
@@ -238,6 +255,11 @@ unsafe fn lgdt(addr: i32, mask: i32) {
     let offset = return_on_pagefault!(safe_read32s(addr + 2));
     *gdtr_size = size;
     *gdtr_offset = offset & mask;
+    // CPU64.gdtr_base es la base autoritativa (tambien en Long Mode).
+    #[cfg(feature = "x86_64")]
+    {
+        crate::cpu::x86_64::CPU64.gdtr_base = (*gdtr_offset as u32) as u64;
+    }
 }
 #[no_mangle]
 pub unsafe fn instr16_0F01_2_mem(addr: i32) { lgdt(addr, 0xFFFFFF); }
@@ -258,6 +280,10 @@ unsafe fn lidt(addr: i32, mask: i32) {
     let offset = return_on_pagefault!(safe_read32s(addr + 2));
     *idtr_size = size;
     *idtr_offset = offset & mask;
+    #[cfg(feature = "x86_64")]
+    {
+        crate::cpu::x86_64::CPU64.idtr_base = (*idtr_offset as u32) as u64;
+    }
 }
 #[no_mangle]
 pub unsafe fn instr16_0F01_3_mem(addr: i32) { lidt(addr, 0xFFFFFF); }
@@ -802,15 +828,23 @@ pub unsafe fn instr_0F22(r: i32, creg: i32) {
         3 => set_cr3(data),
         4 => {
             dbg_log!("cr4 <- {:x}", data);
-            if 0 != data as u32
-                & ((1 << 11 | 1 << 12 | 1 << 15 | 1 << 16 | 1 << 19) as u32 | 0xFFC00000)
-            {
+            // En x86-64 se aceptan los bits que anuncia CPUID (UMIP, LA57, FSGSBASE, PCIDE,
+            // OSXSAVE, SMEP, SMAP, PKE, CET); LA57 solo puede cambiar sin Long Mode activo.
+            #[cfg(feature = "x86_64")]
+            let reserved: u32 = (1 << 15 | 1 << 19) as u32 | 0xFF00_0000;
+            #[cfg(not(feature = "x86_64"))]
+            let reserved: u32 = (1 << 11 | 1 << 12 | 1 << 15 | 1 << 16 | 1 << 19) as u32 | 0xFFC00000;
+            #[cfg(feature = "x86_64")]
+            let la57_change_in_lm = is_long_mode_active() && (data ^ *cr.offset(4)) & CR4_LA57 != 0;
+            #[cfg(not(feature = "x86_64"))]
+            let la57_change_in_lm = false;
+            if 0 != data as u32 & reserved || la57_change_in_lm {
                 dbg_log!("trigger_gp: Invalid cr4 bit");
                 trigger_gp(0);
                 return;
             }
             else {
-                if 0 != (*cr.offset(4) ^ data) & (CR4_PGE | CR4_PSE | CR4_PAE) {
+                if 0 != (*cr.offset(4) ^ data) & (CR4_PGE | CR4_PSE | CR4_PAE | CR4_LA57) {
                     full_clear_tlb();
                 }
                 let old_cr4 = *cr.offset(4);
@@ -1232,8 +1266,20 @@ pub unsafe fn instr_0F30() {
             }
         },
         IA32_SYSENTER_CS => *sysenter_cs = low & 0xFFFF,
-        IA32_SYSENTER_EIP => *sysenter_eip = low,
-        IA32_SYSENTER_ESP => *sysenter_esp = low,
+        IA32_SYSENTER_EIP => {
+            *sysenter_eip = low;
+            #[cfg(feature = "x86_64")]
+            {
+                crate::cpu::x86_64::SYSENTER_HI[0] = high as u32;
+            }
+        },
+        IA32_SYSENTER_ESP => {
+            *sysenter_esp = low;
+            #[cfg(feature = "x86_64")]
+            {
+                crate::cpu::x86_64::SYSENTER_HI[1] = high as u32;
+            }
+        },
         IA32_FEAT_CTL => {}, // linux 5.x
         MSR_TEST_CTRL => {}, // linux 5.x
         IA32_APIC_BASE => {
@@ -1273,6 +1319,7 @@ pub unsafe fn instr_0F30() {
                     return;
                 }
                 crate::cpu::x86_64::CPU64.kernel_gs_base = value;
+                crate::cpu::x86_64::evt64("WRMSR KGS", value);
             }
             dbg_log!("GS Base written");
         },
@@ -1293,6 +1340,7 @@ pub unsafe fn instr_0F30() {
                 return;
             }
             crate::cpu::x86_64::CPU64.gs_base = value;
+            crate::cpu::x86_64::evt64("WRMSR GS", value);
         },
         #[cfg(feature = "x86_64")]
         IA32_TSC_AUX => {
@@ -1452,8 +1500,20 @@ pub unsafe fn instr_0F32() {
             high = (val >> 32) as i32;
         },
         IA32_SYSENTER_CS => low = *sysenter_cs,
-        IA32_SYSENTER_EIP => low = *sysenter_eip,
-        IA32_SYSENTER_ESP => low = *sysenter_esp,
+        IA32_SYSENTER_EIP => {
+            low = *sysenter_eip;
+            #[cfg(feature = "x86_64")]
+            {
+                high = crate::cpu::x86_64::SYSENTER_HI[0] as i32;
+            }
+        },
+        IA32_SYSENTER_ESP => {
+            low = *sysenter_esp;
+            #[cfg(feature = "x86_64")]
+            {
+                high = crate::cpu::x86_64::SYSENTER_HI[1] as i32;
+            }
+        },
         IA32_TIME_STAMP_COUNTER => {
             let tsc = read_tsc();
             low = tsc as i32;
@@ -1619,6 +1679,13 @@ pub unsafe fn instr_0F32() {
         MSR_AMD64_LS_CFG => {},    // linux 5.19
         MSR_AMD64_DE_CFG => {},    // linux 6.1
         0x1B0 => { low = 6; },
+        #[cfg(feature = "x86_64")]
+        0x10A => {
+            // IA32_ARCH_CAPABILITIES: RDCL_NO, SKIP_L1DFL_VMENTRY, MDS_NO, TAA_NO,
+            // SBDR_SSDP_NO, FBSDP_NO, PSDP_NO, BHI_NO, PBRSB_NO, GDS_NO, RFDS_NO
+            low = (1 << 0) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 13) | (1 << 14) | (1 << 15)
+                | (1 << 20) | (1 << 24) | (1 << 26) | (1 << 27);
+        },
         0x10A | 0x1D9 | -1073676267i32 => {}, // 0xC0010015 MSR_K7_HWCR
         _ => {
             dbg_log!("Unknown msr: {:x}", index);
@@ -1643,6 +1710,11 @@ pub unsafe fn instr_0F33() {
 #[no_mangle]
 pub unsafe fn instr_0F34() {
     // sysenter
+    #[cfg(feature = "x86_64")]
+    if is_long_mode_active() {
+        crate::cpu::x86_64::sysenter_long_mode();
+        return;
+    }
     let seg = *sysenter_cs & 0xFFFC;
     if !*protected_mode || seg == 0 {
         trigger_gp(0);
@@ -1706,12 +1778,24 @@ pub unsafe fn instr_0F37() {
     // getsec
     undefined_instruction();
 }
+/// Instruccion de 32 bits que solo conoce el interprete de 64 (SSSE3, SSE4, AES, VEX, XSAVE...)
+#[cold]
+#[inline(never)]
+pub unsafe fn modern_instruction(vex: bool) {
+    #[cfg(feature = "x86_64")]
+    crate::cpu::x86_64::compat_interpret(vex);
+    #[cfg(not(feature = "x86_64"))]
+    {
+        let _ = vex;
+        trigger_ud();
+    }
+}
 #[no_mangle]
-pub unsafe fn instr_0F38() { unimplemented_sse(); }
+pub unsafe fn instr_0F38() { modern_instruction(false); }
 #[no_mangle]
 pub unsafe fn instr_0F39() { unimplemented_sse(); }
 #[no_mangle]
-pub unsafe fn instr_0F3A() { unimplemented_sse(); }
+pub unsafe fn instr_0F3A() { modern_instruction(false); }
 #[no_mangle]
 pub unsafe fn instr_0F3B() { unimplemented_sse(); }
 #[no_mangle]
@@ -3585,7 +3669,10 @@ pub unsafe fn instr_0FA2() {
                 }
                 ecx |= 1 << 0;  // SSE3
                 ecx |= 1 << 1;  // PCLMULQDQ
-                ecx |= 1 << 3;  // MONITOR/MWAIT
+                // MONITOR/MWAIT no se anuncia: MWAIT no espera (es un NOP) y con ACPI Linux pasaba a
+                // `sti; mwait` en reposo; las interrupciones no entraban en esa ventana y el
+                // arranque se colgaba (IDE sin respuesta). Con HLT el reposo funciona y no hay que
+                // vigilar escrituras de otras CPU (TIF_POLLING).
                 ecx |= 1 << 9;  // SSSE3
                 ecx |= 1 << 12; // FMA
                 ecx |= 1 << 13; // CMPXCHG16B
@@ -3670,35 +3757,42 @@ pub unsafe fn instr_0FA2() {
                 {
                     ebx |= (1 << 0)  // FSGSBASE
                         | (1 << 3)   // BMI1 (TZCNT/ANDN/BLSR/BLSMSK/BLSI/BEXTR)
-                        | (1 << 4)   // HLE
                         | (1 << 5)   // AVX2
                         | (1 << 8)   // BMI2 (BZHI/MULX/PDEP/PEXT/RORX/SARX/SHLX/SHRX)
                         | (1 << 10)  // INVPCID
-                        | (1 << 11)  // RTM (TSX)
-                        | (1 << 16)  // AVX512F
-                        | (1 << 17)  // AVX512DQ
                         | (1 << 18)  // RDSEED
                         | (1 << 19)  // ADX (ADCX/ADOX)
                         | (1 << 20)  // SMAP
-                        | (1 << 28)  // AVX512CD
-                        | (1 << 29)  // SHA
-                        | (1 << 30)  // AVX512BW
-                        | (1 << 31); // AVX512VL
+                        | (1 << 29); // SHA
+                    // No se anuncian AVX-512 (F/DQ/CD/BW/VL) ni TSX (HLE/RTM): su
+                    // implementacion es parcial y Linux las usaria automaticamente (cripto,
+                    // RAID, memcpy); una instruccion EVEX sin implementar acababa ejecutandose
+                    // como BOUND en la via clasica.
                 }
                 ecx = 0;
                 #[cfg(feature = "x86_64")]
                 {
                     ecx |= (1 << 2)   // UMIP
-                        | (1 << 3)    // PKU
-                        | (1 << 7)    // CET_SS
+                        // PKU no se anuncia: XSAVE no guarda PKRU (componente 9 de la hoja 0xD) y Linux 7
+                        // aborta al entregar una senal si una cosa no cuadra con la otra.
+                        // CET_SS no se anuncia: el kernel activaria shadow stacks.
                         | (1 << 8)    // GFNI
-                        | (1 << 16)   // LA57
+                        // LA57 no se anuncia: con paginacion de 5 niveles el espacio de usuario de
+                        // Ubuntu fallaba (montajes y servicios de systemd) y no aporta nada aqui.
                         | (1 << 22);  // RDPID
                     if (*cr.offset(4) & (1 << 22)) != 0 {
                         ecx |= 1 << 4; // OSPKE
                     }
                 }
                 edx = 0;
+                #[cfg(feature = "x86_64")]
+                {
+                    // IA32_ARCH_CAPABILITIES: se declara una CPU no vulnerable a Meltdown/MDS/
+                    // TAA... Sin esto Linux (y Windows con KVA shadow) activan el aislamiento de
+                    // tablas de paginas: dos cambios de CR3 por cada syscall e interrupcion,
+                    // que en un emulador vacian TLB y cache de despacho del JIT.
+                    edx |= 1 << 29;
+                }
             }
         },
 
@@ -3741,11 +3835,9 @@ pub unsafe fn instr_0FA2() {
                 match sub {
                     0 => {
                         let xcr0 = crate::cpu::x86_64::CPU64.xcr0;
-                        eax = 0xE7; // x87 | SSE | AVX | opmask | ZMM_Hi256 | Hi16_ZMM
-                        let mut sz = if (xcr0 & 0x4) != 0 { 832 } else { 576 };
-                        if (xcr0 & 0xE0) != 0 { sz = 2688; }
-                        ebx = sz;
-                        ecx = 2688;
+                        eax = 0x07; // x87 | SSE | AVX (sin estados AVX-512)
+                        ebx = if (xcr0 & 0x4) != 0 { 832 } else { 576 };
+                        ecx = 832;
                         edx = 0;
                     },
                     1 => {
@@ -3868,6 +3960,41 @@ pub unsafe fn instr_0FA2() {
     }
     else if level != 0 && level != 2 && level != 0x80000000 {
         dbg_log!("cpuid: eax={:08x}", read_reg32(EAX));
+    }
+
+    // Fuera del modo de 64 bits: lo que solo existe o solo se ha probado en 64
+    #[cfg(feature = "x86_64")]
+    if !is_64bit_mode() && !crate::cpu::x86_64::MODERN32 {
+        match level {
+            1 => ecx &= 1 << 0 | 1 << 23 | 1 << 24 | 1 << 30 | 1 << 31, // SSE3, POPCNT, TSC-deadline, RDRAND
+            7 => {
+                ebx &= 1 << 9; // ERMS
+                ecx = 0;
+            },
+            0xD => {
+                eax = 0;
+                ebx = 0;
+                ecx = 0;
+                edx = 0;
+            },
+            0x80000001 => ecx = 0,
+            _ => {},
+        }
+    }
+    #[cfg(feature = "x86_64")]
+    if !is_64bit_mode() {
+        match level {
+            1 => ecx &= !(1 << 13 | 1 << 17 | 1 << 21), // CMPXCHG16B, PCID, x2APIC
+            7 => {
+                ebx &= 1 << 3 | 1 << 5 | 1 << 8 | 1 << 9 | 1 << 19 | 1 << 29; // BMI1/2, AVX2, ERMS, ADX, SHA
+                ecx &= 1 << 8; // GFNI
+            },
+            0x80000001 => {
+                ecx &= 1 << 5; // LZCNT (no LAHF en 64 bits ni PREFETCHW)
+                edx &= !(1 << 11 | 1 << 27); // SYSCALL, RDTSCP
+            },
+            _ => {},
+        }
     }
 
     write_reg32(EAX, eax);
@@ -4021,19 +4148,27 @@ pub unsafe fn instr_0FAE_3_mem(addr: i32) {
     // stmxcsr
     return_on_pagefault!(safe_write32(addr, *mxcsr));
 }
+unsafe fn xsave_instruction() {
+    if *cr.offset(4) & (1 << 18) == 0 {
+        trigger_ud();
+    }
+    else {
+        modern_instruction(false);
+    }
+}
 #[no_mangle]
 pub unsafe fn instr_0FAE_4_reg(_r: i32) { trigger_ud(); }
 #[no_mangle]
 pub unsafe fn instr_0FAE_4_mem(_addr: i32) {
     // xsave
-    undefined_instruction();
+    xsave_instruction();
 }
 pub unsafe fn instr_0FAE_5_reg(_r: i32) {
     // lfence
 }
 pub unsafe fn instr_0FAE_5_mem(_addr: i32) {
     // xrstor
-    undefined_instruction();
+    xsave_instruction();
 }
 #[no_mangle]
 pub unsafe fn instr_0FAE_6_reg(_r: i32) {
@@ -4042,7 +4177,7 @@ pub unsafe fn instr_0FAE_6_reg(_r: i32) {
 #[no_mangle]
 pub unsafe fn instr_0FAE_6_mem(_addr: i32) {
     // xsaveopt
-    undefined_instruction();
+    xsave_instruction();
 }
 #[no_mangle]
 pub unsafe fn instr_0FAE_7_reg(_r: i32) {
@@ -4208,41 +4343,46 @@ pub unsafe fn instr32_0FBB_reg(r1: i32, r2: i32) {
 }
 #[no_mangle]
 pub unsafe fn instr32_0FBB_mem(addr: i32, r: i32) { btc_mem(addr, read_reg32(r)); }
+/// F3 0F BC/BD: TZCNT y LZCNT
+#[inline(always)]
+unsafe fn bit_count_prefix() -> bool {
+    cfg!(feature = "x86_64") && *prefixes & crate::prefix::PREFIX_F3 != 0
+}
 pub unsafe fn instr16_0FBC_mem(addr: i32, r: i32) {
     write_reg16(
         r,
-        bsf16(read_reg16(r), return_on_pagefault!(safe_read16(addr))),
+        if bit_count_prefix() { tzcnt16(0, return_on_pagefault!(safe_read16(addr))) } else { bsf16(read_reg16(r), return_on_pagefault!(safe_read16(addr))) },
     );
 }
 pub unsafe fn instr16_0FBC_reg(r1: i32, r: i32) {
-    write_reg16(r, bsf16(read_reg16(r), read_reg16(r1)));
+    write_reg16(r, if bit_count_prefix() { tzcnt16(0, read_reg16(r1)) } else { bsf16(read_reg16(r), read_reg16(r1)) });
 }
 pub unsafe fn instr32_0FBC_mem(addr: i32, r: i32) {
     write_reg32(
         r,
-        bsf32(read_reg32(r), return_on_pagefault!(safe_read32s(addr))),
+        if bit_count_prefix() { tzcnt32(0, return_on_pagefault!(safe_read32s(addr))) } else { bsf32(read_reg32(r), return_on_pagefault!(safe_read32s(addr))) },
     );
 }
 pub unsafe fn instr32_0FBC_reg(r1: i32, r: i32) {
-    write_reg32(r, bsf32(read_reg32(r), read_reg32(r1)));
+    write_reg32(r, if bit_count_prefix() { tzcnt32(0, read_reg32(r1)) } else { bsf32(read_reg32(r), read_reg32(r1)) });
 }
 pub unsafe fn instr16_0FBD_mem(addr: i32, r: i32) {
     write_reg16(
         r,
-        bsr16(read_reg16(r), return_on_pagefault!(safe_read16(addr))),
+        if bit_count_prefix() { lzcnt16(0, return_on_pagefault!(safe_read16(addr))) } else { bsr16(read_reg16(r), return_on_pagefault!(safe_read16(addr))) },
     );
 }
 pub unsafe fn instr16_0FBD_reg(r1: i32, r: i32) {
-    write_reg16(r, bsr16(read_reg16(r), read_reg16(r1)));
+    write_reg16(r, if bit_count_prefix() { lzcnt16(0, read_reg16(r1)) } else { bsr16(read_reg16(r), read_reg16(r1)) });
 }
 pub unsafe fn instr32_0FBD_mem(addr: i32, r: i32) {
     write_reg32(
         r,
-        bsr32(read_reg32(r), return_on_pagefault!(safe_read32s(addr))),
+        if bit_count_prefix() { lzcnt32(0, return_on_pagefault!(safe_read32s(addr))) } else { bsr32(read_reg32(r), return_on_pagefault!(safe_read32s(addr))) },
     );
 }
 pub unsafe fn instr32_0FBD_reg(r1: i32, r: i32) {
-    write_reg32(r, bsr32(read_reg32(r), read_reg32(r1)));
+    write_reg32(r, if bit_count_prefix() { lzcnt32(0, read_reg32(r1)) } else { bsr32(read_reg32(r), read_reg32(r1)) });
 }
 pub unsafe fn instr16_0FBE_mem(addr: i32, r: i32) {
     write_reg16(r, return_on_pagefault!(safe_read8(addr)) << 24 >> 24);
@@ -4492,7 +4632,15 @@ pub unsafe fn instr_0FCE() { bswap(ESI); }
 #[no_mangle]
 pub unsafe fn instr_0FCF() { bswap(EDI); }
 #[no_mangle]
-pub unsafe fn instr_0FD0() { unimplemented_sse(); }
+pub unsafe fn instr_0FD0() {
+    // ADDSUBPD (66), ADDSUBPS (F2)
+    if *prefixes & (crate::prefix::PREFIX_66 | crate::prefix::PREFIX_F2) != 0 {
+        modern_instruction(false);
+    }
+    else {
+        trigger_ud();
+    }
+}
 #[no_mangle]
 pub unsafe fn instr_0FD1(source: u64, r: i32) {
     // psrlw mm, mm/m64
@@ -5350,7 +5498,15 @@ pub unsafe fn instr_660FEF_mem(addr: i32, r: i32) {
     instr_660FEF(return_on_pagefault!(safe_read128s(addr)), r);
 }
 #[no_mangle]
-pub unsafe fn instr_0FF0() { unimplemented_sse(); }
+pub unsafe fn instr_0FF0() {
+    // LDDQU (F2)
+    if *prefixes & crate::prefix::PREFIX_F2 != 0 {
+        modern_instruction(false);
+    }
+    else {
+        trigger_ud();
+    }
+}
 #[no_mangle]
 pub unsafe fn instr_0FF1(source: u64, r: i32) {
     // psllw mm, mm/m64

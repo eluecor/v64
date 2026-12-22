@@ -349,7 +349,19 @@ CPU.prototype.create_jit_imports = function()
         jit_imports[name] = this.wm.exports[name];
     }
 
+    // tabla de los bloques: los modulos del JIT64 saltan de un bloque a otro con llamadas de cola
+    jit_imports["t"] = this.wm.wasm_table;
+
     this.jit_imports = jit_imports;
+
+    if(this.wm.exports["jit64_set_tailcall"])
+    {
+        // modulo minimo con return_call: (func return_call 0)
+        const tail_call_module = new Uint8Array([
+            0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 0x12, 0, 0x0b,
+        ]);
+        this.wm.exports["jit64_set_tailcall"](WebAssembly.validate(tail_call_module));
+    }
 };
 
 CPU.prototype.wasm_patch = function()
@@ -377,7 +389,6 @@ CPU.prototype.wasm_patch = function()
     this.read8 = get_import("read8");
     this.read16 = get_import("read16");
     this.read32s = get_import("read32s");
-    this.write8 = get_import("write8");
     this.write16 = get_import("write16");
     this.write32 = get_import("write32");
     this.in_mapped_range = get_import("in_mapped_range");
@@ -414,6 +425,7 @@ CPU.prototype.wasm_patch = function()
     this.jit_clear_cache = get_import("jit_clear_cache_js");
     this.jit_dirty_cache = get_import("jit_dirty_cache");
     this.codegen_finalize_finished = get_import("codegen_finalize_finished");
+    this.jit64_batch_finished = this.wm.exports["jit64_batch_finished"];
 
     this.allocate_memory = get_import("allocate_memory");
     this.zero_memory = get_import("zero_memory");
@@ -1028,6 +1040,26 @@ CPU.prototype.init = function(settings, device_bus)
         this.set_jit_config(0, 1);
     }
 
+    if(settings.modern32 !== undefined && this.wm.exports["modern32_set"])
+    {
+        // false: los programas de 32 bits no ven SSSE3, SSE4, AVX, AES...
+        this.wm.exports["modern32_set"](settings.modern32 ? 1 : 0);
+    }
+    if(settings.jit32 !== undefined && this.wm.exports["jit32_set_mode"])
+    {
+        this.wm.exports["jit32_set_mode"](settings.jit32 === true ? 2 : settings.jit32 | 0);
+    }
+
+    // Depuracion del JIT de 64 bits (ver AGENTS.md)
+    if(settings.jit64_disable && this.wm.exports["jit64_set_disable_mask"])
+    {
+        this.wm.exports["jit64_set_disable_mask"](settings.jit64_disable);
+    }
+    if(settings.jit64_verify && this.wm.exports["jit64_set_verify"])
+    {
+        this.wm.exports["jit64_set_verify"](1);
+    }
+
     settings.cpuid_level && this.set_cpuid_level(settings.cpuid_level);
 
     this.acpi_enabled[0] = +settings.acpi;
@@ -1201,7 +1233,7 @@ CPU.prototype.init = function(settings, device_bus)
 
         if(this.acpi_enabled[0])
         {
-            this.devices.acpi = new ACPI(this);
+            this.devices.acpi = new ACPI(this, device_bus);
         }
 
         this.devices.rtc = new RTC(this);
@@ -1730,9 +1762,9 @@ CPU.prototype.fill_cmos = function(rtc, settings)
     rtc.cmos_write(CMOS_EQUIPMENT_INFO, 0x2F);
 
     const smp_cpus = Math.max(1, Math.min(8, (settings.smp_cpus | 0) || 1));
-    if(this.wasm_exports && this.wasm_exports.set_smp_cpus)
+    if(this.wm.exports && this.wm.exports.set_smp_cpus)
     {
-        this.wasm_exports.set_smp_cpus(smp_cpus);
+        this.wm.exports.set_smp_cpus(smp_cpus);
     }
     rtc.cmos_write(CMOS_BIOS_SMP_COUNT, smp_cpus - 1);
 
@@ -1830,6 +1862,41 @@ CPU.prototype.load_bios = function()
             addr &= 0xFFFFF;
             this.mem8[addr] = value;
         }.bind(this));
+};
+
+// Lote de bloques JIT64 en un solo modulo (exporta "0", "1", ...): llamar entre funciones de
+// modulos distintos es mucho mas caro que dentro del mismo.
+CPU.prototype.codegen_finalize_batch = function(batch_id, ptr, len, idx_ptr, count)
+{
+    ptr >>>= 0;
+    len >>>= 0;
+    idx_ptr >>>= 0;
+    const code = new Uint8Array(this.wasm_memory.buffer, ptr, len).slice();
+    const idx = new Uint32Array(this.wasm_memory.buffer, idx_ptr, count).slice();
+    const start_ms = performance.now();
+    WebAssembly.instantiate(code, { "e": this.jit_imports }).then(result => {
+        const tel = this.jit_telemetry || (this.jit_telemetry = {
+            instantiate_count: 0,
+            instantiate_total_ms: 0,
+            instantiate_max_ms: 0,
+            wasm_total_bytes: 0,
+        });
+        const elapsed_ms = performance.now() - start_ms;
+        tel.instantiate_count++;
+        tel.instantiate_total_ms += elapsed_ms;
+        if(elapsed_ms > tel.instantiate_max_ms) tel.instantiate_max_ms = elapsed_ms;
+        tel.wasm_total_bytes += len;
+        const ex = result.instance.exports;
+        for(let k = 0; k < count; k++)
+        {
+            this.wm.wasm_table.set(idx[k] + WASM_TABLE_OFFSET, ex[String(k)]);
+        }
+        this.jit64_batch_finished(batch_id);
+    }, e => {
+        console.error("codegen_finalize_batch: " + e);
+        // liberar los indices: el lote se descarta entero
+        this.wm.exports["jit64_batch_failed"](batch_id);
+    });
 };
 
 CPU.prototype.codegen_finalize = function(wasm_table_index, start, state_flags, ptr, len)
@@ -2014,6 +2081,10 @@ CPU.prototype.run_hardware_timers = function(acpi_enabled, now)
     {
         acpi_time = this.devices.acpi.timer(now);
         apic_time = this.apic_timer(now);
+        if(this.wm.exports["hpet_timer"])
+        {
+            apic_time = Math.min(apic_time, this.wm.exports["hpet_timer"](now));
+        }
     }
 
     return Math.min(pit_time, rtc_time, acpi_time, apic_time);
@@ -2021,7 +2092,20 @@ CPU.prototype.run_hardware_timers = function(acpi_enabled, now)
 
 CPU.prototype.debug_init = function()
 {
-    if(!DEBUG) return;
+    if(!DEBUG)
+    {
+        // Salida de depuracion de SeaBIOS (bios/seabios-debug.bin) tambien sin DEBUG
+        if(this.io)
+        {
+            let line = "";
+            this.io.register_write(0x402, this, function(b)
+            {
+                if(b === 10) { console.log("[SeaBIOS] " + line); line = ""; }
+                else line += String.fromCharCode(b);
+            });
+        }
+        return;
+    }
 
     if(this.io)
     {
@@ -2678,15 +2762,31 @@ CPU.prototype.save_x64_state = function()
     const cpuSize = exports.x64_state_size() >>> 0;
     const hpetPtr = exports.hpet_state_ptr ? exports.hpet_state_ptr() >>> 0 : 0;
     const hpetSize = exports.hpet_state_size ? exports.hpet_state_size() >>> 0 : 0;
+    const extraPtr = exports.x64_extra_capture ? exports.x64_extra_capture() >>> 0 : 0;
     const mem = new Uint8Array(this.wasm_memory.buffer);
-    return {
-        cpu64: mem.slice(cpuPtr, cpuPtr + cpuSize),
-        hpet: hpetSize ? mem.slice(hpetPtr, hpetPtr + hpetSize) : null,
-    };
+    // el serializador de estado no admite objetos planos: [cpu64, hpet, extra]
+    return [
+        mem.slice(cpuPtr, cpuPtr + cpuSize),
+        hpetSize ? mem.slice(hpetPtr, hpetPtr + hpetSize) : null,
+        extraPtr ? mem.slice(extraPtr, extraPtr + 40) : null,
+        this.smp_regions().map(([ptr, size]) => mem.slice(ptr, ptr + size)),
+    ];
+};
+
+/** Memoria con el estado de las vCPU que esperan turno (ninguna con una sola CPU) */
+CPU.prototype.smp_regions = function()
+{
+    const exports = this.wm.exports;
+    if(!exports.smp_state_ptr || exports.get_smp_cpus() <= 1) return [];
+    return [0, 1, 2].map(part => [exports.smp_state_ptr(part) >>> 0, exports.smp_state_size() >>> 0]);
 };
 
 CPU.prototype.restore_x64_state = function(snapshot)
 {
+    if(Array.isArray(snapshot))
+    {
+        snapshot = { cpu64: snapshot[0], hpet: snapshot[1], extra: snapshot[2], smp: snapshot[3] };
+    }
     const exports = this.wm && this.wm.exports;
     if(!snapshot || !exports || !exports.x64_state_ptr || !exports.x64_state_size)
     {
@@ -2695,8 +2795,12 @@ CPU.prototype.restore_x64_state = function(snapshot)
     const cpuPtr = exports.x64_state_ptr() >>> 0;
     const cpuSize = exports.x64_state_size() >>> 0;
     const mem = new Uint8Array(this.wasm_memory.buffer);
-    if(snapshot.cpu64 && snapshot.cpu64.length === cpuSize)
+    if(snapshot.cpu64)
     {
+        if(snapshot.cpu64.length !== cpuSize)
+        {
+            throw new Error("El estado se guardo con una version de v64 incompatible con esta: no se puede restaurar");
+        }
         mem.set(snapshot.cpu64, cpuPtr);
     }
     if(snapshot.hpet && exports.hpet_state_ptr && exports.hpet_state_size)
@@ -2707,6 +2811,27 @@ CPU.prototype.restore_x64_state = function(snapshot)
         {
             mem.set(snapshot.hpet, hpetPtr);
         }
+    }
+    if(snapshot.smp && snapshot.smp.length && exports.smp_state_ptr)
+    {
+        exports.set_smp_cpus(2); // para que smp_regions las enumere; el estado trae el numero real
+        const regions = this.smp_regions();
+        if(!regions.every(([, size], i) => snapshot.smp[i] && snapshot.smp[i].length === size))
+        {
+            throw new Error("El estado se guardo con otra version de v64 y varias vCPU: no se puede restaurar");
+        }
+        regions.forEach(([ptr], i) => mem.set(snapshot.smp[i], ptr));
+    }
+    if(exports.x64_after_restore)
+    {
+        let have_extra = 0;
+        if(snapshot.extra && exports.x64_extra_capture)
+        {
+            const extraPtr = exports.x64_extra_capture() >>> 0;
+            new Uint8Array(this.wasm_memory.buffer).set(snapshot.extra, extraPtr);
+            have_extra = 1;
+        }
+        exports.x64_after_restore(have_extra);
     }
     if(exports.x64_post_restore)
     {

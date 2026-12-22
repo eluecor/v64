@@ -76,19 +76,33 @@ fn local_to_instruction_operand(ctx: &mut JitContext, local: &WasmLocal) -> Inst
 pub fn jit_instruction(ctx: &mut JitContext, instr_flags: &mut u32) {
     ctx.cpu.prefixes = 0;
     ctx.start_of_current_instruction = ctx.cpu.eip;
-    gen::jit::jit(
-        ctx.cpu.read_imm8() as u32 | (ctx.cpu.osize_32() as u32) << 8,
-        ctx,
-        instr_flags,
-    );
+    jit_handle_prefix(ctx, instr_flags);
 }
 
 pub fn jit_handle_prefix(ctx: &mut JitContext, instr_flags: &mut u32) {
-    gen::jit::jit(
-        ctx.cpu.read_imm8() as u32 | (ctx.cpu.osize_32() as u32) << 8,
-        ctx,
-        instr_flags,
-    );
+    let opcode = ctx.cpu.read_imm8();
+    if !jit_modern(ctx, false, opcode) {
+        gen::jit::jit(
+            opcode as u32 | (ctx.cpu.osize_32() as u32) << 8,
+            ctx,
+            instr_flags,
+        );
+    }
+}
+
+/// SSSE3, SSE4, AES, SHA, VEX...: llama al interprete de 64 bits sin terminar el bloque
+fn jit_modern(ctx: &mut JitContext, two_byte: bool, op: u8) -> bool {
+    if !crate::analysis::skip_modern(ctx.cpu, two_byte, op) {
+        return false;
+    }
+    codegen::gen_move_registers_from_locals_to_memory(ctx);
+    ctx.builder.const_i32(ctx.start_of_current_instruction as i32 & 0xFFF);
+    // VEX y XSAVE exigen CR4.OSXSAVE
+    ctx.builder.const_i32((!two_byte || op == 0xAE) as i32);
+    ctx.builder.call_fn2_ret("jit32_compat_step");
+    codegen::gen_move_registers_from_memory_to_locals(ctx);
+    ctx.builder.br_if(ctx.exit_label);
+    true
 }
 
 pub fn jit_handle_segment_prefix(segment: u32, ctx: &mut JitContext, instr_flags: &mut u32) {
@@ -98,10 +112,16 @@ pub fn jit_handle_segment_prefix(segment: u32, ctx: &mut JitContext, instr_flags
 }
 
 pub fn instr16_0F_jit(ctx: &mut JitContext, instr_flags: &mut u32) {
-    gen::jit0f::jit(ctx.cpu.read_imm8() as u32, ctx, instr_flags)
+    let opcode = ctx.cpu.read_imm8();
+    if !jit_modern(ctx, true, opcode) {
+        gen::jit0f::jit(opcode as u32, ctx, instr_flags)
+    }
 }
 pub fn instr32_0F_jit(ctx: &mut JitContext, instr_flags: &mut u32) {
-    gen::jit0f::jit(ctx.cpu.read_imm8() as u32 | 0x100, ctx, instr_flags)
+    let opcode = ctx.cpu.read_imm8();
+    if !jit_modern(ctx, true, opcode) {
+        gen::jit0f::jit(opcode as u32 | 0x100, ctx, instr_flags)
+    }
 }
 pub fn instr_26_jit(ctx: &mut JitContext, instr_flags: &mut u32) {
     jit_handle_segment_prefix(ES, ctx, instr_flags)
@@ -2140,6 +2160,20 @@ fn gen_bsf32(ctx: &mut JitContext, dest_operand: &WasmLocal, source_operand: &Lo
     ctx.builder.get_local(&dest_operand);
     source_operand.gen_get(ctx.builder);
     ctx.builder.call_fn2_ret("bsf32");
+    ctx.builder.set_local(dest_operand);
+}
+
+fn gen_tzcnt32(ctx: &mut JitContext, dest_operand: &WasmLocal, source_operand: &LocalOrImmediate) {
+    ctx.builder.get_local(&dest_operand);
+    source_operand.gen_get(ctx.builder);
+    ctx.builder.call_fn2_ret("tzcnt32");
+    ctx.builder.set_local(dest_operand);
+}
+
+fn gen_lzcnt32(ctx: &mut JitContext, dest_operand: &WasmLocal, source_operand: &LocalOrImmediate) {
+    ctx.builder.get_local(&dest_operand);
+    source_operand.gen_get(ctx.builder);
+    ctx.builder.call_fn2_ret("lzcnt32");
     ctx.builder.set_local(dest_operand);
 }
 
@@ -5227,10 +5261,51 @@ pub fn instr32_F30FB8_reg_jit(ctx: &mut JitContext, r1: u32, r2: u32) {
     codegen::gen_set_reg32(ctx, r2);
 }
 
-define_instruction_write_reg16!("bsf16", instr16_0FBC_mem_jit, instr16_0FBC_reg_jit);
-define_instruction_write_reg32!(gen_bsf32, instr32_0FBC_mem_jit, instr32_0FBC_reg_jit);
-define_instruction_write_reg16!("bsr16", instr16_0FBD_mem_jit, instr16_0FBD_reg_jit);
-define_instruction_write_reg32!(gen_bsr32, instr32_0FBD_mem_jit, instr32_0FBD_reg_jit);
+// Con F3, BSF y BSR son TZCNT y LZCNT (solo se anuncian en la version x86_64)
+define_instruction_write_reg16!("tzcnt16", tzcnt16_mem_jit, tzcnt16_reg_jit);
+define_instruction_write_reg32!(gen_tzcnt32, tzcnt32_mem_jit, tzcnt32_reg_jit);
+define_instruction_write_reg16!("lzcnt16", lzcnt16_mem_jit, lzcnt16_reg_jit);
+define_instruction_write_reg32!(gen_lzcnt32, lzcnt32_mem_jit, lzcnt32_reg_jit);
+fn is_bit_count(ctx: &JitContext) -> bool {
+    cfg!(feature = "x86_64") && ctx.cpu.prefixes & crate::prefix::PREFIX_F3 != 0
+}
+define_instruction_write_reg16!("bsf16", bsf16_mem_jit, bsf16_reg_jit);
+define_instruction_write_reg32!(gen_bsf32, bsf32_mem_jit, bsf32_reg_jit);
+define_instruction_write_reg16!("bsr16", bsr16_mem_jit, bsr16_reg_jit);
+define_instruction_write_reg32!(gen_bsr32, bsr32_mem_jit, bsr32_reg_jit);
+
+pub fn instr16_0FBC_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte, r: u32) {
+    if is_bit_count(ctx) { tzcnt16_mem_jit(ctx, modrm_byte, r) }
+    else { bsf16_mem_jit(ctx, modrm_byte, r) }
+}
+pub fn instr16_0FBC_reg_jit(ctx: &mut JitContext, r1: u32, r2: u32) {
+    if is_bit_count(ctx) { tzcnt16_reg_jit(ctx, r1, r2) }
+    else { bsf16_reg_jit(ctx, r1, r2) }
+}
+pub fn instr16_0FBD_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte, r: u32) {
+    if is_bit_count(ctx) { lzcnt16_mem_jit(ctx, modrm_byte, r) }
+    else { bsr16_mem_jit(ctx, modrm_byte, r) }
+}
+pub fn instr16_0FBD_reg_jit(ctx: &mut JitContext, r1: u32, r2: u32) {
+    if is_bit_count(ctx) { lzcnt16_reg_jit(ctx, r1, r2) }
+    else { bsr16_reg_jit(ctx, r1, r2) }
+}
+pub fn instr32_0FBC_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte, r: u32) {
+    if is_bit_count(ctx) { tzcnt32_mem_jit(ctx, modrm_byte, r) }
+    else { bsf32_mem_jit(ctx, modrm_byte, r) }
+}
+pub fn instr32_0FBC_reg_jit(ctx: &mut JitContext, r1: u32, r2: u32) {
+    if is_bit_count(ctx) { tzcnt32_reg_jit(ctx, r1, r2) }
+    else { bsf32_reg_jit(ctx, r1, r2) }
+}
+pub fn instr32_0FBD_mem_jit(ctx: &mut JitContext, modrm_byte: ModrmByte, r: u32) {
+    if is_bit_count(ctx) { lzcnt32_mem_jit(ctx, modrm_byte, r) }
+    else { bsr32_mem_jit(ctx, modrm_byte, r) }
+}
+pub fn instr32_0FBD_reg_jit(ctx: &mut JitContext, r1: u32, r2: u32) {
+    if is_bit_count(ctx) { lzcnt32_reg_jit(ctx, r1, r2) }
+    else { bsr32_reg_jit(ctx, r1, r2) }
+}
 
 pub fn instr16_0FBE_reg_jit(ctx: &mut JitContext, r1: u32, r2: u32) {
     codegen::gen_get_reg8(ctx, r1);

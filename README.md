@@ -1,6 +1,6 @@
 # v64
 
-**v64** es una expansión de [v86 (copy.sh)](https://github.com/copy/v86) diseñada para ejecutar sistemas operativos modernos de **64 bits (x86-64)** tanto en el **navegador (WebAssembly + JavaScript)** como en un **host nativo (`v64-native`)**.
+**v64** es una expansión de [v86 (copy.sh)](https://github.com/copy/v86) diseñada para ejecutar sistemas operativos modernos de **64 bits (x86-64)** tanto en el **navegador (WebAssembly + JavaScript)** como **fuera de él**, con Bun, Node.js o un único ejecutable.
 
 Conserva el frontend, bus de dispositivos y núcleo de 32 bits de `v86`, añadiendo soporte completo de Long Mode, compilador JIT64 (`x86-64 -> Wasm`), SMP multi-núcleo y controladores PCIe modernos.
 
@@ -65,7 +65,8 @@ Cada `push` a `main` ejecuta [`.github/workflows/ci.yml`](.github/workflows/ci.y
 2. Regenera las tablas de instrucciones (`src/rust/gen/*.rs`).
 3. Compila `build/v86_64.wasm` enlazando `softfloat` y `zstd` con `clang`.
 4. Compila el binario nativo `build/release/v64-native`.
-5. Publica el artefacto **`v64-artifacts`** en la pestaña **Actions**.
+5. Crea los ejecutables únicos para Linux y Windows, y prueba el de Linux.
+6. Publica los artefactos **`v64-artifacts`** y **`v64-ejecutables`** en la pestaña **Actions**.
 
 ### 2. Compilación local (Linux / WSL)
 Requisitos: `rustup` (target `wasm32-unknown-unknown`), `clang`, `make` y `node`.
@@ -83,7 +84,61 @@ cargo build --release --bin v64-native --features "native x86_64"
 
 ## Uso rápido
 
+### Sin navegador, con JIT y sin ser administrador (Bun o Node.js)
+
+Sirve [Bun](https://bun.sh) **1.5 o posterior** (un solo ejecutable) o Node.js 20 o posterior, en una
+carpeta del usuario. Con Node, escribe `node` en lugar de `bun`. Bun 1.4.4 tiene un fallo en su
+optimizador que da resultados erróneos, y `v64-node.mjs` se niega a arrancar con él.
+
+```bash
+bun tools/v64-node.mjs --disk ubuntu.img --kernel vmlinuz --cmdline "console=ttyS0 root=/dev/sda rw"
+bun tools/v64-node.mjs --cd instalador.iso --disk disco.img --size 20G --screen
+bun tools/v64-node.mjs --help
+```
+
+**Un solo ejecutable.** `bun tools/empaquetar.mjs` crea `build/v64` (unos 170 MB) con el núcleo, las BIOS y el
+motor de Bun dentro. Tiene el mismo JIT y las mismas opciones, y no hay que instalar nada ni ser
+administrador: `v64 --cd instalador.iso --disk disco.img --size 20G --screen`. `bun tools/empaquetar.mjs bun-windows-x64`
+crea `build/v64.exe`, **sin probar todavía en Windows**.
+
+La consola serie sale en el terminal: `Ctrl+A` `X` sale y `Ctrl+A` `S` guarda el estado en `--state`;
+la siguiente ejecución continúa desde ahí. No uses el disco por otro lado entre medias: el estado no
+guarda su contenido.
+
+- **Pantalla (`--screen`).** Muestra una dirección local para abrir en el navegador, con teclado y
+  ratón. La máquina corre en su propio proceso: puedes cerrar la pestaña y volver a abrirla. Solo se
+  puede entrar desde este equipo y con la clave de esa dirección.
+- **Red.** NAT sin permisos de administrador: el invitado sale a internet como cualquier programa tuyo.
+  Usa DHCP (o a mano: 10.0.2.15/24, puerta de enlace 10.0.2.2, DNS 10.0.2.3). `--forward 8080:80` abre un puerto
+  hacia el invitado y `--host-access` le deja usar los servicios de este equipo en 10.0.2.2. No hay
+  IPv6, y `ping` solo responde a 10.0.2.2.
+- **Archivos.** `--share carpeta` la comparte con Linux
+  (`mount -t 9p -o trans=virtio,version=9p2000.L host9p /mnt`; `--share-ro`, solo lectura). `--cd carpeta` la
+  presenta como un CD, que también vale para Windows.
+- **Discos con capas.** `--disk base.img --layer cambios.capa` guarda solo los cambios y no toca el
+  base, así que varias máquinas pueden partir del mismo. No modifiques el base después de crear capas:
+  v64 lo detecta y no arranca. `--flatten nuevo.img` junta las dos cosas.
+
+En el navegador, `v64.html` también admite una carpeta como CD, y la red funciona con el puente
+`bun tools/v64-red.mjs` abierto (`ws://127.0.0.1:8086` en «Puente de red»).
+
+### Linux más rápido dentro de v64
+
+En máquinas de prueba, añade `mitigations=off psi=0 audit=0 nowatchdog` a la línea del núcleo: quita protecciones
+contra Spectre que en un emulador solo cuestan tiempo. En una prueba, la primera ejecución de varios
+programas bajó de 16 a 12 s. Para Xfce, ver `tools/xfce-ligero.sh`.
+
+### Pruebas
+
+```bash
+bash tests/v64/smoke/preparar.sh       # descarga un núcleo de Ubuntu y prepara build/smoke
+bun tests/v64/smoke/prueba.mjs         # CPU (1221 casos de 64 bits y 424 de 32), varias vCPU, estado, discos, red y carpetas
+```
+
 ### En modo nativo (`v64-native`)
+
+> **No arranca todavía ningún sistema.** Es un intérprete en Rust sin JIT, IDE ni VGA. Ya no falla al
+> empezar ni necesita `root`, pero se cae durante la BIOS. Usa el ejecutable único de más arriba.
 ```bash
 # Arranque con SeaBIOS, 4 vCPUs, 512 MB RAM y disco
 ./build/release/v64-native --mem-mb 512 --cpus 4 --bios bios/seabios.bin --disk disco.img
@@ -102,7 +157,7 @@ const emulator = new V86({
     wasm_path: "build/v86_64.wasm",
     memory_size: 512 * 1024 * 1024,
     acpi: true,
-    smp_cpus: 4,
+    smp_cpus: 1, // ver "Varias CPU virtuales"
     nvme: true,
     ahci: true,
     xhci: true,
@@ -113,6 +168,31 @@ const emulator = new V86({
 ```
 
 ---
+
+## Sistemas y programas de 32 bits
+
+`v86_64.wasm` ejecuta también sistemas de 32 bits y programas de 32 bits dentro de uno de 64 (modo
+compatibilidad, incluido el salto entre 32 y 64 bits que usa WoW64 en Windows), con el JIT de 32 bits
+heredado de v86. La opción `jit32: false` lo desactiva.
+
+Los programas de 32 bits disponen también de SSSE3, SSE4, AES, SHA, AVX, AVX2, FMA, F16C, BMI y XSAVE. Las
+ejecuta el intérprete de 64 bits, llamado desde el JIT de 32: funcionan, pero no están compiladas, y la primera
+vez que un sistema de 32 bits las usa se pagan unos 2 segundos. La opción `modern32: false` las oculta en CPUID
+y lo evita. El núcleo solo de 32 bits no las tiene.
+
+`make build/v86.wasm` genera un núcleo solo de 32 bits, de 2 MB en vez de 6,4.
+
+## Varias CPU virtuales
+
+`smp_cpus` (navegador) y `--cpus` (Bun/Node) admiten de 1 a 8, con `acpi: true`. Las CPU virtuales
+**se turnan en un solo hilo**: sirven para probar software multiprocesador, no para ir más rápido.
+Ubuntu 24.04 tarda en arrancar 57 s con 1 y 82 s con 2.
+
+## Windows 7 x64
+
+`v64.html` incluye un perfil **Windows 7 x64** (ACPI, IDE, 2 GB, CD primero) y discos
+persistentes en el almacenamiento privado del navegador (OPFS), que conservan la instalación
+entre sesiones. Los pasos están en [docs/windows7.md](docs/windows7.md).
 
 ## Licencia
 Distribuido bajo licencia **BSD-2-Clause** (ver [LICENSE](LICENSE)). Basado en el proyecto original [v86](https://github.com/copy/v86).

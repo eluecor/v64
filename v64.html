@@ -332,6 +332,7 @@
     <button id="btn_reset" disabled>Reiniciar</button>
     <button id="btn_cad" disabled>Ctrl+Alt+Supr</button>
     <button id="btn_fs" disabled>Pantalla completa</button>
+    <button id="btn_snap" disabled title="Guarda la máquina y su disco persistente para continuar en segundos otro día">Guardar instantánea</button>
     <button id="btn_save" disabled>Guardar estado</button>
     <a href="debug.html" style="color:var(--muted);font-size:12px;margin-left:6px;text-decoration:none;">Modo debug clásico</a>
   </div>
@@ -342,7 +343,10 @@
     <h2>Configuración de máquina</h2>
 
     <button id="btn_preset_64" class="preset-btn" type="button">
-      Aplicar perfil moderno 64-bit (512 MB · 4 vCPUs · ACPI · NVMe + AHCI + xHCI + HDA)
+      Aplicar perfil moderno 64-bit (512 MB · 1 vCPU · ACPI · NVMe + AHCI + xHCI + HDA)
+    </button>
+    <button id="btn_preset_win7" class="preset-btn" type="button">
+      Perfil Windows 7 x64 (2 GB · 1 vCPU · ACPI · IDE · disco persistente · CD primero)
     </button>
 
     <div class="section">
@@ -351,8 +355,36 @@
         <div class="file-box"><input id="file_cdrom" type="file" accept=".iso,.img,.bin"></div>
       </div>
       <div class="field">
+        <label for="dir_cdrom">O una carpeta de este equipo como CD de datos (para pasar archivos; solo lectura)</label>
+        <div class="file-box"><input id="dir_cdrom" type="file" webkitdirectory></div>
+      </div>
+      <div class="field">
         <label>Disco duro (IMG / RAW)</label>
         <div class="file-box"><input id="file_hda" type="file" accept=".img,.raw,.bin,.vhd"></div>
+      </div>
+      <div class="field">
+        <label>Disco persistente del navegador (se conserva entre sesiones; sustituye al disco duro)</label>
+        <div class="grid-2">
+          <select id="opfs_select"><option value="">Ninguno</option></select>
+          <span id="opfs_info" style="font-size:11px;color:var(--muted);align-self:center;"></span>
+        </div>
+        <div class="grid-2" style="margin-top:6px;">
+          <input id="opfs_name" type="text" placeholder="nombre (p. ej. win7.img)" value="win7.img">
+          <input id="opfs_size" type="number" min="1" max="2000" step="1" value="40" title="Tamaño en GB">
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
+          <button id="opfs_create" type="button">Crear disco (GB)</button>
+          <button id="opfs_export" type="button">Exportar .img</button>
+          <button id="opfs_delete" type="button">Borrar</button>
+          <label class="file-box" style="flex:1;min-width:140px;" title="Copiar una imagen .img existente a un disco persistente">
+            <input id="opfs_import" type="file" accept=".img,.raw,.bin">
+          </label>
+          <div id="snap_box" style="display:none;margin-top:8px;padding:8px;border:1px solid var(--border);border-radius:8px;">
+          <div id="snap_info" style="font-size:12px;color:var(--muted);margin-bottom:6px;"></div>
+          <button id="snap_resume" type="button">Reanudar instantánea</button>
+          <button id="snap_delete" type="button">Borrar instantánea</button>
+        </div>
+      </div>
       </div>
       <div class="field">
         <label>Kernel Linux directo (bzImage) + initrd (opcional)</label>
@@ -380,7 +412,7 @@
       </div>
       <div class="grid-2">
         <div class="field">
-          <label>Núcleos SMP (1–8 vCPUs)</label>
+          <label>Núcleos SMP (1–8 vCPUs; 1 es lo más rápido)</label>
           <input id="opt_cpus" type="number" min="1" max="8" value="1">
         </div>
         <div class="field">
@@ -408,6 +440,10 @@
             <option value="none">Desactivada</option>
           </select>
         </div>
+      </div>
+      <div class="field">
+        <label for="opt_relay">Puente de red (vacío: sin conexión; ver tools/v64-red.mjs)</label>
+        <input id="opt_relay" type="text" placeholder="ws://127.0.0.1:8086" spellcheck="false">
       </div>
       <div class="field" id="custom_bios_wrap" style="display:none;">
         <label>Archivo BIOS / UEFI OVMF (.bin / .fd)</label>
@@ -452,9 +488,12 @@
 
 <script type="module">
 import { V86 } from "./src/browser/starter.js";
+import { FolderISO } from "./src/iso_folder.js";
+import { OPFSBuffer, opfs_list_disks, opfs_create_disk, opfs_delete_disk, opfs_export_disk, opfs_import_disk, opfs_estimate, opfs_snapshot_info, opfs_snapshot_state, opfs_delete_snapshot } from "./src/opfs_disk.js";
 
 const $ = id => document.getElementById(id);
 let emulator = null;
+let persistent_disk = null; // OPFSBuffer de la máquina en marcha
 let paused = false;
 
 $("opt_firmware").addEventListener("change", () => {
@@ -464,7 +503,7 @@ $("opt_firmware").addEventListener("change", () => {
 $("btn_preset_64").addEventListener("click", () => {
   $("opt_ram").value = 512;
   $("opt_vram").value = 16;
-  $("opt_cpus").value = 4;
+  $("opt_cpus").value = 1;
   $("chk_acpi").checked = true;
   $("chk_nvme").checked = true;
   $("chk_ahci").checked = true;
@@ -473,6 +512,133 @@ $("btn_preset_64").addEventListener("click", () => {
   $("chk_hda").checked = true;
   $("opt_net").value = "virtio";
 });
+
+$("btn_preset_win7").addEventListener("click", async () => {
+  // Windows 7 x64: controladores incluidos solo para IDE, VGA estandar, PS/2 y ACPI
+  $("opt_ram").value = 2048;
+  $("opt_vram").value = 16;
+  $("opt_cpus").value = 1;
+  $("chk_acpi").checked = true;
+  $("chk_nvme").checked = false;
+  $("chk_ahci").checked = false;
+  $("chk_xhci").checked = false;
+  $("chk_vblk").checked = false;
+  $("chk_hda").checked = false;
+  $("opt_net").value = "none";
+  $("opt_boot").value = "531";
+  $("opt_firmware").value = "seabios";
+  $("custom_bios_wrap").style.display = "none";
+  $("opt_cmdline").value = "";
+  // disco persistente: el existente con ese nombre, o uno nuevo de 40 GB
+  const name = $("opfs_name").value.trim() || "win7.img";
+  const disks = await refresh_disks();
+  if(!disks.some(d => d.name === name)) {
+    await opfs_create_disk(name, (parseInt($("opfs_size").value, 10) || 40) * 1024 * 1024 * 1024);
+    await refresh_disks();
+  }
+  $("opfs_select").value = name;
+  show_disk_info();
+});
+
+let disk_list = [];
+const GB = 1024 * 1024 * 1024;
+
+async function refresh_disks() {
+  try {
+    disk_list = await opfs_list_disks();
+  } catch(e) {
+    $("opfs_info").textContent = "OPFS no disponible: " + e.message;
+    return [];
+  }
+  const sel = $("opfs_select");
+  const prev = sel.value;
+  sel.innerHTML = '<option value="">Ninguno</option>' +
+    disk_list.map(d => `<option value="${d.name}">${d.name} (${(d.size / GB).toFixed(0)} GB)</option>`).join("");
+  if(disk_list.some(d => d.name === prev)) sel.value = prev;
+  show_disk_info();
+  return disk_list;
+}
+
+async function show_disk_info() {
+  show_snapshot();
+  const d = disk_list.find(d => d.name === $("opfs_select").value);
+  const est = await opfs_estimate().catch(() => ({}));
+  const libre = est.quota ? ` · cuota libre ${((est.quota - est.usage) / GB).toFixed(1)} GB` : "";
+  $("opfs_info").textContent = d ? `usados ${(d.used / GB).toFixed(2)} de ${(d.size / GB).toFixed(0)} GB${libre}` : libre.slice(3);
+}
+
+let snapshot = null;
+async function show_snapshot() {
+  const name = $("opfs_select").value;
+  snapshot = name ? await opfs_snapshot_info(name) : null;
+  $("snap_box").style.display = snapshot ? "block" : "none";
+  if(snapshot) {
+    $("snap_info").textContent = `Instantánea del ${new Date(snapshot.date).toLocaleString("es-ES")} · ` +
+      `${(snapshot.bytes / 1e6).toFixed(0)} MB. Reanudar descarta lo que se haya hecho en el disco después de ella.`;
+  }
+}
+
+$("snap_delete").addEventListener("click", async () => {
+  if(emulator || !snapshot || !confirm("¿Borrar la instantánea? El disco se queda como está ahora.")) return;
+  await opfs_delete_snapshot($("opfs_select").value);
+  show_disk_info();
+});
+
+$("snap_resume").addEventListener("click", async () => {
+  if(emulator || !snapshot) return;
+  $("status_text").textContent = "Reanudando…";
+  // la máquina tiene que ser la misma con la que se guardó
+  for(const [id, v] of Object.entries(snapshot.config || {})) {
+    if(typeof v === "boolean") $(id).checked = v; else $(id).value = v;
+  }
+  start_machine({ gen: snapshot.gen, state: await opfs_snapshot_state($("opfs_select").value, snapshot.gen) });
+});
+
+$("opfs_select").addEventListener("change", show_disk_info);
+
+$("opfs_create").addEventListener("click", async () => {
+  const name = $("opfs_name").value.trim();
+  const gb = parseInt($("opfs_size").value, 10);
+  if(!name || !(gb > 0)) return;
+  if(disk_list.some(d => d.name === name)) { alert("Ya existe un disco con ese nombre"); return; }
+  await opfs_create_disk(name, gb * GB);
+  await refresh_disks();
+  $("opfs_select").value = name;
+  show_disk_info();
+});
+
+$("opfs_delete").addEventListener("click", async () => {
+  const name = $("opfs_select").value;
+  if(!name || emulator) return;
+  if(!confirm(`¿Borrar el disco persistente "${name}"? Se perderá su contenido.`)) return;
+  await opfs_delete_disk(name);
+  await refresh_disks();
+});
+
+$("opfs_export").addEventListener("click", async () => {
+  const name = $("opfs_select").value;
+  if(!name) return;
+  if(emulator) { alert("Detén la máquina antes de exportar el disco."); return; }
+  const file = await opfs_export_disk(name);
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(file);
+  a.download = name;
+  a.click();
+});
+
+$("opfs_import").addEventListener("change", async () => {
+  const f = $("opfs_import").files[0];
+  if(!f) return;
+  const name = f.name;
+  if(disk_list.some(d => d.name === name) && !confirm(`Ya existe "${name}". ¿Reemplazarlo?`)) return;
+  $("opfs_info").textContent = "importando…";
+  await opfs_import_disk(f, name, p => { $("opfs_info").textContent = `importando ${(p * 100).toFixed(0)} %`; });
+  await refresh_disks();
+  $("opfs_select").value = name;
+  show_disk_info();
+});
+
+refresh_disks();
 
 $("btn_clear_serial").addEventListener("click", () => {
   $("serial_out").textContent = "";
@@ -485,13 +651,21 @@ function setRunningUI(running) {
   $("btn_cad").disabled = !running;
   $("btn_fs").disabled = !running;
   $("btn_save").disabled = !running;
+  $("btn_snap").disabled = !running || !persistent_disk;
   $("empty_hint").style.display = running ? "none" : "block";
   $("status_dot").className = "dot " + (running ? (paused ? "paused" : "running") : "");
   $("status_text").textContent = running ? (paused ? "Pausado" : "Ejecutando") : "Listo para iniciar";
 }
 
+// Ajustes que tienen que coincidir al reanudar una instantánea
+const MACHINE_IDS = ["opt_ram", "opt_vram", "opt_cpus", "opt_net", "opt_firmware", "chk_acpi", "chk_nvme",
+  "chk_ahci", "chk_xhci", "chk_vblk", "chk_hda"];
+
 $("btn_start").addEventListener("click", () => {
-  if(emulator) return;
+  if(!emulator) start_machine(null);
+});
+
+function start_machine(resume) {
 
   const opts = {
     // Nucleo x86-64 (cargo --features x86_64). ?debug carga la version con dbg_log/asserts.
@@ -518,7 +692,23 @@ $("btn_start").addEventListener("click", () => {
   }
 
   if($("file_cdrom").files[0]) opts.cdrom = { buffer: $("file_cdrom").files[0] };
+  else if($("dir_cdrom").files.length) {
+    const files = [...$("dir_cdrom").files];
+    try {
+      opts.cdrom = new FolderISO(files.map(f => ({
+        path: f.webkitRelativePath.split("/").slice(1).join("/"), size: f.size, mtime: f.lastModified,
+        read: async (at, n) => new Uint8Array(await f.slice(at, at + n).arrayBuffer()),
+      })), "ARCHIVOS");
+    }
+    catch(e) { alert(e.message); return; }
+  }
   if($("file_hda").files[0]) opts.hda = { buffer: $("file_hda").files[0] };
+  const opfs_name = $("opfs_select").value;
+  if(opfs_name) {
+    const d = disk_list.find(d => d.name === opfs_name);
+    persistent_disk = new OPFSBuffer(opfs_name, d.size, resume ? resume.gen : 0);
+    opts.hda = persistent_disk;
+  }
   if($("file_bzimage").files[0]) opts.bzimage = { buffer: $("file_bzimage").files[0] };
   if($("file_initrd").files[0]) opts.initrd = { buffer: $("file_initrd").files[0] };
   if($("opt_cmdline").value.trim()) opts.cmdline = $("opt_cmdline").value.trim();
@@ -526,10 +716,20 @@ $("btn_start").addEventListener("click", () => {
   const net = $("opt_net").value;
   if(net === "virtio") opts.net_device = { type: "virtio" };
   else if(net === "ne2k") opts.net_device = { type: "ne2k" };
+  const relay = $("opt_relay").value.trim();
+  if(relay && net !== "none") opts.network_relay_url = relay;
+
+  if(resume) opts.initial_state = { buffer: resume.state };
 
   emulator = new V86(opts);
+  window.v64_emulator = emulator; // para depurar desde la consola
   paused = false;
   setRunningUI(true);
+
+  emulator.add_listener("acpi-poweroff", () => {
+    $("status_dot").className = "dot";
+    $("status_text").textContent = "Apagado por el sistema operativo (ACPI)";
+  });
 
   const serial = $("serial_out");
   emulator.add_listener("serial0-output-byte", byte => {
@@ -542,7 +742,7 @@ $("btn_start").addEventListener("click", () => {
       serial.scrollTop = serial.scrollHeight;
     }
   });
-});
+}
 
 $("btn_pause").addEventListener("click", () => {
   if(!emulator) return;
@@ -570,6 +770,28 @@ $("btn_cad").addEventListener("click", () => {
 
 $("btn_fs").addEventListener("click", () => {
   if(emulator) emulator.screen_go_fullscreen();
+});
+
+$("btn_snap").addEventListener("click", async () => {
+  if(!emulator || !persistent_disk) return;
+  $("btn_snap").disabled = true;
+  $("status_text").textContent = "Guardando instantánea…";
+  try {
+    const config = {};
+    for(const id of MACHINE_IDS) config[id] = $(id).type === "checkbox" ? $(id).checked : $(id).value;
+    const t0 = performance.now();
+    const r = await persistent_disk.save_snapshot(emulator, { config });
+    $("status_text").textContent = `Instantánea guardada (${(r.bytes / 1e6).toFixed(0)} MB, ${((performance.now() - t0) / 1000).toFixed(0)} s)`;
+    show_snapshot();
+  } catch(e) {
+    console.error(e);
+    $("status_text").textContent = "No se pudo guardar la instantánea: " + e.message;
+  }
+  $("btn_snap").disabled = false;
+});
+
+window.addEventListener("unhandledrejection", e => {
+  $("status_text").textContent = "Error: " + (e.reason && e.reason.message || e.reason);
 });
 
 $("btn_save").addEventListener("click", async () => {
