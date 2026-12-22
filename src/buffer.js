@@ -745,7 +745,7 @@ export function buffer_from_object(obj, zstd_decompress_worker)
     if(obj.opfs)
     {
         // Disco persistente en OPFS (ver opfs_disk.js): { opfs: "nombre", size: bytes }
-        return new OPFSBuffer(obj.opfs, obj.size);
+        return new OPFSBuffer(obj.opfs, obj.size, obj.rollback);
     }
     if(obj.buffer instanceof ArrayBuffer)
     {

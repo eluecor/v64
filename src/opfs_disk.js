@@ -9,21 +9,90 @@
 // - El fichero crece segun se escribe; lo que no se ha escrito se lee como ceros.
 //
 // Interfaz de buffer de v86 (como AsyncFileBuffer): byteLength, load(), get(), set(),
-// get_buffer(), get_state(), set_state(); mas flush() y close().
+// get_buffer(), get_state(), set_state(); mas flush(), close() y save_snapshot().
 
 "use strict";
 
 const DIR_NAME = "v64-discos";
 
+// Instantaneas. Una instantanea es el estado del emulador (fichero "<disco>.snap.<gen>") mas el
+// contenido del disco en ese momento, que se conserva con un diario de deshacer ("<disco>.undo"):
+// la primera vez que se escribe un bloque de 64 KB despues de la instantanea, su contenido
+// anterior se anade al diario ANTES de modificar el disco. Volver a la instantanea = copiar el
+// diario de vuelta y cargar el estado; nunca se copia el disco entero.
+//
+// Diario: cabecera de 16 bytes [magia u32, 0, gen u32, 0] y entradas de 16 + 65536 bytes
+// [magia u32, gen u32, bloque u32, 0][datos]. La cabecera de cada entrada se escribe despues de
+// sus datos, asi que una entrada a medias (navegador cerrado de golpe) no se tiene en cuenta: el
+// disco tampoco habia cambiado aun. `gen` une el diario con su fichero de estado: si no
+// coinciden, la instantanea no vale.
+const UNDO_SUFFIX = ".undo";
+const SNAP_INFIX = ".snap.";
+
 const WORKER_SOURCE = `
 "use strict";
-let handle = null;
+const MAGIC = 0x34365655, CL = 65536, ENTRY = 16 + CL;
+let handle = null, undo = null;
+let gen = 0, undo_end = 16, saved = new Set();
 let writes = 0;
-async function open_handle(name) {
+
+async function open_handles(name) {
     const root = await navigator.storage.getDirectory();
     const dir = await root.getDirectoryHandle("${DIR_NAME}", { create: true });
     const fh = await dir.getFileHandle(name, { create: true });
-    return fh.createSyncAccessHandle();
+    handle = await fh.createSyncAccessHandle();
+    const uh = await dir.getFileHandle(name + "${UNDO_SUFFIX}", { create: true });
+    undo = await uh.createSyncAccessHandle();
+    load_undo();
+}
+// Lee el diario: generacion y bloques ya guardados
+function load_undo() {
+    gen = 0; saved = new Set(); undo_end = 16;
+    const h = new Uint32Array(4);
+    if (undo.getSize() < 16) return;
+    undo.read(h, { at: 0 });
+    if (h[0] !== MAGIC) return;
+    gen = h[2];
+    const size = undo.getSize();
+    while (undo_end + ENTRY <= size) {
+        undo.read(h, { at: undo_end });
+        if (h[0] !== MAGIC || h[1] !== gen) break;
+        saved.add(h[2]);
+        undo_end += ENTRY;
+    }
+}
+function reset_undo(new_gen) {
+    handle.flush();
+    undo.truncate(0);
+    if (new_gen) undo.write(new Uint32Array([MAGIC, 0, new_gen, 0]), { at: 0 });
+    undo.flush();
+    load_undo();
+}
+// Devuelve el disco al momento de la instantanea. Repetible si se interrumpe: el diario no se
+// vacia hasta haberlo copiado todo.
+function rollback() {
+    const h = new Uint32Array(4), buf = new Uint8Array(CL);
+    let n = 0;
+    for (let at = 16; at < undo_end; at += ENTRY, n++) {
+        undo.read(h, { at });
+        undo.read(buf, { at: at + 16 });
+        handle.write(buf, { at: h[2] * CL });
+    }
+    reset_undo(gen);
+    return n;
+}
+function save_before_write(offset, len) {
+    const last = Math.floor((offset + len - 1) / CL);
+    for (let c = Math.floor(offset / CL); c <= last; c++) {
+        if (saved.has(c)) continue;
+        const buf = new Uint8Array(CL);     // lo que esta mas alla del final del fichero son ceros
+        const at = c * CL, size = handle.getSize();
+        if (at < size) handle.read(buf.subarray(0, Math.min(CL, size - at)), { at });
+        undo.write(buf, { at: undo_end + 16 });
+        undo.write(new Uint32Array([MAGIC, gen, c, 0]), { at: undo_end });
+        undo_end += ENTRY;
+        saved.add(c);
+    }
 }
 let queue = Promise.resolve();
 onmessage = (e) => {
@@ -34,8 +103,13 @@ onmessage = (e) => {
 };
 async function handle_message(m) {
     if (m.op === "open") {
-        handle = await open_handle(m.name);
-        postMessage({ op: "open", id: m.id, size: handle.getSize() });
+        await open_handles(m.name);
+        let restored = 0;
+        if (m.rollback) {
+            if (!gen || gen !== m.rollback) throw new Error("la instantanea no corresponde a este disco");
+            restored = rollback();
+        }
+        postMessage({ op: "open", id: m.id, size: handle.getSize(), gen, restored });
     }
     else if (m.op === "read") {
         const buf = new Uint8Array(m.len);
@@ -46,15 +120,21 @@ async function handle_message(m) {
         postMessage({ op: "read", id: m.id, buf: buf.buffer }, [buf.buffer]);
     }
     else if (m.op === "write") {
+        if (gen) save_before_write(m.offset, m.buf.byteLength);
         handle.write(new Uint8Array(m.buf), { at: m.offset });
-        if (++writes % 512 === 0) handle.flush();
+        if (++writes % 512 === 0) { undo.flush(); handle.flush(); }
+    }
+    else if (m.op === "snapshot") {
+        // gen = 0: dejar de guardar el diario (instantanea borrada)
+        reset_undo(m.gen);
+        postMessage({ op: "snapshot", id: m.id });
     }
     else if (m.op === "flush") {
-        handle.flush();
+        undo.flush(); handle.flush();
         postMessage({ op: "flush", id: m.id });
     }
     else if (m.op === "close") {
-        if (handle) { handle.flush(); handle.close(); handle = null; }
+        if (handle) { undo.flush(); undo.close(); handle.flush(); handle.close(); handle = undo = null; }
         postMessage({ op: "close", id: m.id });
     }
 }
@@ -76,9 +156,13 @@ function new_worker()
  * @constructor
  * @param {string} name nombre del fichero en OPFS
  * @param {number} size tamano del disco en bytes (multiplo de 512)
+ * @param {number=} rollback generacion de la instantanea a la que volver al abrir
  */
-export function OPFSBuffer(name, size)
+export function OPFSBuffer(name, size, rollback)
 {
+    this.rollback = rollback || 0;
+    this.reads = 0;
+    this.gen = 0;
     this.name = name;
     this.byteLength = size;
     this.onload = undefined;
@@ -109,7 +193,8 @@ OPFSBuffer.prototype.load = function()
         if(m.op === "error") p.reject(new Error(m.message));
         else p.resolve(m);
     };
-    this.request({ op: "open", name: this.name }).then(() => {
+    this.request({ op: "open", name: this.name, rollback: this.rollback }).then((m) => {
+        this.gen = m.gen;
         // Guardar al cerrar la pestana (flush + close del fichero)
         if(typeof window !== "undefined")
         {
@@ -129,7 +214,11 @@ OPFSBuffer.prototype.load = function()
  */
 OPFSBuffer.prototype.get = function(offset, len, fn)
 {
-    this.request({ op: "read", offset, len }).then(m => fn(new Uint8Array(m.buf)));
+    this.reads++;
+    this.request({ op: "read", offset, len }).then(m => {
+        fn(new Uint8Array(m.buf));
+        this.reads--;
+    });
 };
 
 /**
@@ -192,6 +281,97 @@ OPFSBuffer.prototype.close = function()
     return this.request({ op: "close" }).then(() => { w.terminate(); if(this.worker === w) this.worker = null; });
 };
 
+/**
+ * Guarda una instantanea: estado del emulador y contenido de este disco, coherentes entre si.
+ * Sustituye a la anterior. El emulador se detiene mientras dura y luego continua.
+ * @param {Object} emulator instancia de V86
+ * @param {Object} info datos para la interfaz (configuracion de la maquina)
+ */
+OPFSBuffer.prototype.save_snapshot = async function(emulator, info)
+{
+    const was_running = emulator.is_running();
+    await emulator.stop();
+    try
+    {
+        // Lecturas en curso: sus datos aun no estan en el estado del controlador de disco
+        while(this.reads > 0) await new Promise(r => setTimeout(r, 5));
+        await this.flush();
+        const state = await emulator.save_state();
+        const dir = await disk_dir();
+        const old = this.gen;
+        const gen = (old + 1) >>> 0 || 1;
+        await write_file(dir, this.name + SNAP_INFIX + gen, state);
+        await write_file(dir, this.name + SNAP_INFIX + gen + META_SUFFIX,
+            JSON.stringify({ gen, date: new Date().toISOString(), bytes: state.byteLength, ...info }));
+        // A partir de aqui vale la nueva: el diario empieza de cero con su generacion
+        await this.request({ op: "snapshot", gen });
+        this.gen = gen;
+        await remove_snapshot_files(dir, this.name, gen);
+        return { gen, bytes: state.byteLength };
+    }
+    finally
+    {
+        if(was_running) emulator.run();
+    }
+};
+
+/**
+ * Datos de la instantanea valida de un disco (null si no hay).
+ */
+export async function opfs_snapshot_info(name)
+{
+    try
+    {
+        const dir = await disk_dir();
+        const undo = await (await dir.getFileHandle(name + UNDO_SUFFIX)).getFile();
+        const h = new Uint32Array(await undo.slice(0, 16).arrayBuffer());
+        if(h.length < 4 || !h[2]) return null;
+        const text = await (await (await dir.getFileHandle(name + SNAP_INFIX + h[2] + META_SUFFIX)).getFile()).text();
+        return { ...JSON.parse(text), gen: h[2], undo_bytes: undo.size };
+    }
+    catch(e)
+    {
+        return null;
+    }
+}
+
+/** Estado del emulador de la instantanea (para `initial_state: { buffer }`). */
+export async function opfs_snapshot_state(name, gen)
+{
+    const dir = await disk_dir();
+    return (await (await dir.getFileHandle(name + SNAP_INFIX + gen)).getFile()).arrayBuffer();
+}
+
+/** Borra la instantanea de un disco que no este en uso; el disco queda como esta. */
+export async function opfs_delete_snapshot(name)
+{
+    const dir = await disk_dir();
+    try { await dir.removeEntry(name + UNDO_SUFFIX); } catch(e) {}
+    await remove_snapshot_files(dir, name, 0);
+}
+
+async function write_file(dir, name, data)
+{
+    const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
+    await w.write(data);
+    await w.close();
+}
+
+/** Borra los ficheros de estado de `name` salvo los de la generacion `keep`. */
+async function remove_snapshot_files(dir, name, keep)
+{
+    const prefix = name + SNAP_INFIX;
+    const doomed = [];
+    for await (const f of dir.keys())
+    {
+        if(f.startsWith(prefix) && parseInt(f.slice(prefix.length), 10) !== keep) doomed.push(f);
+    }
+    for(const f of doomed)
+    {
+        try { await dir.removeEntry(f); } catch(e) {}
+    }
+}
+
 async function disk_dir()
 {
     const root = await navigator.storage.getDirectory();
@@ -209,7 +389,7 @@ export async function opfs_list_disks()
     const out = [];
     for await (const [name, h] of dir.entries())
     {
-        if(h.kind !== "file" || name.endsWith(META_SUFFIX)) continue;
+        if(h.kind !== "file" || name.endsWith(META_SUFFIX) || name.endsWith(UNDO_SUFFIX) || name.includes(SNAP_INFIX)) continue;
         const file = await h.getFile();
         let size = file.size;
         try
@@ -253,6 +433,7 @@ export async function opfs_create_disk(name, size)
 
 export async function opfs_delete_disk(name)
 {
+    await opfs_delete_snapshot(name);
     const dir = await disk_dir();
     await dir.removeEntry(name);
     try { await dir.removeEntry(name + META_SUFFIX); } catch(e) {}
@@ -273,6 +454,7 @@ export async function opfs_export_disk(name)
  */
 export async function opfs_import_disk(file, name, on_progress)
 {
+    await opfs_delete_snapshot(name);
     const dir = await disk_dir();
     const fh = await dir.getFileHandle(name, { create: true });
     const w = await fh.createWritable();

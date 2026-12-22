@@ -332,6 +332,7 @@
     <button id="btn_reset" disabled>Reiniciar</button>
     <button id="btn_cad" disabled>Ctrl+Alt+Supr</button>
     <button id="btn_fs" disabled>Pantalla completa</button>
+    <button id="btn_snap" disabled title="Guarda la máquina y su disco persistente para continuar en segundos otro día">Guardar instantánea</button>
     <button id="btn_save" disabled>Guardar estado</button>
     <a href="debug.html" style="color:var(--muted);font-size:12px;margin-left:6px;text-decoration:none;">Modo debug clásico</a>
   </div>
@@ -374,7 +375,12 @@
           <label class="file-box" style="flex:1;min-width:140px;" title="Copiar una imagen .img existente a un disco persistente">
             <input id="opfs_import" type="file" accept=".img,.raw,.bin">
           </label>
+          <div id="snap_box" style="display:none;margin-top:8px;padding:8px;border:1px solid var(--border);border-radius:8px;">
+          <div id="snap_info" style="font-size:12px;color:var(--muted);margin-bottom:6px;"></div>
+          <button id="snap_resume" type="button">Reanudar instantánea</button>
+          <button id="snap_delete" type="button">Borrar instantánea</button>
         </div>
+      </div>
       </div>
       <div class="field">
         <label>Kernel Linux directo (bzImage) + initrd (opcional)</label>
@@ -474,10 +480,11 @@
 
 <script type="module">
 import { V86 } from "./src/browser/starter.js";
-import { opfs_list_disks, opfs_create_disk, opfs_delete_disk, opfs_export_disk, opfs_import_disk, opfs_estimate } from "./src/opfs_disk.js";
+import { OPFSBuffer, opfs_list_disks, opfs_create_disk, opfs_delete_disk, opfs_export_disk, opfs_import_disk, opfs_estimate, opfs_snapshot_info, opfs_snapshot_state, opfs_delete_snapshot } from "./src/opfs_disk.js";
 
 const $ = id => document.getElementById(id);
 let emulator = null;
+let persistent_disk = null; // OPFSBuffer de la máquina en marcha
 let paused = false;
 
 $("opt_firmware").addEventListener("change", () => {
@@ -544,11 +551,39 @@ async function refresh_disks() {
 }
 
 async function show_disk_info() {
+  show_snapshot();
   const d = disk_list.find(d => d.name === $("opfs_select").value);
   const est = await opfs_estimate().catch(() => ({}));
   const libre = est.quota ? ` · cuota libre ${((est.quota - est.usage) / GB).toFixed(1)} GB` : "";
   $("opfs_info").textContent = d ? `usados ${(d.used / GB).toFixed(2)} de ${(d.size / GB).toFixed(0)} GB${libre}` : libre.slice(3);
 }
+
+let snapshot = null;
+async function show_snapshot() {
+  const name = $("opfs_select").value;
+  snapshot = name ? await opfs_snapshot_info(name) : null;
+  $("snap_box").style.display = snapshot ? "block" : "none";
+  if(snapshot) {
+    $("snap_info").textContent = `Instantánea del ${new Date(snapshot.date).toLocaleString("es-ES")} · ` +
+      `${(snapshot.bytes / 1e6).toFixed(0)} MB. Reanudar descarta lo que se haya hecho en el disco después de ella.`;
+  }
+}
+
+$("snap_delete").addEventListener("click", async () => {
+  if(emulator || !snapshot || !confirm("¿Borrar la instantánea? El disco se queda como está ahora.")) return;
+  await opfs_delete_snapshot($("opfs_select").value);
+  show_disk_info();
+});
+
+$("snap_resume").addEventListener("click", async () => {
+  if(emulator || !snapshot) return;
+  $("status_text").textContent = "Reanudando…";
+  // la máquina tiene que ser la misma con la que se guardó
+  for(const [id, v] of Object.entries(snapshot.config || {})) {
+    if(typeof v === "boolean") $(id).checked = v; else $(id).value = v;
+  }
+  start_machine({ gen: snapshot.gen, state: await opfs_snapshot_state($("opfs_select").value, snapshot.gen) });
+});
 
 $("opfs_select").addEventListener("change", show_disk_info);
 
@@ -607,13 +642,21 @@ function setRunningUI(running) {
   $("btn_cad").disabled = !running;
   $("btn_fs").disabled = !running;
   $("btn_save").disabled = !running;
+  $("btn_snap").disabled = !running || !persistent_disk;
   $("empty_hint").style.display = running ? "none" : "block";
   $("status_dot").className = "dot " + (running ? (paused ? "paused" : "running") : "");
   $("status_text").textContent = running ? (paused ? "Pausado" : "Ejecutando") : "Listo para iniciar";
 }
 
+// Ajustes que tienen que coincidir al reanudar una instantánea
+const MACHINE_IDS = ["opt_ram", "opt_vram", "opt_cpus", "opt_net", "opt_firmware", "chk_acpi", "chk_nvme",
+  "chk_ahci", "chk_xhci", "chk_vblk", "chk_hda"];
+
 $("btn_start").addEventListener("click", () => {
-  if(emulator) return;
+  if(!emulator) start_machine(null);
+});
+
+function start_machine(resume) {
 
   const opts = {
     // Nucleo x86-64 (cargo --features x86_64). ?debug carga la version con dbg_log/asserts.
@@ -644,7 +687,8 @@ $("btn_start").addEventListener("click", () => {
   const opfs_name = $("opfs_select").value;
   if(opfs_name) {
     const d = disk_list.find(d => d.name === opfs_name);
-    opts.hda = { opfs: opfs_name, size: d.size };
+    persistent_disk = new OPFSBuffer(opfs_name, d.size, resume ? resume.gen : 0);
+    opts.hda = persistent_disk;
   }
   if($("file_bzimage").files[0]) opts.bzimage = { buffer: $("file_bzimage").files[0] };
   if($("file_initrd").files[0]) opts.initrd = { buffer: $("file_initrd").files[0] };
@@ -654,7 +698,10 @@ $("btn_start").addEventListener("click", () => {
   if(net === "virtio") opts.net_device = { type: "virtio" };
   else if(net === "ne2k") opts.net_device = { type: "ne2k" };
 
+  if(resume) opts.initial_state = { buffer: resume.state };
+
   emulator = new V86(opts);
+  window.v64_emulator = emulator; // para depurar desde la consola
   paused = false;
   setRunningUI(true);
 
@@ -674,7 +721,7 @@ $("btn_start").addEventListener("click", () => {
       serial.scrollTop = serial.scrollHeight;
     }
   });
-});
+}
 
 $("btn_pause").addEventListener("click", () => {
   if(!emulator) return;
@@ -702,6 +749,28 @@ $("btn_cad").addEventListener("click", () => {
 
 $("btn_fs").addEventListener("click", () => {
   if(emulator) emulator.screen_go_fullscreen();
+});
+
+$("btn_snap").addEventListener("click", async () => {
+  if(!emulator || !persistent_disk) return;
+  $("btn_snap").disabled = true;
+  $("status_text").textContent = "Guardando instantánea…";
+  try {
+    const config = {};
+    for(const id of MACHINE_IDS) config[id] = $(id).type === "checkbox" ? $(id).checked : $(id).value;
+    const t0 = performance.now();
+    const r = await persistent_disk.save_snapshot(emulator, { config });
+    $("status_text").textContent = `Instantánea guardada (${(r.bytes / 1e6).toFixed(0)} MB, ${((performance.now() - t0) / 1000).toFixed(0)} s)`;
+    show_snapshot();
+  } catch(e) {
+    console.error(e);
+    $("status_text").textContent = "No se pudo guardar la instantánea: " + e.message;
+  }
+  $("btn_snap").disabled = false;
+});
+
+window.addEventListener("unhandledrejection", e => {
+  $("status_text").textContent = "Error: " + (e.reason && e.reason.message || e.reason);
 });
 
 $("btn_save").addEventListener("click", async () => {

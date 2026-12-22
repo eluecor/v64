@@ -380,7 +380,7 @@ IO.prototype.port_read8 = function(port_addr)
         );
     }
     var value = entry.read8.call(entry.device, port_addr);
-    dbg_assert(typeof value === "number");
+    if(typeof value !== "number") dbg_assert(false, "8 bit port returned " + value + ": " + h(port_addr));
     if(value < 0 || value >= 0x100) dbg_assert(false, "8 bit port returned large value: " + h(port_addr));
     return value;
 };
