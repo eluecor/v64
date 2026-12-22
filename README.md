@@ -85,18 +85,49 @@ cargo build --release --bin v64-native --features "native x86_64"
 
 ### Sin navegador, con JIT y sin ser administrador (Bun o Node.js)
 
-Sirve [Bun](https://bun.sh) (un solo ejecutable; probado con 1.5) o Node.js 20 o posterior, en una
-carpeta del usuario. Con Node, escribe `node` en lugar de `bun`.
+Sirve [Bun](https://bun.sh) **1.5 o posterior** (un solo ejecutable) o Node.js 20 o posterior, en una
+carpeta del usuario. Con Node, escribe `node` en lugar de `bun`. Bun 1.4.4 tiene un fallo en su
+optimizador que da resultados erróneos, y `v64-node.mjs` se niega a arrancar con él.
 
 ```bash
 bun tools/v64-node.mjs --disk ubuntu.img --kernel vmlinuz --cmdline "console=ttyS0 root=/dev/sda rw"
-bun tools/v64-node.mjs --disk ubuntu.img --kernel vmlinuz --cmdline "..." --state sesion.bin
+bun tools/v64-node.mjs --cd instalador.iso --disk disco.img --size 20G --screen
+bun tools/v64-node.mjs --help
 ```
 
-Muestra la consola serie en el terminal y escribe en el fichero del disco. `Ctrl+A` `X` sale;
-`Ctrl+A` `S` guarda el estado en `--state`, y la siguiente ejecución continúa desde ahí. No
-arranques el disco por otro lado entre medias: el estado no guarda el contenido del disco. No hay
-pantalla gráfica ni red.
+La consola serie sale en el terminal: `Ctrl+A` `X` sale y `Ctrl+A` `S` guarda el estado en `--state`;
+la siguiente ejecución continúa desde ahí. No uses el disco por otro lado entre medias: el estado no
+guarda su contenido.
+
+- **Pantalla (`--screen`).** Muestra una dirección local para abrir en el navegador, con teclado y
+  ratón. La máquina corre en su propio proceso: puedes cerrar la pestaña y volver a abrirla. Solo se
+  puede entrar desde este equipo y con la clave de esa dirección.
+- **Red.** NAT sin permisos de administrador: el invitado sale a internet como cualquier programa tuyo.
+  Usa DHCP (o a mano: 10.0.2.15/24, puerta de enlace 10.0.2.2, DNS 10.0.2.3). `--forward 8080:80` abre un puerto
+  hacia el invitado y `--host-access` le deja usar los servicios de este equipo en 10.0.2.2. No hay
+  IPv6, y `ping` solo responde a 10.0.2.2.
+- **Archivos.** `--share carpeta` la comparte con Linux
+  (`mount -t 9p -o trans=virtio,version=9p2000.L host9p /mnt`; `--share-ro`, solo lectura). `--cd carpeta` la
+  presenta como un CD, que también vale para Windows.
+- **Discos con capas.** `--disk base.img --layer cambios.capa` guarda solo los cambios y no toca el
+  base, así que varias máquinas pueden partir del mismo. No modifiques el base después de crear capas:
+  v64 lo detecta y no arranca. `--flatten nuevo.img` junta las dos cosas.
+
+En el navegador, `v64.html` también admite una carpeta como CD, y la red funciona con el puente
+`bun tools/v64-red.mjs` abierto (`ws://127.0.0.1:8086` en «Puente de red»).
+
+### Linux más rápido dentro de v64
+
+En máquinas de prueba, añade `mitigations=off psi=0 audit=0 nowatchdog` a la línea del núcleo: quita protecciones
+contra Spectre que en un emulador solo cuestan tiempo. En una prueba, la primera ejecución de varios
+programas bajó de 16 a 12 s. Para Xfce, ver `tools/xfce-ligero.sh`.
+
+### Pruebas
+
+```bash
+bash tests/v64/smoke/preparar.sh       # descarga un núcleo de Ubuntu y prepara build/smoke
+bun tests/v64/smoke/prueba.mjs         # CPU (1218 casos), varias vCPU, estado, discos, red y carpetas
+```
 
 ### En modo nativo (`v64-native`)
 
@@ -136,8 +167,7 @@ const emulator = new V86({
 
 `smp_cpus` (navegador) y `--cpus` (Bun/Node) admiten de 1 a 8, con `acpi: true`. Las CPU virtuales
 **se turnan en un solo hilo**: sirven para probar software multiprocesador, no para ir más rápido.
-Ubuntu 24.04 tarda en arrancar 57 s con 1 y 82 s con 2. Con más de una, el estado guardado y las
-instantáneas todavía no incluyen las CPU que esperan turno: usa 1 si vas a guardar.
+Ubuntu 24.04 tarda en arrancar 57 s con 1 y 82 s con 2.
 
 ## Windows 7 x64
 

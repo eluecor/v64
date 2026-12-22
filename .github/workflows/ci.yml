@@ -22,11 +22,11 @@ jobs:
           node-version: '24'
 
       - name: Install clang & build tools
-        run: sudo apt-get update && sudo apt-get install -y clang
+        run: sudo apt-get update && sudo apt-get install -y clang zstd cpio
 
       - name: Check JS syntax
         run: |
-          for f in src/*.js src/browser/*.js; do
+          for f in src/*.js src/browser/*.js tools/*.mjs tools/host/*.mjs tests/v64/smoke/*.mjs; do
             node --check "$f"
           done
 
@@ -38,6 +38,21 @@ jobs:
 
       - name: Build WASM (x86_64) via Makefile (links softfloat + zstd)
         run: make build/v86_64.wasm
+
+      - name: End-to-end tests (Linux on Node.js)
+        timeout-minutes: 20
+        run: |
+          bash tests/v64/smoke/preparar.sh
+          node tests/v64/smoke/prueba.mjs
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.5.0'
+
+      - name: End-to-end tests (Linux on Bun)
+        timeout-minutes: 20
+        run: bun tests/v64/smoke/prueba.mjs
 
       - name: Build native binary (v64-native)
         run: CARGO_PROFILE_RELEASE_LTO=false cargo build --release --bin v64-native --features "native x86_64"

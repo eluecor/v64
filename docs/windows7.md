@@ -134,18 +134,31 @@ podido medir.
 
 `tools/win7-ligero.cmd` desactiva lo que gasta CPU sin que lo veas: indexación de búsqueda,
 Superfetch, Aero y efectos visuales, desfragmentación programada, WinSAT, hibernación y
-salvapantallas. Cópialo dentro de Windows (por ejemplo, en una ISO), clic derecho → *Ejecutar
+salvapantallas. Cópialo dentro de Windows (con el apartado 7), clic derecho → *Ejecutar
 como administrador* y reinicia. Para deshacerlo, ejecútalo con el argumento `deshacer`.
 
 No se ha probado en un Windows 7 real; **guarda una instantánea o exporta el disco antes**. En
 Ubuntu, el equivalente (`tools/xfce-ligero.sh`) redujo el arranque hasta el escritorio de 214 a
 165 s.
 
-## 7. Sin navegador (Bun o Node.js, sin permisos de administrador)
+## 7. Pasar archivos a Windows
 
-`tools/v64-node.mjs` ejecuta el mismo núcleo con el disco en un fichero normal. De momento **solo
-muestra la consola serie, no la pantalla**, así que no sirve para usar Windows. Está pensado para
-Linux; ver el README.
+En **«O una carpeta de este equipo como CD de datos»** elige una carpeta: aparece como una unidad de
+CD de solo lectura. Hace falta apagar y volver a iniciar para cambiarla, y no sirve a la vez que una
+ISO. De Windows hacia fuera todavía no hay un camino directo: Windows 7 x64 no trae controlador para
+las tarjetas de red que emula v64.
+
+## 8. Con el disco en un fichero normal (Bun o Node.js)
+
+`tools/v64-node.mjs` ejecuta la misma máquina fuera del navegador, sin permisos de administrador:
+
+```
+bun tools/v64-node.mjs --cd win7.iso --disk win7.img --size 40G --mem 2048 --net none --screen
+```
+
+Abre la dirección que muestra para ver la pantalla. Ventajas: el disco es un fichero que puedes
+copiar, no depende del almacenamiento del navegador y la máquina no se frena al cambiar de pestaña.
+Una vez instalado, quita `--cd`. Se ha probado con el escritorio de Ubuntu, no con Windows 7.
 
 ## Dónde se guarda el disco
 

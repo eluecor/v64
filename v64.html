@@ -355,6 +355,10 @@
         <div class="file-box"><input id="file_cdrom" type="file" accept=".iso,.img,.bin"></div>
       </div>
       <div class="field">
+        <label for="dir_cdrom">O una carpeta de este equipo como CD de datos (para pasar archivos; solo lectura)</label>
+        <div class="file-box"><input id="dir_cdrom" type="file" webkitdirectory></div>
+      </div>
+      <div class="field">
         <label>Disco duro (IMG / RAW)</label>
         <div class="file-box"><input id="file_hda" type="file" accept=".img,.raw,.bin,.vhd"></div>
       </div>
@@ -437,6 +441,10 @@
           </select>
         </div>
       </div>
+      <div class="field">
+        <label for="opt_relay">Puente de red (vacío: sin conexión; ver tools/v64-red.mjs)</label>
+        <input id="opt_relay" type="text" placeholder="ws://127.0.0.1:8086" spellcheck="false">
+      </div>
       <div class="field" id="custom_bios_wrap" style="display:none;">
         <label>Archivo BIOS / UEFI OVMF (.bin / .fd)</label>
         <div class="file-box"><input id="file_bios" type="file" accept=".bin,.fd,.rom"></div>
@@ -480,6 +488,7 @@
 
 <script type="module">
 import { V86 } from "./src/browser/starter.js";
+import { FolderISO } from "./src/iso_folder.js";
 import { OPFSBuffer, opfs_list_disks, opfs_create_disk, opfs_delete_disk, opfs_export_disk, opfs_import_disk, opfs_estimate, opfs_snapshot_info, opfs_snapshot_state, opfs_delete_snapshot } from "./src/opfs_disk.js";
 
 const $ = id => document.getElementById(id);
@@ -683,6 +692,16 @@ function start_machine(resume) {
   }
 
   if($("file_cdrom").files[0]) opts.cdrom = { buffer: $("file_cdrom").files[0] };
+  else if($("dir_cdrom").files.length) {
+    const files = [...$("dir_cdrom").files];
+    try {
+      opts.cdrom = new FolderISO(files.map(f => ({
+        path: f.webkitRelativePath.split("/").slice(1).join("/"), size: f.size, mtime: f.lastModified,
+        read: async (at, n) => new Uint8Array(await f.slice(at, at + n).arrayBuffer()),
+      })), "ARCHIVOS");
+    }
+    catch(e) { alert(e.message); return; }
+  }
   if($("file_hda").files[0]) opts.hda = { buffer: $("file_hda").files[0] };
   const opfs_name = $("opfs_select").value;
   if(opfs_name) {
@@ -697,6 +716,8 @@ function start_machine(resume) {
   const net = $("opt_net").value;
   if(net === "virtio") opts.net_device = { type: "virtio" };
   else if(net === "ne2k") opts.net_device = { type: "ne2k" };
+  const relay = $("opt_relay").value.trim();
+  if(relay && net !== "none") opts.network_relay_url = relay;
 
   if(resume) opts.initial_state = { buffer: resume.state };
 

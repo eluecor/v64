@@ -6083,16 +6083,20 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                             2 => (v, d, m), // 213
                             _ => (v, m, d), // 231
                         };
-                        // Con un NaN de entrada el hardware propaga ese NaN sin negarlo.
-                        if a.is_nan() || b.is_nan() || c.is_nan() {
-                            return a.mul_add(b, c);
+                        // Con un NaN de entrada el hardware propaga el primero, sin negarlo. Hay que
+                        // elegirlo aqui: Wasm no define cual sale (V8 y JavaScriptCore difieren).
+                        for n in [a, b, c] {
+                            if n.is_nan() {
+                                return f64::from_bits(n.to_bits() | 1 << 51);
+                            }
                         }
-                        match kind {
+                        let r = match kind {
                             0 => a.mul_add(b, c),
                             2 => a.mul_add(b, -c),
                             4 => (-a).mul_add(b, c),
                             _ => (-a).mul_add(b, -c),
-                        }
+                        };
+                        if r.is_nan() { f64::from_bits(0xFFF8 << 48) } else { r }
                     };
                     let pick3_f32 = |d: f32, v: f32, m: f32| -> f32 {
                         let (a, b, c) = match order {
@@ -6100,15 +6104,18 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                             2 => (v, d, m),
                             _ => (v, m, d),
                         };
-                        if a.is_nan() || b.is_nan() || c.is_nan() {
-                            return a.mul_add(b, c);
+                        for n in [a, b, c] {
+                            if n.is_nan() {
+                                return f32::from_bits(n.to_bits() | 1 << 22);
+                            }
                         }
-                        match kind {
+                        let r = match kind {
                             0 => a.mul_add(b, c),
                             2 => a.mul_add(b, -c),
                             4 => (-a).mul_add(b, c),
                             _ => (-a).mul_add(b, -c),
-                        }
+                        };
+                        if r.is_nan() { f32::from_bits(0xFFC0_0000) } else { r }
                     };
                     let apply_lane = |d: reg128, v: reg128, m: reg128| -> reg128 {
                         if vex_w {
