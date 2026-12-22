@@ -24,24 +24,30 @@ export function PS2(cpu, bus)
 
     this.reset();
 
+    // si el sistema ya usa el teclado o el raton USB (xhci.js), aqui no se repite
+    const usb = () => cpu.devices.xhci;
+
     this.bus.register("keyboard-code", function(code)
     {
+        if(usb() && usb().has_keyboard()) return;
         this.kbd_send_code(code);
     }, this);
 
     this.bus.register("mouse-click", function(data)
     {
+        if(usb() && usb().has_pointer()) return;
         this.mouse_send_click(data[0], data[1], data[2]);
     }, this);
 
     this.bus.register("mouse-delta", function(data)
     {
+        if(usb() && usb().has_pointer()) return;
         this.mouse_send_delta(data[0], data[1]);
     }, this);
 
     this.bus.register("mouse-wheel", function(data)
     {
-        if(!this.have_mouse || !this.use_mouse || !this.mouse_stream_active())
+        if(!this.have_mouse || !this.use_mouse || !this.mouse_stream_active() || usb() && usb().has_pointer())
         {
             return;
         }

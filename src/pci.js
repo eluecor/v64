@@ -680,6 +680,35 @@ PCI.prototype.lower_irq = function(pci_id)
     this.cpu.device_lower_irq(irq);
 };
 
+/**
+ * Entrega una interrupcion por MSI-X o MSI. Devuelve false si el sistema no las ha activado (entonces el
+ * dispositivo debe usar raise_irq/lower_irq) y "masked" si ese vector de MSI-X esta enmascarado.
+ */
+PCI.prototype.send_msi = function(pci_id, vector_idx)
+{
+    const space = this.device_spaces[pci_id], dev = this.devices[pci_id];
+    const deliver = this.cpu.wm.exports["apic_deliver_msi"];
+    if(!space || !deliver) return false;
+    for(let ptr = space[0x34 >> 2] & 0xFC, n = 0; ptr && n < 16; ptr = space[ptr >> 2] >> 8 & 0xFC, n++)
+    {
+        const cap = space[ptr >> 2];
+        if((cap & 0xFF) === 0x11 && cap >>> 31)
+        {
+            const vec = dev.msix_read_vector(vector_idx || 0);
+            if(vec.masked || cap >>> 30 & 1) return "masked";
+            deliver(vec.addr >>> 0, vec.data >>> 0);
+            return true;
+        }
+        if((cap & 0xFF) === 0x05 && cap >>> 16 & 1)
+        {
+            const data = space[ptr + (cap >>> 23 & 1 ? 12 : 8) >> 2] & 0xFFFF;
+            deliver(space[ptr + 4 >> 2] >>> 0, data);
+            return true;
+        }
+    }
+    return false;
+};
+
 PCI.prototype.raise_device_irq = function(pci_id, fallback_irq, vector_idx)
 {
     var space = this.device_spaces[pci_id];

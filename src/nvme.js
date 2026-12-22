@@ -1,15 +1,26 @@
 import { dbg_log } from "./log.js";
-import { LOG_PCI } from "./const.js";
+import { LOG_DISK } from "./const.js";
 
 // For Types Only
 import { CPU } from "./cpu.js";
 
+// Controlador NVMe 1.3 con un espacio de nombres. Referencia: "NVM Express Base Specification 1.3".
+
 const NVME_BAR0_BASE = 0xFEA00000;
-const NVME_IRQ = 11;
+const NVME_PCI_ID = 0x0A << 3;
+const BAR_SIZE = 0x20000;
+
+const MAX_QUEUES = 9;        // la de administracion y 8 de E/S
+const MAX_VECTORS = 9;
+const MAX_ENTRIES = 1024;
+const MSIX_TABLE = 0x2000, MSIX_PBA = 0x3000;
+const MDTS = 7;              // 512 KB por orden
+
+const SUCCESS = 0, INVALID_OPCODE = 0x01, INVALID_FIELD = 0x02, LBA_OUT_OF_RANGE = 0x80;
+const CQ_INVALID = 0x100, QID_INVALID = 0x101, QUEUE_SIZE_INVALID = 0x102, INVALID_LOG_PAGE = 0x109;
+const DO_NOT_RETRY = 0x4000;
 
 /**
- * Browser-side NVMe 1.4 Controller (PCI 00:0A.0, BAR0 0xFEA00000).
- *
  * @constructor
  * @param {CPU} cpu
  * @param {*} disk_buffer
@@ -24,91 +35,63 @@ export function NVMeController(cpu, disk_buffer)
     this.csts = 0;
     this.intms = 0;
     this.aqa = 0;
-    this.asq = 0;
-    this.acq = 0;
-
-    this.asq_head = 0;
-    this.acq_tail = 0;
-    this.acq_phase = 1;
-
-    this.io_sq_base = 0;
-    this.io_sq_size = 0;
-    this.io_sq_head = 0;
-
-    this.io_cq_base = 0;
-    this.io_cq_size = 0;
-    this.io_cq_tail = 0;
-    this.io_cq_phase = 1;
-    this.msix_table = new Uint32Array(16); // 4 vectors x 4 dwords
+    this.asq = [0, 0];
+    this.acq = [0, 0];
+    this.msix_table = new Uint32Array(MAX_VECTORS * 4);
+    for(let i = 0; i < MAX_VECTORS; i++) this.msix_table[i * 4 + 3] = 1;
+    this.msix_pending = 0;
+    this.generation = 0;
+    this.reset_queues();
 
     const pci_space = new Array(256).fill(0);
-    // 00:0A.0 Non-Volatile memory controller: Red Hat / QEMU NVMe 1.4
-    // Vendor 0x1B36, Device 0x0010, Cmd 0x0007, Status 0x0010 (Capabilities List)
-    pci_space[0x00] = 0x36; pci_space[0x01] = 0x1B;
-    pci_space[0x02] = 0x10; pci_space[0x03] = 0x00;
-    pci_space[0x04] = 0x07; pci_space[0x05] = 0x00;
-    pci_space[0x06] = 0x10; pci_space[0x07] = 0x00;
-    // Class 0x010802 (NVMe)
-    pci_space[0x09] = 0x02; pci_space[0x0A] = 0x08; pci_space[0x0B] = 0x01;
-    // BAR0 = 0xFEA00004 (64-bit MMIO)
-    pci_space[0x10] = 0x04; pci_space[0x11] = 0x00; pci_space[0x12] = 0xA0; pci_space[0x13] = 0xFE;
-    // Cap Ptr -> 0x40, IRQ 11 Pin A
+    const set = (offset, ...bytes) => bytes.forEach((b, i) => pci_space[offset + i] = b);
+    set(0x00, 0x36, 0x1B, 0x10, 0x00, 0x07, 0x00, 0x10, 0x00, 0x02, 0x02, 0x08, 0x01); // QEMU NVMe
+    set(0x10, 0x04, 0x00, 0xA0, 0xFE);                 // BAR0 de 64 bits
+    set(0x2C, 0xF4, 0x1A, 0x00, 0x11);
     pci_space[0x34] = 0x40;
-    pci_space[0x3C] = NVME_IRQ; pci_space[0x3D] = 0x01;
-    // MSI 64-bit capability at 0x40 (ID 0x05, next 0x50, ctrl 0x0080)
-    pci_space[0x40] = 0x05; pci_space[0x41] = 0x50;
-    pci_space[0x42] = 0x80; pci_space[0x43] = 0x00;
-    // MSI-X capability at 0x50 (ID 0x11, next 0x00, 4 vectors -> size=3)
-    pci_space[0x50] = 0x11; pci_space[0x51] = 0x00;
-    pci_space[0x52] = 0x03; pci_space[0x53] = 0x00;
-    // Table Offset 0x2000, BIR 0
-    pci_space[0x54] = 0x00; pci_space[0x55] = 0x20; pci_space[0x56] = 0x00; pci_space[0x57] = 0x00;
-    // PBA Offset 0x2800, BIR 0
-    pci_space[0x58] = 0x00; pci_space[0x59] = 0x28; pci_space[0x5A] = 0x00; pci_space[0x5B] = 0x00;
+    set(0x3C, 11, 1);
+    set(0x40, 0x05, 0x50, 0x80, 0x00);                 // MSI de 64 bits
+    set(0x50, 0x11, 0x00, MAX_VECTORS - 1, 0x00, 0x00, MSIX_TABLE >> 8, 0, 0, 0x00, MSIX_PBA >> 8, 0, 0); // MSI-X
 
     this.bar0_base = NVME_BAR0_BASE;
-
     cpu.devices.pci.register_device({
-        pci_id: 0x0A << 3,
+        pci_id: NVME_PCI_ID,
         pci_space,
-        pci_bars: [{ size: 0x20000, on_remap: (from, to) => this.remap_mmio(from, to) }, undefined],
+        pci_bars: [{ size: BAR_SIZE, on_remap: (from, to) => this.remap_mmio(from, to) }, undefined],
         name: "nvme",
-        msix_read_vector: idx =>
-        {
-            const base = (idx & 3) * 4;
-            return {
-                addr: this.msix_table[base] >>> 0,
-                data: this.msix_table[base + 2] >>> 0,
-                masked: (this.msix_table[base + 3] & 1) !== 0,
-            };
-        },
+        msix_read_vector: i => ({
+            addr: this.msix_table[i * 4],
+            data: this.msix_table[i * 4 + 2],
+            masked: (this.msix_table[i * 4 + 3] & 1) !== 0,
+        }),
     });
-
     this.register_mmio(this.bar0_base);
-
-    dbg_log("NVMe 1.4 registered at BAR0=" + NVME_BAR0_BASE.toString(16) +
-            " sectors=" + this.sector_count, LOG_PCI);
 }
+
+NVMeController.prototype.reset_queues = function()
+{
+    this.generation++; // descarta respuestas del disco de antes
+    /** Colas de envio {addr, size, head, tail, cq} y de finalizacion {addr, size, head, tail, phase, irq, vector} */
+    this.sq = new Array(MAX_QUEUES).fill(null);
+    this.cq = new Array(MAX_QUEUES).fill(null);
+    this.irq_raised = false;
+    this.pending = new Set();
+};
 
 NVMeController.prototype.register_mmio = function(base)
 {
     this.bar0_base = base >>> 0;
-    this.cpu.io.mmap_register(this.bar0_base, 0x20000,
-        addr =>
-        {
-            const off = (addr - this.bar0_base) >>> 0;
-            const v = this.read32(off & ~3);
-            return (v >>> ((off & 3) * 8)) & 0xFF;
-        },
-        () => {},
-        addr => this.read32((addr - this.bar0_base) >>> 0) | 0,
-        (addr, value) => this.write32((addr - this.bar0_base) >>> 0, value >>> 0)
+    this.cpu.io.mmap_register(this.bar0_base, BAR_SIZE,
+        addr => this.read32((addr - this.bar0_base & ~3)) >>> ((addr & 3) * 8) & 0xFF,
+        (addr, value) => dbg_log("NVMe: escritura de 8 bits sin implementar " + addr.toString(16), LOG_DISK),
+        addr => this.read32(addr - this.bar0_base >>> 0) | 0,
+        (addr, value) => this.write32(addr - this.bar0_base >>> 0, value >>> 0)
     );
 };
 
 NVMeController.prototype.remap_mmio = function(from, to)
 {
-    this.cpu.io.mmap_unregister(from >>> 0, 0x20000);
+    this.cpu.io.mmap_unregister(from >>> 0, BAR_SIZE);
     this.register_mmio(to >>> 0);
 };
 
@@ -116,239 +99,21 @@ NVMeController.prototype.read32 = function(off)
 {
     switch(off)
     {
-        case 0x00: return 0x000100FF; // CAP low: MQES=255, CQR=1
-        case 0x04: return 0x00000001; // CAP high: CSS=NVM
-        case 0x08: return 0x00010400; // VS = 1.4.0
-        case 0x0C: return this.intms;
-        case 0x10: return this.intms;
+        case 0x00: return 20 << 24 | 1 << 16 | MAX_ENTRIES - 1; // 10 s de espera, colas contiguas
+        case 0x04: return 1 << 5;                               // juego de ordenes NVM, paginas de 4 KB
+        case 0x08: return 0x00010300;
+        case 0x0C: case 0x10: return this.intms;
         case 0x14: return this.cc;
         case 0x1C: return this.csts;
         case 0x24: return this.aqa;
-        case 0x28: return this.asq >>> 0;
-        case 0x2C: return Math.floor(this.asq / 0x100000000) >>> 0;
-        case 0x30: return this.acq >>> 0;
-        case 0x34: return Math.floor(this.acq / 0x100000000) >>> 0;
+        case 0x28: return this.asq[0];
+        case 0x2C: return this.asq[1];
+        case 0x30: return this.acq[0];
+        case 0x34: return this.acq[1];
+        case MSIX_PBA: return this.msix_pending;
         default:
-            if(off >= 0x2000 && off < 0x2040)
-            {
-                return this.msix_table[(off - 0x2000) >>> 2];
-            }
+            if(off >= MSIX_TABLE && off < MSIX_TABLE + MAX_VECTORS * 16) return this.msix_table[off - MSIX_TABLE >> 2];
             return 0;
-    }
-};
-
-NVMeController.prototype.post_cqe = function(cq_base, cq_size, tail_key, phase_key, sq_head, sq_id, cid, status, dw0)
-{
-    const mem = this.cpu.mem8;
-    const addr = (cq_base + this[tail_key] * 16) >>> 0;
-    if(addr + 16 > mem.length) return;
-
-    const dv = new DataView(mem.buffer, mem.byteOffset + addr, 16);
-    dv.setUint32(0, dw0 >>> 0, true);
-    dv.setUint32(4, 0, true);
-    dv.setUint16(8, sq_head & 0xFFFF, true);
-    dv.setUint16(10, sq_id & 0xFFFF, true);
-    dv.setUint16(12, cid & 0xFFFF, true);
-    dv.setUint16(14, (((status & 0x7FFF) << 1) | (this[phase_key] & 1)) & 0xFFFF, true);
-
-    this[tail_key] += 1;
-    if(this[tail_key] >= cq_size)
-    {
-        this[tail_key] = 0;
-        this[phase_key] ^= 1;
-    }
-    this.cpu.devices.pci.raise_device_irq(0x0A << 3, NVME_IRQ);
-};
-
-NVMeController.prototype.process_admin = function(sq_tail)
-{
-    const qsize = (this.aqa & 0xFFF) + 1;
-    const cq_size = ((this.aqa >>> 16) & 0xFFF) + 1;
-    const mem = this.cpu.mem8;
-
-    while(this.asq_head !== sq_tail)
-    {
-        const sqe_addr = (this.asq + this.asq_head * 64) >>> 0;
-        this.asq_head = (this.asq_head + 1) % qsize;
-        if(sqe_addr + 64 > mem.length) break;
-
-        const dv = new DataView(mem.buffer, mem.byteOffset + sqe_addr, 64);
-        const cdw0 = dv.getUint32(0, true);
-        const opc = cdw0 & 0xFF;
-        const cid = (cdw0 >>> 16) & 0xFFFF;
-        const prp1 = Number(dv.getBigUint64(24, true));
-        const cdw10 = dv.getUint32(40, true);
-        const cdw11 = dv.getUint32(44, true);
-
-        let status = 0;
-        let dw0 = 0;
-
-        if(opc === 0x06)
-        {
-            // Identify
-            const cns = cdw10 & 0xFF;
-            if(prp1 > 0 && prp1 + 4096 <= mem.length)
-            {
-                mem.fill(0, prp1, prp1 + 4096);
-                const id = new DataView(mem.buffer, mem.byteOffset + prp1, 4096);
-                if(cns === 1)
-                {
-                    id.setUint16(0, 0x1B36, true);
-                    id.setUint16(2, 0x1B36, true);
-                    id.setUint32(80, 0x00010400, true); // NVMe 1.4
-                    id.setUint8(77, 6); // MDTS
-                    id.setUint32(516, 1, true); // NN = 1
-                }
-                else if(cns === 0)
-                {
-                    id.setBigUint64(0, BigInt(this.sector_count), true);
-                    id.setBigUint64(8, BigInt(this.sector_count), true);
-                    id.setBigUint64(16, BigInt(this.sector_count), true);
-                    id.setUint8(26, 0); // FLBAS
-                    id.setUint8(128 + 2, 9); // 512B LBA
-                }
-                else if(cns === 2)
-                {
-                    id.setUint32(0, 1, true);
-                }
-            }
-        }
-        else if(opc === 0x05)
-        {
-            this.io_cq_base = prp1;
-            this.io_cq_size = (cdw10 >>> 16) + 1;
-            this.io_cq_tail = 0;
-            this.io_cq_phase = 1;
-        }
-        else if(opc === 0x01)
-        {
-            this.io_sq_base = prp1;
-            this.io_sq_size = (cdw10 >>> 16) + 1;
-            this.io_sq_head = 0;
-        }
-        else if(opc === 0x09)
-        {
-            if((cdw10 & 0xFF) === 0x07) dw0 = 0x00000000;
-        }
-        else if(opc === 0x0A)
-        {
-            if((cdw10 & 0xFF) === 0x07) dw0 = 0x00000000;
-        }
-        else if(opc === 0x00 || opc === 0x02 || opc === 0x04)
-        {
-            status = 0;
-        }
-        else
-        {
-            status = 1;
-        }
-
-        this.post_cqe(this.acq, cq_size, "acq_tail", "acq_phase", this.asq_head, 0, cid, status, dw0);
-    }
-};
-
-NVMeController.prototype.collect_prp_segments = function(prp1, prp2, total_bytes)
-{
-    const mem = this.cpu.mem8;
-    const segs = [];
-    let rem = total_bytes;
-    const first_len = Math.min(rem, 4096 - (prp1 & 0xFFF));
-    if(prp1 > 0 && prp1 + first_len <= mem.length)
-    {
-        segs.push([prp1, first_len]);
-    }
-    rem -= first_len;
-
-    if(rem <= 0 || prp2 === 0) return segs;
-
-    if(rem <= 4096)
-    {
-        if(prp2 + rem <= mem.length) segs.push([prp2, rem]);
-        return segs;
-    }
-
-    let list_addr = prp2;
-    let guard = 0;
-    while(rem > 0 && list_addr > 0 && list_addr + 8 <= mem.length && guard++ < 64)
-    {
-        const list_off = list_addr & 0xFFF;
-        const max_entries = Math.floor((4096 - list_off) / 8);
-        for(let i = 0; i < max_entries && rem > 0; i++)
-        {
-            const ent_addr = list_addr + i * 8;
-            if(ent_addr + 8 > mem.length) return segs;
-            const ent = Number(new DataView(mem.buffer, mem.byteOffset + ent_addr, 8).getBigUint64(0, true));
-            if(i === max_entries - 1 && rem > 4096)
-            {
-                list_addr = ent;
-                break;
-            }
-            const chunk = Math.min(rem, 4096);
-            if(ent > 0 && ent + chunk <= mem.length) segs.push([ent, chunk]);
-            rem -= chunk;
-        }
-    }
-    return segs;
-};
-
-NVMeController.prototype.process_io = function(sq_tail)
-{
-    if(this.io_sq_size === 0 || this.io_cq_size === 0) return;
-    const mem = this.cpu.mem8;
-
-    while(this.io_sq_head !== sq_tail)
-    {
-        const sqe_addr = (this.io_sq_base + this.io_sq_head * 64) >>> 0;
-        this.io_sq_head = (this.io_sq_head + 1) % this.io_sq_size;
-        if(sqe_addr + 64 > mem.length) break;
-
-        const dv = new DataView(mem.buffer, mem.byteOffset + sqe_addr, 64);
-        const cdw0 = dv.getUint32(0, true);
-        const opc = cdw0 & 0xFF;
-        const cid = (cdw0 >>> 16) & 0xFFFF;
-        const prp1 = Number(dv.getBigUint64(24, true));
-        const prp2 = Number(dv.getBigUint64(32, true));
-        const slba = Number(dv.getBigUint64(40, true));
-        const nlb = (dv.getUint32(48, true) & 0xFFFF) + 1;
-        const byte_len = nlb * 512;
-
-        if((opc === 0x01 || opc === 0x02) && this.disk && prp1 > 0)
-        {
-            const segs = this.collect_prp_segments(prp1, prp2, byte_len);
-            const offset = slba * 512;
-            const sq_head = this.io_sq_head;
-            if(opc === 0x02)
-            {
-                this.disk.get(offset, byte_len, slice =>
-                {
-                    let pos = 0;
-                    for(const [addr, len] of segs)
-                    {
-                        mem.set(slice.subarray(pos, pos + len), addr);
-                        pos += len;
-                    }
-                    this.post_cqe(this.io_cq_base, this.io_cq_size, "io_cq_tail", "io_cq_phase", sq_head, 1, cid, 0, 0);
-                });
-                continue;
-            }
-            else
-            {
-                const copy = new Uint8Array(byte_len);
-                let pos = 0;
-                for(const [addr, len] of segs)
-                {
-                    copy.set(mem.subarray(addr, addr + len), pos);
-                    pos += len;
-                }
-                this.disk.set(offset, copy, () =>
-                {
-                    this.post_cqe(this.io_cq_base, this.io_cq_size, "io_cq_tail", "io_cq_phase", sq_head, 1, cid, 0, 0);
-                });
-                continue;
-            }
-        }
-
-        this.post_cqe(this.io_cq_base, this.io_cq_size, "io_cq_tail", "io_cq_phase", this.io_sq_head, 1, cid, 0, 0);
     }
 };
 
@@ -356,82 +121,330 @@ NVMeController.prototype.write32 = function(off, val)
 {
     switch(off)
     {
-        case 0x0C: this.intms |= val; break;
-        case 0x10: this.intms &= ~val; break;
-        case 0x14:
-            this.cc = val;
-            if((val & 1) !== 0)
-            {
-                this.csts |= 1;
-            }
-            else
-            {
-                this.csts &= ~1;
-                this.asq_head = 0;
-                this.acq_tail = 0;
-                this.acq_phase = 1;
-            }
-            break;
+        case 0x0C: this.intms |= val; this.update_intx(); break;
+        case 0x10: this.intms &= ~val; this.update_intx(); break;
+        case 0x14: this.write_cc(val); break;
         case 0x24: this.aqa = val; break;
-        case 0x28: this.asq = (this.asq & ~0xFFFFFFFF) | val; break;
-        case 0x2C: this.asq = (this.asq & 0xFFFFFFFF) + val * 0x100000000; break;
-        case 0x30: this.acq = (this.acq & ~0xFFFFFFFF) | val; break;
-        case 0x34: this.acq = (this.acq & 0xFFFFFFFF) + val * 0x100000000; break;
-        case 0x1000: this.process_admin(val & 0xFFFF); break;
-        case 0x1008: this.process_io(val & 0xFFFF); break;
+        case 0x28: this.asq[0] = val & ~0xFFF; break;
+        case 0x2C: this.asq[1] = val; break;
+        case 0x30: this.acq[0] = val & ~0xFFF; break;
+        case 0x34: this.acq[1] = val; break;
         default:
-            if(off >= 0x2000 && off < 0x2040)
+            if(off >= 0x1000 && off < 0x1000 + MAX_QUEUES * 8)
             {
-                this.msix_table[(off - 0x2000) >>> 2] = val;
+                const q = off - 0x1000 >> 3, value = val & 0xFFFF;
+                if(off & 4)
+                {
+                    if(this.cq[q] && value < this.cq[q].size) { this.cq[q].head = value; this.update_intx(); this.schedule(); }
+                }
+                else if(this.sq[q] && value < this.sq[q].size) { this.sq[q].tail = value; this.schedule(); }
             }
-            break;
+            else if(off >= MSIX_TABLE && off < MSIX_TABLE + MAX_VECTORS * 16)
+            {
+                this.msix_table[off - MSIX_TABLE >> 2] = val;
+                const v = off - MSIX_TABLE >> 4;
+                if(!(this.msix_table[v * 4 + 3] & 1) && this.msix_pending >>> v & 1)
+                {
+                    this.msix_pending &= ~(1 << v);
+                    this.interrupt(v);
+                }
+            }
     }
+};
+
+NVMeController.prototype.write_cc = function(val)
+{
+    const was = this.cc;
+    this.cc = val;
+    if(val & 1 && !(was & 1))
+    {
+        this.reset_queues();
+        this.sq[0] = { addr: this.asq[0], size: (this.aqa & 0xFFF) + 1, head: 0, tail: 0, cq: 0 };
+        this.cq[0] = { addr: this.acq[0], size: (this.aqa >>> 16 & 0xFFF) + 1, head: 0, tail: 0, phase: 1, irq: true, vector: 0 };
+        this.csts = 1;
+    }
+    else if(!(val & 1) && was & 1)
+    {
+        const raised = this.irq_raised;
+        this.reset_queues();
+        if(raised) this.cpu.devices.pci.lower_irq(NVME_PCI_ID);
+        this.csts = 0;
+    }
+    // apagado ordenado: las escrituras ya estan en el disco
+    this.csts = this.csts & ~0xC | (val >>> 14 & 3 ? 2 << 2 : 0);
+};
+
+NVMeController.prototype.interrupt = function(vector)
+{
+    if(this.cpu.devices.pci.send_msi(NVME_PCI_ID, vector) === "masked") this.msix_pending |= 1 << vector;
+};
+
+/** Sin MSI, la linea sigue activa mientras quede alguna finalizacion sin leer */
+NVMeController.prototype.update_intx = function()
+{
+    const level = this.cq.some(q => q && q.irq && q.head !== q.tail && !(this.intms >>> q.vector & 1));
+    if(level === this.irq_raised) return;
+    const pci = this.cpu.devices.pci, space = pci.device_spaces[NVME_PCI_ID];
+    if(level && (space[0x50 >> 2] >>> 31 || space[0x40 >> 2] >>> 16 & 1)) return; // hay MSI o MSI-X
+    this.irq_raised = level;
+    if(level) pci.raise_irq(NVME_PCI_ID);
+    else pci.lower_irq(NVME_PCI_ID);
+};
+
+/** Atiende las colas fuera de la instruccion que ha escrito el registro */
+NVMeController.prototype.schedule = function()
+{
+    if(this.scheduled) return;
+    this.scheduled = true;
+    Promise.resolve().then(() =>
+    {
+        this.scheduled = false;
+        for(let q = 0; q < MAX_QUEUES; q++) this.process(q);
+    });
+};
+
+NVMeController.prototype.process = function(id)
+{
+    const q = this.sq[id];
+    while(q && q === this.sq[id] && q.head !== q.tail && this.csts & 1)
+    {
+        const bytes = this.cpu.read_blob(q.addr + q.head * 64, 64).slice();
+        q.head = (q.head + 1) % q.size;
+        this.execute(q, id, bytes);
+    }
+};
+
+NVMeController.prototype.execute = function(q, id, bytes)
+{
+    const cmd = new DataView(bytes.buffer), cid = cmd.getUint16(2, true), generation = this.generation;
+    // ordenes que esperan al disco: si se guarda el estado ahora, al restaurarlo se repiten
+    const pending = [id, bytes];
+    this.pending.add(pending);
+    const done = (status, dw0) =>
+    {
+        this.pending.delete(pending);
+        if(generation === this.generation && q === this.sq[id]) this.post(q, id, cid, status, dw0 || 0);
+    };
+    if(id) this.io_command(cmd, done);
+    else this.admin_command(cmd, done);
+};
+
+NVMeController.prototype.post = function(q, sq_id, cid, status, dw0)
+{
+    const cq = this.cq[q.cq];
+    if(!cq) return;
+    if(status) status |= DO_NOT_RETRY;
+    this.cpu.write_blob(new Uint8Array(Uint32Array.of(dw0, 0, q.head | sq_id << 16, cid | (status << 1 | cq.phase) << 16).buffer),
+                        cq.addr + cq.tail * 16);
+    if(++cq.tail === cq.size)
+    {
+        cq.tail = 0;
+        cq.phase ^= 1;
+    }
+    if(cq.irq) { this.interrupt(cq.vector); this.update_intx(); }
+};
+
+/** Trozos de memoria [direccion, longitud] que describen PRP1 y PRP2 */
+NVMeController.prototype.prp = function(cmd, length)
+{
+    const prp1 = cmd.getUint32(24, true), prp2 = cmd.getUint32(32, true), list = [];
+    const add = (addr, n) =>
+    {
+        const last = list[list.length - 1];
+        if(last && last[0] + last[1] === addr) last[1] += n;
+        else list.push([addr, n]);
+    };
+    let n = Math.min(length, 4096 - (prp1 & 0xFFF));
+    add(prp1, n);
+    length -= n;
+    if(length > 0 && length <= 4096) add(prp2, length);
+    else if(length > 0)
+    {
+        for(let at = prp2; length > 0; )
+        {
+            const entry = new DataView(this.cpu.mem8.buffer, this.cpu.mem8.byteOffset + at, 4).getUint32(0, true);
+            if((at & 0xFFF) === 0xFF8 && length > 4096) { at = entry; continue; } // sigue en otra pagina
+            n = Math.min(length, 4096);
+            add(entry, n);
+            length -= n;
+            at += 8;
+        }
+    }
+    return list;
+};
+
+NVMeController.prototype.to_guest = function(cmd, data)
+{
+    let pos = 0;
+    for(const [addr, n] of this.prp(cmd, data.length))
+    {
+        this.cpu.write_blob(data.subarray(pos, pos + n), addr);
+        pos += n;
+    }
+};
+
+NVMeController.prototype.io_command = function(cmd, done)
+{
+    const opcode = cmd.getUint8(0);
+    if(opcode === 0x00) return done(SUCCESS); // FLUSH
+    if(opcode !== 0x01 && opcode !== 0x02) return done(INVALID_OPCODE);
+
+    const lba = cmd.getUint32(40, true) + cmd.getUint32(44, true) * 0x100000000;
+    const sectors = cmd.getUint16(48, true) + 1, length = sectors * 512;
+    if(lba + sectors > this.sector_count) return done(LBA_OUT_OF_RANGE);
+    if(length > 4096 << MDTS) return done(INVALID_FIELD);
+    if(opcode === 0x02)
+    {
+        const generation = this.generation;
+        this.disk.get(lba * 512, length, data =>
+        {
+            if(generation !== this.generation) return;
+            this.to_guest(cmd, data);
+            done(SUCCESS);
+        });
+    }
+    else
+    {
+        const data = new Uint8Array(length);
+        let pos = 0;
+        for(const [addr, n] of this.prp(cmd, length))
+        {
+            data.set(this.cpu.read_blob(addr, n), pos);
+            pos += n;
+        }
+        this.disk.set(lba * 512, data, () => done(SUCCESS));
+    }
+};
+
+NVMeController.prototype.admin_command = function(cmd, done)
+{
+    const opcode = cmd.getUint8(0), prp1 = cmd.getUint32(24, true);
+    const dw10 = cmd.getUint32(40, true), dw11 = cmd.getUint32(44, true);
+    const qid = dw10 & 0xFFFF, size = (dw10 >>> 16) + 1;
+    switch(opcode)
+    {
+        case 0x05: // crear cola de finalizacion
+            if(!qid || qid >= MAX_QUEUES || this.cq[qid]) return done(QID_INVALID);
+            if(size < 2 || size > MAX_ENTRIES) return done(QUEUE_SIZE_INVALID);
+            if(!(dw11 & 1) || (dw11 >>> 16) >= MAX_VECTORS) return done(INVALID_FIELD);
+            this.cq[qid] = { addr: prp1, size, head: 0, tail: 0, phase: 1, irq: !!(dw11 & 2), vector: dw11 >>> 16 };
+            return done(SUCCESS);
+        case 0x01: // crear cola de envio
+            if(!qid || qid >= MAX_QUEUES || this.sq[qid]) return done(QID_INVALID);
+            if(!(dw11 >>> 16) || !this.cq[dw11 >>> 16]) return done(CQ_INVALID);
+            if(size < 2 || size > MAX_ENTRIES) return done(QUEUE_SIZE_INVALID);
+            this.sq[qid] = { addr: prp1, size, head: 0, tail: 0, cq: dw11 >>> 16 };
+            return done(SUCCESS);
+        case 0x00: // borrar cola de envio
+            if(!qid || !this.sq[qid]) return done(QID_INVALID);
+            this.sq[qid] = null;
+            return done(SUCCESS);
+        case 0x04: // borrar cola de finalizacion
+            if(!qid || !this.cq[qid] || this.sq.some(q => q && q.cq === qid)) return done(QID_INVALID);
+            this.cq[qid] = null;
+            this.update_intx();
+            return done(SUCCESS);
+        case 0x06: return this.identify(cmd, dw10 & 0xFF, cmd.getUint32(4, true), done);
+        case 0x02: // paginas de registro: errores, estado SMART y firmware
+        {
+            const page = dw10 & 0xFF, length = Math.min(4096, ((dw10 >>> 16 & 0xFFF) + 1) * 4);
+            if(page < 1 || page > 3) return done(INVALID_LOG_PAGE);
+            const data = new Uint8Array(4096);
+            if(page === 2) { data[1] = 300 & 0xFF; data[2] = 300 >> 8; data[3] = 100; data[4] = 10; } // 27 C, 100 % libre
+            this.to_guest(cmd, data.subarray(0, length));
+            return done(SUCCESS);
+        }
+        case 0x09: case 0x0A: // SET / GET FEATURES
+        {
+            const feature = dw10 & 0xFF;
+            if(feature === 0x07) return done(SUCCESS, MAX_QUEUES - 2 | MAX_QUEUES - 2 << 16);
+            if(feature === 0x06) return done(SUCCESS, opcode === 0x0A ? 1 : 0); // cache de escritura
+            if([0x01, 0x02, 0x04, 0x05, 0x08, 0x09, 0x0A, 0x0B].includes(feature)) return done(SUCCESS);
+            return done(INVALID_FIELD);
+        }
+        case 0x08: return done(SUCCESS, 1); // ABORT: no se ha abortado
+        case 0x0C: return;                  // aviso asincrono: queda pendiente para siempre
+        default:
+            dbg_log("NVMe: orden de administracion sin implementar " + opcode.toString(16), LOG_DISK);
+            return done(INVALID_OPCODE);
+    }
+};
+
+NVMeController.prototype.identify = function(cmd, cns, nsid, done)
+{
+    const data = new Uint8Array(4096), dv = new DataView(data.buffer);
+    const text = (at, length, str) =>
+    {
+        for(let i = 0; i < length; i++) data[at + i] = str.charCodeAt(i) || 32;
+    };
+    if(cns === 1) // controlador
+    {
+        dv.setUint16(0, 0x1B36, true);
+        dv.setUint16(2, 0x1AF4, true);
+        text(4, 20, "V64-NVME-0");
+        text(24, 40, "v64 NVMe SSD");
+        text(64, 8, "1.0");
+        data[72] = 6;
+        data[73] = 0x00; data[74] = 0x54; data[75] = 0x52; // OUI
+        data[77] = MDTS;
+        dv.setUint32(80, 0x00010300, true);
+        data[259] = 3;                       // avisos asincronos (4)
+        data[260] = 0x03;                    // una ranura de firmware, de solo lectura
+        dv.setUint16(266, 343, true);        // temperatura de aviso
+        dv.setUint16(268, 353, true);
+        data[512] = 0x66; data[513] = 0x44;  // entradas de 64 y 16 bytes
+        dv.setUint32(516, 1, true);          // un espacio de nombres
+        data[525] = 1;                       // tiene cache de escritura
+        const nqn = "nqn.2026-01.org.v64:nvme0";
+        for(let i = 0; i < nqn.length; i++) data[768 + i] = nqn.charCodeAt(i);
+        dv.setUint16(2048, 900, true);       // consumo
+    }
+    else if(cns === 0) // espacio de nombres
+    {
+        if(nsid !== 1 && nsid !== 0xFFFFFFFF) return done(0x0B);
+        for(const at of [0, 8, 16])
+        {
+            dv.setUint32(at, this.sector_count >>> 0, true);
+            dv.setUint32(at + 4, Math.floor(this.sector_count / 0x100000000), true);
+        }
+        data[128 + 2] = 9; // sectores de 512 bytes
+    }
+    else if(cns === 2) // lista de espacios de nombres con identificador mayor que nsid
+    {
+        if(nsid < 1) dv.setUint32(0, 1, true);
+    }
+    else if(cns === 3) // descriptores: un UUID
+    {
+        data[0] = 3; data[1] = 16;
+        text(4, 16, "v64-nvme-ns-0001");
+    }
+    else return done(INVALID_FIELD);
+    this.to_guest(cmd, data);
+    done(SUCCESS);
 };
 
 NVMeController.prototype.get_state = function()
 {
+    const queue = q => q && Object.values(q).map(Number);
     return [
-        this.cc,
-        this.csts,
-        this.intms,
-        this.aqa,
-        this.asq,
-        this.acq,
-        this.asq_head,
-        this.acq_tail,
-        this.acq_phase,
-        this.io_sq_base,
-        this.io_sq_size,
-        this.io_sq_head,
-        this.io_cq_base,
-        this.io_cq_size,
-        this.io_cq_tail,
-        this.io_cq_phase,
-        this.bar0_base,
+        2, this.cc, this.csts, this.intms, this.aqa, this.asq, this.acq,
+        this.sq.map(queue), this.cq.map(queue), this.msix_table, this.msix_pending, this.irq_raised, this.bar0_base,
+        [...this.pending], this.disk,
     ];
 };
 
 NVMeController.prototype.set_state = function(state)
 {
-    if(!state) return;
-    this.cc = state[0];
-    this.csts = state[1];
-    this.intms = state[2];
-    this.aqa = state[3];
-    this.asq = state[4];
-    this.acq = state[5];
-    this.asq_head = state[6];
-    this.acq_tail = state[7];
-    this.acq_phase = state[8];
-    this.io_sq_base = state[9];
-    this.io_sq_size = state[10];
-    this.io_sq_head = state[11];
-    this.io_cq_base = state[12];
-    this.io_cq_size = state[13];
-    this.io_cq_tail = state[14];
-    this.io_cq_phase = state[15];
-    if(state[16] && state[16] !== this.bar0_base)
-    {
-        this.remap_mmio(this.bar0_base, state[16]);
-    }
+    if(state[0] !== 2) return; // estados de la version anterior
+    let sq, cq, base, pending, disk;
+    [, this.cc, this.csts, this.intms, this.aqa, this.asq, this.acq, sq, cq, this.msix_table, this.msix_pending,
+     this.irq_raised, base, pending, disk] = state;
+    if(this.disk && disk) this.disk.set_state(disk);
+    this.generation++;
+    this.sq = sq.map(q => q && { addr: q[0], size: q[1], head: q[2], tail: q[3], cq: q[4] });
+    this.cq = cq.map(q => q && { addr: q[0], size: q[1], head: q[2], tail: q[3], phase: q[4], irq: !!q[5], vector: q[6] });
+    if(base !== this.bar0_base) this.remap_mmio(this.bar0_base, base);
+    this.pending = new Set();
+    for(const [id, bytes] of pending) this.sq[id] && this.execute(this.sq[id], id, bytes.slice());
+    this.schedule();
 };

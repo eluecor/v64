@@ -1269,7 +1269,9 @@ CPU.prototype.init = function(settings, device_bus)
         this.devices.fdc = new FloppyController(this, settings.fda, settings.fdb);
 
         const ide_config = [[undefined, undefined], [undefined, undefined]];
-        if(settings.hda)
+        // con AHCI o NVMe, el disco va solo en ese controlador (en dos a la vez, el sistema lo corromperia)
+        const hda_elsewhere = settings.ahci && !settings.ahci_disk || settings.nvme && !settings.nvme_disk;
+        if(settings.hda && !hda_elsewhere)
         {
             ide_config[0][0] = { buffer: settings.hda };
             ide_config[0][1] = { buffer: settings.hdb };
@@ -1323,7 +1325,7 @@ CPU.prototype.init = function(settings, device_bus)
         }
         if(settings.xhci)
         {
-            this.devices.xhci = new XHCIController(this);
+            this.devices.xhci = new XHCIController(this, device_bus);
         }
         if(settings.hda_audio)
         {

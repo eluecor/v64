@@ -27,6 +27,7 @@ const HELP = `Uso: ${globalThis.V64_ASSETS ? "v64" : "node tools/v64-node.mjs"} 
  Maquina
   --mem MB           memoria (1024)           --no-acpi          sin ACPI
   --cpus N           CPU virtuales, 1-8 (1); se turnan en un solo hilo, no aceleran nada
+  --usb              teclado y tableta USB 3 (xHCI) ademas de los PS/2
   --screen [PUERTO]  pantalla, teclado y raton en una pestana del navegador
   --capture FICHERO  guarda la pantalla cada 5 s (.png; .txt en modo texto)
   --keys FICHERO     teclea lo que se vaya anadiendo a ese fichero (una linea por orden, ver AGENTS.md)
@@ -36,6 +37,7 @@ const HELP = `Uso: ${globalThis.V64_ASSETS ? "v64" : "node tools/v64-node.mjs"} 
   --readonly         no escribir en el disco (los cambios se pierden al salir)
   --layer FICHERO    guarda los cambios en este fichero (se crea si no existe) y no toca --disk
   --flatten SALIDA   junta --disk y --layer en una imagen RAW nueva y termina
+  --disk-bus TIPO    ide (por defecto), ahci (SATA) o nvme; con nvme no se puede arrancar desde la BIOS
  Red y archivos
   --net TIPO         virtio (por defecto), ne2k o none
   --forward A:B      el puerto A de este equipo entra al puerto B del invitado (se puede repetir)
@@ -45,8 +47,8 @@ const HELP = `Uso: ${globalThis.V64_ASSETS ? "v64" : "node tools/v64-node.mjs"} 
  Otros
   --wasm FICHERO     nucleo (build/v86_64.wasm)`;
 
-const FLAGS = ["readonly", "no-acpi", "host-access", "share-ro", "help"];
-const VALUES = ["disk", "size", "cd", "kernel", "initrd", "cmdline", "mem", "cpus", "state", "wasm", "layer", "flatten", "net", "forward", "share", "capture", "keys"];
+const FLAGS = ["readonly", "no-acpi", "host-access", "share-ro", "usb", "help"];
+const VALUES = ["disk", "size", "cd", "kernel", "initrd", "cmdline", "mem", "cpus", "state", "wasm", "layer", "flatten", "net", "forward", "share", "capture", "keys", "disk-bus", "uefi"];
 const die = m => { console.error(m); process.exit(1); };
 const [major, minor] = (process.versions.bun || "9.9").split(".").map(Number);
 if(major < 1 || major === 1 && minor < 5)
@@ -74,6 +76,9 @@ for(let i = 2; i < process.argv.length; i++)
 if(args.help) { console.log(HELP); process.exit(0); }
 args.net ||= "virtio";
 if(!["virtio", "ne2k", "none"].includes(args.net)) die("--net admite virtio, ne2k o none");
+
+args["disk-bus"] ||= "ide";
+if(!["ide", "ahci", "nvme"].includes(args["disk-bus"])) die("--disk-bus admite ide, ahci o nvme");
 
 const parse_size = s => parseFloat(s) * ({ M: 1 << 20, G: 1 << 30 }[s.slice(-1).toUpperCase()] || 1);
 const read = f => { const b = fs.readFileSync(f); return b.buffer.slice(b.byteOffset, b.byteOffset + b.length); };
@@ -110,7 +115,7 @@ const options = {
     memory_size: (parseInt(args.mem, 10) || 1024) << 20,
     vga_memory_size: 16 << 20,
     acpi: !args["no-acpi"],
-    bios: { buffer: read(asset("bios/seabios.bin")) },
+    bios: { buffer: read(args.uefi || asset("bios/seabios.bin")) },
     vga_bios: { buffer: read(asset("bios/vgabios.bin")) },
     boot_order: args.cd && !cd_folder ? 0x213 : 0x201,
     smp_cpus: parseInt(args.cpus, 10) || 1,
@@ -118,7 +123,8 @@ const options = {
     net_device: { type: args.net },
     autostart: true,
 };
-if(disk) options.hda = disk;
+if(disk) { options.hda = disk; options.ahci = args["disk-bus"] === "ahci"; options.nvme = args["disk-bus"] === "nvme"; }
+options.xhci = !!args.usb;
 if(args.cd) options.cdrom = cd_folder ? folder_cd(args.cd) : new FileDisk(args.cd, false);
 if(args.share) options.filesystem = { handle9p: share9p(args.share, !!args["share-ro"]) };
 if(args.kernel) options.bzimage = { buffer: read(args.kernel) };
