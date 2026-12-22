@@ -1040,9 +1040,9 @@ CPU.prototype.init = function(settings, device_bus)
         this.set_jit_config(0, 1);
     }
 
-    if(settings.jit32 && this.wm.exports["jit32_set_enabled"])
+    if(settings.jit32 !== undefined && this.wm.exports["jit32_set_mode"])
     {
-        this.wm.exports["jit32_set_enabled"](true);
+        this.wm.exports["jit32_set_mode"](settings.jit32 === true ? 2 : settings.jit32 | 0);
     }
 
     settings.cpuid_level && this.set_cpuid_level(settings.cpuid_level);
@@ -2753,7 +2753,7 @@ CPU.prototype.save_x64_state = function()
     return [
         mem.slice(cpuPtr, cpuPtr + cpuSize),
         hpetSize ? mem.slice(hpetPtr, hpetPtr + hpetSize) : null,
-        extraPtr ? mem.slice(extraPtr, extraPtr + 32) : null,
+        extraPtr ? mem.slice(extraPtr, extraPtr + 40) : null,
         this.smp_regions().map(([ptr, size]) => mem.slice(ptr, ptr + size)),
     ];
 };
@@ -2780,8 +2780,12 @@ CPU.prototype.restore_x64_state = function(snapshot)
     const cpuPtr = exports.x64_state_ptr() >>> 0;
     const cpuSize = exports.x64_state_size() >>> 0;
     const mem = new Uint8Array(this.wasm_memory.buffer);
-    if(snapshot.cpu64 && snapshot.cpu64.length === cpuSize)
+    if(snapshot.cpu64)
     {
+        if(snapshot.cpu64.length !== cpuSize)
+        {
+            throw new Error("El estado se guardo con una version de v64 incompatible con esta: no se puede restaurar");
+        }
         mem.set(snapshot.cpu64, cpuPtr);
     }
     if(snapshot.hpet && exports.hpet_state_ptr && exports.hpet_state_size)

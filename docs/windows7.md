@@ -180,6 +180,9 @@ borra con ellos**. Exporta una copia antes.
 | El instalador no ve ningún disco | Comprueba que el disco persistente está seleccionado en la lista y que AHCI/NVMe están desactivados. |
 | La máquina se reinicia en bucle antes de llegar al instalador | Pulsa F8 al arrancar desde el disco y elige *Disable automatic restart on system failure* para ver el error. |
 
+También puedes dejar que un agente de programación lo depure en tu equipo: abre la carpeta del
+repositorio con él, dale la ruta de tu ISO y pídele que siga `AGENTS.md`.
+
 Para que se pueda corregir, envía:
 
 1. una captura de la pantalla de la máquina;

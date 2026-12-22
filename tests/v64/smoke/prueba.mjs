@@ -57,17 +57,20 @@ class Machine
 
 process.on("SIGTERM", () => { for(const m of Machine.all) m.p.kill("SIGKILL"); process.exit(1); });
 
+async function cpu(program, expected)
+{
+    const m = await new Machine().boot();
+    const got = await m.run(program, 600);
+    const parse = t => new Map(t.split("\n").map(l => l.trim().split(/\s+/)).filter(a => a.length > 1).map(a => [a[0], a.slice(1).join(" ")]));
+    const want = parse(fs.readFileSync(path.join(ROOT, "tests/v64/difftest", expected), "utf8")), have = parse(got);
+    const bad = [...want].filter(([k, v]) => have.get(k) !== v).map(([k]) => k);
+    ok(!bad.length, `${bad.length} distintos: ${bad.slice(0, 20).map(k => `${k} ${have.get(k)} (esperado ${want.get(k)})`).join("; ")}`);
+    await m.off();
+}
+
 const tests = {
-    async "CPU: 1218 casos frente a una CPU real"()
-    {
-        const m = await new Machine().boot();
-        const got = await m.run("/bin/difftest", 600);
-        const parse = t => new Map(t.split("\n").map(l => l.trim().split(/\s+/)).filter(a => a.length > 1).map(a => [a[0], a.slice(1).join(" ")]));
-        const want = parse(fs.readFileSync(path.join(ROOT, "tests/v64/difftest/esperado.txt"), "utf8")), have = parse(got);
-        const bad = [...want].filter(([k, v]) => have.get(k) !== v).map(([k]) => k);
-        ok(!bad.length, `${bad.length} distintos: ${bad.slice(0, 20).map(k => `${k} ${have.get(k)} (esperado ${want.get(k)})`).join("; ")}`);
-        await m.off();
-    },
+    async "CPU de 64 bits: 1218 casos frente a una CPU real"() { await cpu("/bin/difftest", "esperado.txt"); },
+    async "programas de 32 bits en un nucleo de 64: 245 casos"() { await cpu("/bin/difftest32", "esperado32.txt"); },
     async "varias vCPU y estado guardado a mitad de trabajo"()
     {
         const state = path.join(TMP, "estado.bin"), a = await new Machine("--cpus", "3", "--state", state).boot();

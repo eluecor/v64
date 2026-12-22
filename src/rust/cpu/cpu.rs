@@ -845,9 +845,21 @@ unsafe fn maybe_enter_64bit_cs(is_64: bool) {
             update_cs_size(true);
         }
         if !was_64 && is_64 {
-            crate::cpu::x86_64::sync_legacy_to_x64();
+            crate::cpu::x86_64::leave_compat_mode();
+        }
+        else if was_64 && !is_64 {
+            // salto lejano ejecutado por la via clasica: los registros ya estan alli
+            crate::cpu::x86_64::load_compat_segments();
         }
     }
+}
+
+#[inline(always)]
+unsafe fn in_64bit_mode() -> bool {
+    #[cfg(feature = "x86_64")]
+    return is_64bit_mode();
+    #[cfg(not(feature = "x86_64"))]
+    return false;
 }
 
 #[cfg(feature = "x86_64")]
@@ -2201,7 +2213,7 @@ pub unsafe fn translate_address_write(address: i32) -> OrPageFault<PhysAddr> {
 }
 pub unsafe fn translate_address_write_jit(address: i32, wasm_table_index: u16) -> OrPageFault<PhysAddr> {
     #[cfg(feature = "x86_64")]
-    if is_long_mode_active() {
+    if is_64bit_mode() {
         let p = translate_address(address, true, *cpl == 3, true, true, false)?;
         jit::jit_dirty_page(Page::page_of(p));
         return Ok(p);
@@ -2280,7 +2292,7 @@ pub unsafe fn translate_address(
     is_instruction_fetch: bool,
 ) -> OrPageFault<PhysAddr> {
     #[cfg(feature = "x86_64")]
-    if is_long_mode_active() {
+    if is_64bit_mode() {
         let mut va = address as u32 as u64;
         if !is_instruction_fetch {
             if let Some(full) = crate::cpu::x86_64::FALLBACK_MEM_ADDR {
@@ -2323,7 +2335,7 @@ pub unsafe fn translate_address_write_and_can_skip_dirty(
     address: i32,
 ) -> OrPageFault<(PhysAddr, bool)> {
     #[cfg(feature = "x86_64")]
-    if is_long_mode_active() {
+    if is_64bit_mode() {
         let p = translate_address(address, true, *cpl == 3, false, true, false)?;
         return Ok((p, false));
     }
@@ -2377,7 +2389,10 @@ pub unsafe fn do_page_walk(
         profiler::stat_increment(stat::TLB_MISS);
 
         let pae = cr4 & CR4_PAE != 0;
-        let pae_reserved_mask = 0x7FFF_FFFF_0000_0000 | if nxe { 0 } else { PAGE_TABLE_NX_MASK };
+        // Con LMA=1 los bits 52 a 62 estan libres para el sistema operativo (y las claves de
+        // proteccion); en PAE de 32 bits son reservados
+        let pae_reserved_mask = if is_long_mode_active() { 0x000F_FFFF_0000_0000 } else { 0x7FFF_FFFF_0000_0000 }
+            | if nxe { 0 } else { PAGE_TABLE_NX_MASK };
 
         let (page_dir_addr, page_dir_entry) = if pae {
             let pdpt_entry = if is_long_mode_active() {
@@ -2656,6 +2671,17 @@ pub unsafe fn full_clear_tlb() {
             dbg_assert!(entry == 0);
         }
     };
+}
+
+/// Vacia solo la TLB clasica, sin tocar la de 64 bits
+pub unsafe fn clear_legacy_tlb() {
+    *last_virt_eip = -1;
+    for i in 0..valid_tlb_entries_count {
+        let page = valid_tlb_entries[i as usize];
+        clear_tlb_code(page);
+        tlb_data[page as usize] = 0;
+    }
+    valid_tlb_entries_count = 0;
 }
 
 #[no_mangle]
@@ -2983,10 +3009,8 @@ pub unsafe fn lookup_segment_selector(
     // En Long Mode la GDT puede estar por encima de 4 GB (Linux la tiene en
     // 0xffffffff8...): usar la base de 64 bits y la MMU de 64 bits.
     #[cfg(feature = "x86_64")]
-    if is_long_mode_active() && selector.is_gdt() {
-        let va = crate::cpu::x86_64::CPU64
-            .gdtr_base
-            .wrapping_add(selector.descriptor_offset() as u64);
+    if is_long_mode_active() {
+        let va = crate::cpu::x86_64::descriptor_address64(selector.raw);
         let pa = crate::paging::mmu64::translate_address64(va, false, false, false, true, false)?;
         let descriptor = SegmentDescriptor::of_u64(memory::read64s(pa) as u64);
         return Ok(Ok((descriptor, va as i32)));
@@ -3003,10 +3027,8 @@ pub unsafe fn lookup_segment_selector(
 /// En Long Mode la GDT se traduce con su base de 64 bits y la MMU de 64 bits.
 unsafe fn descriptor_access_byte_phys(selector: SegmentSelector, descriptor_address: i32) -> u32 {
     #[cfg(feature = "x86_64")]
-    if is_long_mode_active() && selector.is_gdt() {
-        let va = crate::cpu::x86_64::CPU64
-            .gdtr_base
-            .wrapping_add(selector.descriptor_offset() as u64 + 5);
+    if is_long_mode_active() {
+        let va = crate::cpu::x86_64::descriptor_address64(selector.raw) + 5;
         return crate::paging::mmu64::translate_address64(va, true, false, false, true, false)
             .unwrap();
     }
@@ -3146,7 +3168,7 @@ pub unsafe fn switch_seg(reg: i32, selector_raw: i32) -> bool {
             update_cs_size(true);
         }
         if !was_64 && now_64 {
-            crate::cpu::x86_64::sync_legacy_to_x64();
+            crate::cpu::x86_64::leave_compat_mode();
         }
     }
 
@@ -3255,6 +3277,16 @@ pub unsafe fn load_ldt(selector: i32) -> OrPageFault<()> {
     );
     *segment_limits.offset(LDTR as isize) = descriptor.effective_limit();
     *segment_offsets.offset(LDTR as isize) = descriptor.base();
+    // En Long Mode el descriptor ocupa 16 bytes: los 32 bits altos de la base estan en el segundo
+    #[cfg(feature = "x86_64")]
+    {
+        crate::cpu::x86_64::CPU64.ldtr_base = descriptor.base() as u32 as u64;
+        if is_long_mode_active() {
+            let va = crate::cpu::x86_64::descriptor_address64(selector.raw) + 8;
+            let pa = crate::paging::mmu64::translate_address64(va, false, false, false, true, false)?;
+            crate::cpu::x86_64::CPU64.ldtr_base |= (memory::read32s(pa) as u32 as u64) << 32;
+        }
+    }
     *sreg.offset(LDTR as isize) = selector.raw;
 
     Ok(())
@@ -3349,9 +3381,12 @@ pub unsafe fn set_cr3(cr3: i32) {
 
 /// Devuelve la entrada PDPT para una direccion de 32 bits en modo compatibilidad,
 /// recorriendo PML5[0] (si LA57) y PML4[0]. `None` si alguna entrada no esta presente.
+#[cfg(not(feature = "x86_64"))]
+unsafe fn long_mode_compat_pdpte(_addr: i32) -> Option<u64> { None }
+#[cfg(feature = "x86_64")]
 pub unsafe fn long_mode_compat_pdpte(addr: i32) -> Option<u64> {
     const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
-    let mut table = (*cr.offset(3) as u32 as u64) & ADDR_MASK;
+    let mut table = crate::paging::mmu64::TLB64_CR3 & ADDR_MASK;
     if *cr.offset(4) & CR4_LA57 != 0 {
         let pml5e = memory::read64s(table as u32) as u64;
         if pml5e as i32 & PAGE_TABLE_PRESENT_MASK == 0 {
@@ -3673,7 +3708,13 @@ pub unsafe fn cycle_internal() {
     let initial_eip = *instruction_pointer;
     let initial_state_flags = *state_flags;
 
-    let jit32_off = !crate::jit::JIT32_ENABLED || crate::jit::JIT64_DISABLE_MASK & (1 << 29) != 0;
+    let jit32_off = match crate::jit::JIT32_MODE {
+        0 => true,
+        1 => *cr & CR0_PG == 0,
+        _ => false,
+    };
+    #[cfg(feature = "x86_64")]
+    let jit32_off = jit32_off || crate::jit::JIT64_DISABLE_MASK & (1 << 29) != 0;
     match if jit32_off { None } else { tlb_code[(initial_eip as u32 >> 12) as usize] } {
         None => {},
         Some(c) => {
@@ -3873,6 +3914,8 @@ unsafe fn jit_run_interpreted(mut phys_addr: u32) {
                 // Limit the number of iterations, as jumps within the same page are not counted as
                 // block boundaries for the interpreter, but only on the next backwards jump
             || i >= smp_limit
+            // la instruccion ha saltado a un nucleo de 64 bits (interrupcion, fallo de pagina...)
+            || in_64bit_mode()
             || (i >= INTERPRETER_ITERATION_LIMIT
                 && (start_eip as u32) >= (*instruction_pointer as u32))
         {
@@ -3991,6 +4034,7 @@ unsafe fn ripsamp_record(rip: u64) {
 }
 #[no_mangle]
 #[allow(static_mut_refs)]
+#[cfg(feature = "x86_64")]
 pub unsafe fn ripsamp_text() -> u32 {
     use std::fmt::Write;
     let mut out = String::new();
@@ -4386,6 +4430,10 @@ pub unsafe fn do_many_cycles_native() {
         && !*in_hlt
     {
         cycle_internal();
+        #[cfg(feature = "x86_64")]
+        if is_64bit_mode() {
+            return; // seguir en el bucle de 64 bits, con su JIT
+        }
         #[cfg(feature = "x86_64")]
         if crate::cpu::smp::has_online_aps() {
             crate::cpu::smp::SLICE_LEFT -= 1;

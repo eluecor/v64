@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -22,7 +22,7 @@ jobs:
           node-version: '24'
 
       - name: Install clang & build tools
-        run: sudo apt-get update && sudo apt-get install -y clang zstd cpio
+        run: sudo apt-get update && sudo apt-get install -y clang zstd cpio gcc-multilib
 
       - name: Check JS syntax
         run: |
@@ -38,6 +38,9 @@ jobs:
 
       - name: Build WASM (x86_64) via Makefile (links softfloat + zstd)
         run: make build/v86_64.wasm
+
+      - name: Build WASM (x86 only)
+        run: make build/v86.wasm
 
       - name: End-to-end tests (Linux on Node.js)
         timeout-minutes: 20

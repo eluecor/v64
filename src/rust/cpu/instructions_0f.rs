@@ -1249,8 +1249,20 @@ pub unsafe fn instr_0F30() {
             }
         },
         IA32_SYSENTER_CS => *sysenter_cs = low & 0xFFFF,
-        IA32_SYSENTER_EIP => *sysenter_eip = low,
-        IA32_SYSENTER_ESP => *sysenter_esp = low,
+        IA32_SYSENTER_EIP => {
+            *sysenter_eip = low;
+            #[cfg(feature = "x86_64")]
+            {
+                crate::cpu::x86_64::SYSENTER_HI[0] = high as u32;
+            }
+        },
+        IA32_SYSENTER_ESP => {
+            *sysenter_esp = low;
+            #[cfg(feature = "x86_64")]
+            {
+                crate::cpu::x86_64::SYSENTER_HI[1] = high as u32;
+            }
+        },
         IA32_FEAT_CTL => {}, // linux 5.x
         MSR_TEST_CTRL => {}, // linux 5.x
         IA32_APIC_BASE => {
@@ -1471,8 +1483,20 @@ pub unsafe fn instr_0F32() {
             high = (val >> 32) as i32;
         },
         IA32_SYSENTER_CS => low = *sysenter_cs,
-        IA32_SYSENTER_EIP => low = *sysenter_eip,
-        IA32_SYSENTER_ESP => low = *sysenter_esp,
+        IA32_SYSENTER_EIP => {
+            low = *sysenter_eip;
+            #[cfg(feature = "x86_64")]
+            {
+                high = crate::cpu::x86_64::SYSENTER_HI[0] as i32;
+            }
+        },
+        IA32_SYSENTER_ESP => {
+            low = *sysenter_esp;
+            #[cfg(feature = "x86_64")]
+            {
+                high = crate::cpu::x86_64::SYSENTER_HI[1] as i32;
+            }
+        },
         IA32_TIME_STAMP_COUNTER => {
             let tsc = read_tsc();
             low = tsc as i32;
@@ -1669,6 +1693,11 @@ pub unsafe fn instr_0F33() {
 #[no_mangle]
 pub unsafe fn instr_0F34() {
     // sysenter
+    #[cfg(feature = "x86_64")]
+    if is_long_mode_active() {
+        crate::cpu::x86_64::sysenter_long_mode();
+        return;
+    }
     let seg = *sysenter_cs & 0xFFFC;
     if !*protected_mode || seg == 0 {
         trigger_gp(0);
@@ -3715,7 +3744,8 @@ pub unsafe fn instr_0FA2() {
                 #[cfg(feature = "x86_64")]
                 {
                     ecx |= (1 << 2)   // UMIP
-                        | (1 << 3)    // PKU
+                        // PKU no se anuncia: XSAVE no guarda PKRU (componente 9 de la hoja 0xD) y Linux 7
+                        // aborta al entregar una senal si una cosa no cuadra con la otra.
                         // CET_SS no se anuncia: el kernel activaria shadow stacks.
                         | (1 << 8)    // GFNI
                         // LA57 no se anuncia: con paginacion de 5 niveles el espacio de usuario de
@@ -3901,6 +3931,31 @@ pub unsafe fn instr_0FA2() {
     }
     else if level != 0 && level != 2 && level != 0x80000000 {
         dbg_log!("cpuid: eax={:08x}", read_reg32(EAX));
+    }
+
+    // Fuera del modo de 64 bits ejecuta el interprete clasico, que no conoce VEX, SSSE3, SSE4, AES...
+    // Anunciarlos haria que los programas de 32 bits eligieran rutinas que acaban en #UD.
+    #[cfg(feature = "x86_64")]
+    if !is_64bit_mode() {
+        match level {
+            // SSE3, POPCNT, RDRAND, hipervisor y temporizador TSC-deadline del APIC
+            1 => ecx &= 1 << 0 | 1 << 23 | 1 << 30 | 1 << 31 | 1 << 24,
+            7 => {
+                ebx &= 1 << 9; // ERMS
+                ecx = 0;
+            },
+            0xD => {
+                eax = 0;
+                ebx = 0;
+                ecx = 0;
+                edx = 0;
+            },
+            0x80000001 => {
+                ecx = 0; // LAHF en 64 bits, LZCNT, PREFETCHW
+                edx &= !(1 << 11 | 1 << 27); // SYSCALL, RDTSCP
+            },
+            _ => {},
+        }
     }
 
     write_reg32(EAX, eax);

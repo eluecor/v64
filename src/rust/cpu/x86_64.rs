@@ -483,7 +483,8 @@ pub unsafe fn sysret64(is_64bit_return: bool) {
     set_cs_l(is_64bit_return);
     sync_x64_if_to_legacy();
     if !is_64bit_return {
-        sync_x64_to_legacy();
+        CPU64.rip &= 0xFFFF_FFFF;
+        enter_compat_mode();
     }
 }
 
@@ -8553,14 +8554,18 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                 let addr = resolve_modrm64_with_op(modrm, rex, addr_size_67, seg_override)?;
                 read_u16_vaddr_with_user(addr, *cpl == 3)?
             };
-            *sreg.add(seg) = sel;
             if seg == crate::regs::FS as usize || seg == crate::regs::GS as usize {
-                let idx = (sel & !7) as u64;
-                let base = if idx == 0 {
+                let base = if sel & !3 == 0 {
                     0u64
                 }
                 else {
-                    let low = read_u64_vaddr(CPU64.gdtr_base.wrapping_add(idx))?;
+                    use crate::cpu::global_pointers::{gdtr_size, segment_limits};
+                    let limit = if sel & 4 != 0 { *segment_limits.add(crate::cpu::cpu::LDTR as usize) } else { *gdtr_size as u32 };
+                    if (sel | 7) as u32 > limit {
+                        trigger_gp((sel & !3) as i32);
+                        return Ok(true);
+                    }
+                    let low = read_u64_vaddr(descriptor_address64(sel))?;
                     ((low >> 16) & 0xFFFF)
                         | (((low >> 32) & 0xFF) << 16)
                         | (((low >> 56) & 0xFF) << 24)
@@ -8573,6 +8578,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                     evt64("MOV GS", sel as u64);
                 }
             }
+            *sreg.add(seg) = sel;
             Ok(true)
         },
         0x98 => {
@@ -8774,7 +8780,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                             limit = limit << 12 | 0xFFF;
                         }
                         *sreg.offset(crate::cpu::cpu::LDTR as isize) = sel;
-                        // La base del LDT se guarda truncada en el estado clasico (uso poco frecuente).
+                        CPU64.ldtr_base = base;
                         *segment_offsets.offset(crate::cpu::cpu::LDTR as isize) = base as i32;
                         *segment_limits.offset(crate::cpu::cpu::LDTR as isize) = limit;
                         Ok(true)
@@ -8827,13 +8833,7 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                         return Ok(true);
                     }
                     if op2 == 0x34 {
-                        CPU64.rflags &= !(crate::cpu::cpu::FLAG_INTERRUPT as u64);
-                        sync_x64_if_to_legacy();
-                        *crate::cpu::global_pointers::cpl = 0;
-                        *sreg.offset(crate::cpu::cpu::CS as isize) = cs_base;
-                        *sreg.offset(crate::cpu::cpu::SS as isize) = cs_base.wrapping_add(8);
-                        CPU64.rip = (*crate::cpu::global_pointers::sysenter_eip as u32) as u64;
-                        CPU64.write_reg64(RSP, (*crate::cpu::global_pointers::sysenter_esp as u32) as u64);
+                        sysenter_long_mode();
                     }
                     else {
                         *crate::cpu::global_pointers::cpl = 3;
@@ -8843,6 +8843,9 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
                         *sreg.offset(crate::cpu::cpu::SS as isize) = ss_sel;
                         CPU64.rip = if rex.w { CPU64.read_reg64(RDX) } else { CPU64.read_reg32(RDX) as u64 };
                         CPU64.write_reg64(RSP, if rex.w { CPU64.read_reg64(RCX) } else { CPU64.read_reg32(RCX) as u64 });
+                        if !rex.w {
+                            enter_compat_mode();
+                        }
                     }
                     Ok(true)
                 },
@@ -13802,6 +13805,11 @@ pub unsafe fn call_interrupt_vector64(
         return Ok(());
     }
 
+    // Desde un programa de 32 bits: el estado bueno es el clasico
+    let from_compat = !CPU64.cs_l;
+    if from_compat {
+        leave_compat_mode();
+    }
     let old_rsp = CPU64.read_reg64(RSP);
     let old_ss = *sreg.offset(SS as isize) as u64;
     let old_cs = *sreg.offset(CS as isize) as u64;
@@ -13809,6 +13817,8 @@ pub unsafe fn call_interrupt_vector64(
     CPU64.rflags = old_rflags;
     let is_fault = !is_software_int
         && matches!(interrupt_nr, 0 | 5 | 6 | 7 | 10 | 11 | 12 | 13 | 14 | 16 | 17 | 19);
+    // En compatibilidad, instruction_pointer ya apunta a la instruccion que fallo (lo dejan asi
+    // tanto trigger_* como el codigo compilado) y leave_compat_mode ha puesto in_instruction a false
     let old_rip = if CPU64.in_instruction && is_fault {
         CPU64.fault_rip
     }
@@ -13871,8 +13881,8 @@ pub unsafe fn call_interrupt_vector64(
 pub unsafe extern "C" fn x64_state_ptr() -> *mut Cpu64State { core::ptr::addr_of_mut!(CPU64) }
 
 /// Estado de 64 bits que vive fuera de CPU64 (para guardar/restaurar el estado de la maquina):
-/// [CR3, CR2, TSC_DEADLINE del APIC, x2APIC activo]
-pub static mut X64_EXTRA: [u64; 4] = [0; 4];
+/// [CR3, CR2, TSC_DEADLINE del APIC, x2APIC activo, mitades altas de SYSENTER_EIP y ESP]
+pub static mut X64_EXTRA: [u64; 5] = [0; 5];
 
 #[no_mangle]
 pub unsafe extern "C" fn x64_extra_capture() -> u32 {
@@ -13881,6 +13891,7 @@ pub unsafe extern "C" fn x64_extra_capture() -> u32 {
         crate::paging::mmu64::TLB64_CR2,
         crate::cpu::apic::TSC_DEADLINE,
         crate::cpu::apic::X2APIC_ENABLED as u64,
+        SYSENTER_HI[0] as u64 | (SYSENTER_HI[1] as u64) << 32,
     ];
     core::ptr::addr_of_mut!(X64_EXTRA) as u32
 }
@@ -13896,6 +13907,7 @@ pub unsafe extern "C" fn x64_after_restore(have_extra: i32) {
         crate::paging::mmu64::TLB64_CR2 = X64_EXTRA[1];
         crate::cpu::apic::TSC_DEADLINE = X64_EXTRA[2];
         crate::cpu::apic::X2APIC_ENABLED = X64_EXTRA[3] != 0;
+        SYSENTER_HI = [X64_EXTRA[4] as u32, (X64_EXTRA[4] >> 32) as u32];
         crate::paging::mmu64::tlb64_set_cr3(X64_EXTRA[0], pcide);
     }
     else {
@@ -13932,6 +13944,130 @@ pub unsafe fn sync_legacy_to_x64() {
     crate::paging::mmu64::TLB64_CR3 = (*cr.offset(3) as u32) as u64;
 }
 
+/// Direccion de 64 bits del descriptor de `selector` en la GDT o la LDT
+pub unsafe fn descriptor_address64(selector: u16) -> u64 {
+    let table = if selector & 4 != 0 { CPU64.ldtr_base } else { CPU64.gdtr_base };
+    table.wrapping_add((selector & !7) as u64)
+}
+
+// --- Modo compatibilidad (LMA=1, CS.L=0): programas de 32 bits en un sistema de 64 ------------
+//
+// En modo compatibilidad manda el estado clasico (reg32, instruction_pointer, flags, segmentos) y
+// en modo de 64 bits, CPU64. Todo paso de uno a otro tiene que pasar por estas dos funciones.
+
+/// JIT64_DISPATCH_EPOCH la ultima vez que la TLB clasica estaba al dia con la de 64 bits
+static mut LEGACY_TLB_EPOCH: u32 = 0;
+
+/// De 64 bits a compatibilidad. CS, SS, DS, ES, FS y GS ya tienen su selector; `CPU64` tiene los
+/// registros y RIP (desplazamiento dentro de CS).
+pub unsafe fn enter_compat_mode() {
+    sync_x64_to_legacy();
+    load_compat_segments();
+    *crate::cpu::global_pointers::instruction_pointer =
+        (CPU64.rip as i32).wrapping_add(*crate::cpu::global_pointers::segment_offsets.add(CS as usize));
+}
+
+/// Descriptores de los segmentos y TLB clasica (los registros ya estan en el estado clasico). En
+/// modo de 64 bits los MOV a segmentos solo guardan el selector.
+pub unsafe fn load_compat_segments() {
+    use crate::cpu::cpu::{lookup_segment_selector, SegmentSelector};
+    use crate::cpu::global_pointers::{
+        segment_access_bytes, segment_is_null, segment_limits, segment_offsets, stack_size_32,
+    };
+    use crate::regs::{DS, ES, FS, GS};
+    CPU64.cs_l = false;
+    if LEGACY_TLB_EPOCH != crate::jit::JIT64_DISPATCH_EPOCH {
+        crate::cpu::cpu::clear_legacy_tlb();
+    }
+    for seg in [CS, SS, DS, ES, FS, GS] {
+        let i = seg as usize;
+        let selector = *sreg.add(i);
+        let null = selector & !3 == 0;
+        *segment_is_null.add(i) = null;
+        if null {
+            *segment_offsets.add(i) = 0;
+            continue;
+        }
+        let is_code = seg == CS;
+        let (mut base, limit, access, is_32) =
+            match lookup_segment_selector(SegmentSelector::of_u16(selector)) {
+                Ok(Ok((d, _))) => (d.base(), d.effective_limit(), d.access_byte(), d.is_32()),
+                // SYSRET y SYSEXIT fijan segmentos planos sin leer la GDT
+                _ => (0, u32::MAX, if is_code { 0xFB } else { 0xF3 }, true),
+            };
+        // la base puede venir de un MSR o de WRFSBASE
+        if seg == FS {
+            base = CPU64.fs_base as i32;
+        }
+        else if seg == GS {
+            base = CPU64.gs_base as i32;
+        }
+        *segment_offsets.add(i) = base;
+        *segment_limits.add(i) = limit;
+        *segment_access_bytes.add(i) = access;
+        if is_code {
+            crate::cpu::cpu::update_cs_size(is_32);
+        }
+        else if seg == SS {
+            *stack_size_32 = is_32;
+        }
+    }
+    crate::cpu::cpu::cpl_changed();
+    crate::cpu::cpu::update_state_flags();
+}
+
+/// De compatibilidad a 64 bits: copia registros, RIP y flags a `CPU64`. No cambia CS.L (lo hace
+/// quien llama), asi que se puede repetir si la entrega de una excepcion falla a mitad.
+pub unsafe fn leave_compat_mode() {
+    use crate::cpu::global_pointers::{
+        instruction_pointer, reg32, reg_xmm, segment_is_null, segment_offsets,
+    };
+    use crate::regs::{FS, GS};
+    for i in 0..8 {
+        CPU64.reg64[i] = *reg32.add(i) as u32 as u64;
+        CPU64.reg_xmm[i] = *reg_xmm.add(i);
+    }
+    CPU64.rip = (*instruction_pointer)
+        .wrapping_sub(*segment_offsets.add(CS as usize)) as u32 as u64;
+    CPU64.rflags = crate::cpu::cpu::get_eflags() as u32 as u64 | 2;
+    CPU64.lazy_flags.set_materialized(CPU64.rflags);
+    let base = |s: u32| {
+        if *segment_is_null.add(s as usize) { 0 } else { *segment_offsets.add(s as usize) as u32 as u64 }
+    };
+    CPU64.fs_base = base(FS);
+    CPU64.gs_base = base(GS);
+    CPU64.in_instruction = false;
+    invalidate_rip_cache_keep_dc();
+    LEGACY_TLB_EPOCH = crate::jit::JIT64_DISPATCH_EPOCH;
+}
+
+/// Mitad alta de IA32_SYSENTER_EIP y ESP (la baja, en sysenter_eip y sysenter_esp)
+pub static mut SYSENTER_HI: [u32; 2] = [0; 2];
+
+/// SYSENTER con LMA=1, desde 64 bits o desde compatibilidad: siempre a 64 bits
+pub unsafe fn sysenter_long_mode() {
+    use crate::cpu::global_pointers::{sysenter_cs, sysenter_eip, sysenter_esp};
+    let cs = (*sysenter_cs & 0xFFFC) as u16;
+    if cs == 0 {
+        trigger_gp(0);
+        return;
+    }
+    if !CPU64.cs_l {
+        leave_compat_mode();
+    }
+    evt64("SYSENTER", CPU64.read_reg64(RAX));
+    CPU64.rflags = CPU64.lazy_flags.materialize_into_rflags(CPU64.rflags) & !(FLAG_INTERRUPT as u64);
+    CPU64.lazy_flags.set_materialized(CPU64.rflags);
+    *sreg.offset(CS as isize) = cs;
+    *sreg.offset(SS as isize) = cs + 8;
+    *cpl = 0;
+    crate::cpu::cpu::cpl_changed();
+    CPU64.rip = (SYSENTER_HI[0] as u64) << 32 | *sysenter_eip as u32 as u64;
+    CPU64.write_reg64(RSP, (SYSENTER_HI[1] as u64) << 32 | *sysenter_esp as u32 as u64);
+    set_cs_l(true);
+    sync_x64_if_to_legacy();
+}
+
 /// Fija el bit L de CS. En un CS de 64 bits el descriptor tiene D=0, pero el tamano de
 /// operando por defecto es 32 bits (Intel SDM vol. 1, 3.6.1), asi que `is_32` debe valer
 /// true; los CS de compatibilidad que cargan SYSCALL/SYSRET/IRETQ tambien son de 32 bits.
@@ -13955,7 +14091,7 @@ unsafe fn read_stack_sized(addr: u64, size: u64) -> OrPageFault<u64> {
 /// Admite retorno al mismo nivel o a uno menos privilegiado, y a CS de 64 bits o de
 /// compatibilidad.
 pub unsafe fn far_return64(size: u64, imm: u64) -> OrPageFault<()> {
-    use crate::cpu::cpu::{cpl_changed, lookup_segment_selector, update_cs_size, SegmentSelector};
+    use crate::cpu::cpu::{cpl_changed, lookup_segment_selector, SegmentSelector};
     use crate::cpu::global_pointers::{
         segment_access_bytes, segment_is_null, segment_limits, segment_offsets,
     };
@@ -14006,11 +14142,8 @@ pub unsafe fn far_return64(size: u64, imm: u64) -> OrPageFault<()> {
         CPU64.rip = new_rip;
     }
     else {
-        update_cs_size(desc.is_32());
         CPU64.rip = new_rip & 0xFFFF_FFFF;
-        sync_x64_to_legacy();
-        *crate::cpu::global_pointers::instruction_pointer =
-            (CPU64.rip as i32).wrapping_add(desc.base());
+        enter_compat_mode();
     }
     crate::cpu::cpu::update_state_flags();
     Ok(())
@@ -14058,7 +14191,7 @@ pub unsafe fn iretq64() -> OrPageFault<()> {
         sync_x64_if_to_legacy();
     }
     else {
-        sync_x64_to_legacy();
+        enter_compat_mode();
     }
     Ok(())
 }

@@ -26,6 +26,8 @@ const HELP = `Uso: node tools/v64-node.mjs [opciones]
   --mem MB           memoria (1024)           --no-acpi          sin ACPI
   --cpus N           CPU virtuales, 1-8 (1); se turnan en un solo hilo, no aceleran nada
   --screen [PUERTO]  pantalla, teclado y raton en una pestana del navegador
+  --capture FICHERO  guarda la pantalla cada 5 s (.png; .txt en modo texto)
+  --keys FICHERO     teclea lo que se vaya anadiendo a ese fichero (una linea por orden, ver AGENTS.md)
  Disco
   --disk FICHERO     disco IDE (imagen RAW, lectura y escritura)
   --size N[M|G]      crea el disco con ese tamano si no existe
@@ -42,7 +44,7 @@ const HELP = `Uso: node tools/v64-node.mjs [opciones]
   --wasm FICHERO     nucleo (build/v86_64.wasm)`;
 
 const FLAGS = ["readonly", "no-acpi", "host-access", "share-ro", "help"];
-const VALUES = ["disk", "size", "cd", "kernel", "initrd", "cmdline", "mem", "cpus", "state", "wasm", "layer", "flatten", "net", "forward", "share"];
+const VALUES = ["disk", "size", "cd", "kernel", "initrd", "cmdline", "mem", "cpus", "state", "wasm", "layer", "flatten", "net", "forward", "share", "capture", "keys"];
 const die = m => { console.error(m); process.exit(1); };
 const [major, minor] = (process.versions.bun || "9.9").split(".").map(Number);
 if(major < 1 || major === 1 && minor < 5)
@@ -126,10 +128,12 @@ if(process.env.V64_OPTS) Object.assign(options, JSON.parse(process.env.V64_OPTS)
 const log = console.log;
 console.log = console.debug = (...a) => { if(process.env.V64_LOG) console.error(...a); };
 let screen, serve_screen;
-if(args.screen !== undefined)
+let capture;
+if(args.screen !== undefined || args.capture)
 {
     const m = await import("./host/pantalla.mjs");
-    serve_screen = m.serve_screen;
+    if(args.screen !== undefined) serve_screen = m.serve_screen;
+    capture = m.capture;
     screen = new m.RemoteScreen();
     options.screen = { adapter: screen };
 }
@@ -139,7 +143,33 @@ if(args.net !== "none")
     const nat = new Nat(f => emulator.bus.send("net0-receive", f), { host: !!args["host-access"], ports: args.forward });
     emulator.add_listener("net0-send", f => nat.receive(f));
 }
-if(screen) emulator.add_listener("emulator-ready", () => {
+if(args.capture) setInterval(() => {
+    try { if(emulator.is_running()) capture(emulator, screen, args.capture); }
+    catch(e) { console.error("captura: " + e.message); }
+}, 5000).unref();
+if(args.keys)
+{
+    // "texto ..." escribe, "teclas 0x1D 0x38 ..." envia codigos de teclado, "raton dx dy" y "clic"
+    fs.writeFileSync(args.keys, "");
+    let done = 0, busy = false;
+    setInterval(async () => {
+        if(busy) return; // aun tecleando lo anterior
+        busy = true;
+        const lines = fs.readFileSync(args.keys, "utf8").split("\n");
+        while(done < lines.length - 1)
+        {
+            const line = lines[done++].replace(/\r$/, ""), [cmd, ...rest] = line.split(" ");
+            if(cmd === "texto") await emulator.keyboard_send_text(line.slice(6), 30);
+            else if(cmd === "intro") await emulator.keyboard_send_scancodes([0x1C, 0x9C]);
+            else if(cmd === "teclas") await emulator.keyboard_send_scancodes(rest.map(Number), 30);
+            else if(cmd === "raton") emulator.bus.send("mouse-delta", rest.map(Number));
+            else if(cmd === "clic") { emulator.bus.send("mouse-click", [true, false, false]); setTimeout(() => emulator.bus.send("mouse-click", [false, false, false]), 100); }
+            else if(cmd) console.error(`--keys: orden desconocida: ${line}`);
+        }
+        busy = false;
+    }, 500).unref();
+}
+if(serve_screen) emulator.add_listener("emulator-ready", () => {
     serve_screen(emulator, screen, args.screen, ROOT).then(
         u => process.stderr.write(`\r\n[v64] Pantalla: ${u}\r\n`),
         e => process.stderr.write(`\r\n[v64] No se pudo abrir la pantalla: ${e.message}\r\n`));

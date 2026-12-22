@@ -183,6 +183,7 @@ pub static mut JIT64_DISPATCH_EPOCH: u32 = 1;
 pub const JIT64_DC_SIZE: usize = 1 << 15;
 /// Sube cada vez que se registra un bloque JIT64 nuevo (invalida las entradas negativas)
 pub static mut JIT64_COMPILE_GEN: u32 = 1;
+#[cfg(feature = "x86_64")]
 pub static mut JIT64_DC: [Jit64Dc; JIT64_DC_SIZE] =
     [Jit64Dc { rip: u64::MAX, phys: 0, serial: 0, idx: 0, user: 0, epoch: 0, _pad: 0 }; JIT64_DC_SIZE];
 pub static mut JIT64_DC_EPOCH: u32 = 1;
@@ -211,6 +212,7 @@ extern "C" fn jit64_chain_stop(_: i32) {}
 
 #[cold]
 #[inline(never)]
+#[cfg(feature = "x86_64")]
 unsafe fn jit64_stats_block(idx: u32) {
     // transiciones entre bloques: [mismo salto, misma pagina], por motivo de salida del anterior
     static mut PREV: (u8, u64) = (0, 0);
@@ -233,6 +235,7 @@ unsafe fn jit64_stats_block(idx: u32) {
 pub static mut JIT64_MISS: [u64; 6] = [0; 6];
 #[cold]
 #[inline(never)]
+#[cfg(feature = "x86_64")]
 unsafe fn jit64_stats_miss(rip: u64, is_user: bool) {
     let e = JIT64_DC[((rip ^ (rip >> 13)) as usize) & (JIT64_DC_SIZE - 1)];
     let k = if e.rip != rip || e.user != is_user as u32 { 0 }
@@ -248,6 +251,7 @@ unsafe fn jit64_stats_miss(rip: u64, is_user: bool) {
 
 /// Busca en la cache de despacho. Ok(Some) bloque, Ok(None) entrada negativa valida, Err fallo.
 #[inline(always)]
+#[cfg(feature = "x86_64")]
 unsafe fn jit64_dc_lookup(rip: u64, is_user: bool) -> Result<Option<u32>, ()> {
     let h = ((rip ^ (rip >> 13)) as usize) & (JIT64_DC_SIZE - 1);
     let e = &*(&raw const JIT64_DC[h]);
@@ -283,6 +287,7 @@ unsafe fn jit64_dc_lookup(rip: u64, is_user: bool) -> Result<Option<u32>, ()> {
 /// la funcion vacia para volver al bucle principal (interrupcion pendiente, bloque sin compilar,
 /// traduccion fuera de la TLB o presupuesto agotado).
 #[no_mangle]
+#[cfg(feature = "x86_64")]
 pub unsafe fn jit64_chain(is_user: i32) -> i32 {
     if JIT64_CHAIN_LEFT != 0 && !cpu::IRQ_CHECK_PENDING {
         if let Ok(Some(idx)) = jit64_dc_lookup(crate::cpu::x86_64::CPU64.rip, is_user != 0) {
@@ -297,6 +302,7 @@ pub unsafe fn jit64_chain(is_user: i32) -> i32 {
     jit64_chain_stop as extern "C" fn(i32) as usize as i32
 }
 
+#[cfg(feature = "x86_64")]
 pub unsafe fn jit64_try_dispatch(rip: u64, is_user: bool) -> bool {
     if JIT_DISABLED {
         return false;
@@ -500,13 +506,11 @@ pub unsafe fn jit64_note_target(rip: u64, is_user: bool) {
 
 /// Mapa de bits de paginas fisicas que pueden tener codigo (entry_points o pages): las
 /// escrituras a paginas sin el bit no buscan en los HashMap (era ~9% del tiempo).
-/// JIT clasico de 32 bits (modo real/protegido: firmware, cargadores de arranque, SO de 32 bits).
-/// Desactivado por defecto: con ACPI, SeaBIOS fallaba de forma intermitente (triple fallo al
-/// reubicar su codigo) solo con este JIT, y en un SO de 64 bits apenas se usa (arranque).
-/// Activarlo con la opcion `jit32: true`.
-pub static mut JIT32_ENABLED: bool = false;
+/// JIT clasico de 32 bits (firmware, arranque, sistemas de 32 bits y programas de 32 bits en uno de
+/// 64): 0 nunca, 1 solo con paginacion, 2 siempre.
+pub static mut JIT32_MODE: u8 = 2;
 #[no_mangle]
-pub unsafe fn jit32_set_enabled(on: bool) { JIT32_ENABLED = on; }
+pub unsafe fn jit32_set_mode(mode: u32) { JIT32_MODE = mode as u8; }
 
 pub static mut JIT_CODE_BITS: [u64; 16384] = [0; 16384];
 #[inline(always)]
@@ -1006,12 +1010,6 @@ pub enum Instruction {
     Other,
 }
 
-pub struct StackTlbCache {
-    pub page_local: WasmLocal,
-    pub phys_xor_local: WasmLocal,
-    pub for_write: bool,
-}
-
 pub struct JitContext<'a> {
     pub cpu: &'a mut CpuContext,
     pub builder: &'a mut WasmBuilder,
@@ -1023,7 +1021,6 @@ pub struct JitContext<'a> {
     pub previous_instruction: Instruction,
     pub instruction_counter: WasmLocal,
     pub wasm_table_index: WasmTableIndex,
-    pub stack_tlb_cache: Option<StackTlbCache>,
 }
 impl<'a> JitContext<'a> {
     pub fn reg(&self, i: u32) -> WasmLocal {
@@ -1033,13 +1030,6 @@ impl<'a> JitContext<'a> {
                 dbg_assert!(false);
                 unsafe { std::hint::unreachable_unchecked() }
             },
-        }
-    }
-
-    pub fn invalidate_stack_tlb_cache(&mut self) {
-        if let Some(cache) = self.stack_tlb_cache.take() {
-            self.builder.free_local(cache.page_local);
-            self.builder.free_local(cache.phys_xor_local);
         }
     }
 }
@@ -1969,7 +1959,6 @@ fn jit_generate_module(
         previous_instruction: Instruction::Other,
         instruction_counter,
         wasm_table_index,
-        stack_tlb_cache: None,
     };
 
     let entry_blocks = {
@@ -2809,7 +2798,6 @@ fn jit_generate_basic_block(ctx: &mut JitContext, block: &BasicBlock) {
 
         ctx.previous_instruction = mem::replace(&mut ctx.current_instruction, Instruction::Other);
     }
-    ctx.invalidate_stack_tlb_cache();
 }
 
 pub fn jit_increase_hotness_and_maybe_compile(
@@ -2829,6 +2817,11 @@ pub fn jit_increase_hotness_and_maybe_compile(
     jit_code_bit_set(page);
     let (hotness, entry_points) = ctx.entry_points.entry(page).or_insert_with(|| {
         cpu::tlb_set_has_code(page, true);
+        // que las escrituras del codigo de 64 bits en esta pagina tambien invaliden lo compilado
+        #[cfg(feature = "x86_64")]
+        unsafe {
+            crate::paging::mmu64::tlb64_drop_phys_page(page.to_u32() << 12)
+        };
         profiler::stat_increment(stat::RUN_INTERPRETED_NEW_PAGE);
         (0, HashSet::new())
     });

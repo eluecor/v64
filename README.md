@@ -126,7 +126,7 @@ programas bajó de 16 a 12 s. Para Xfce, ver `tools/xfce-ligero.sh`.
 
 ```bash
 bash tests/v64/smoke/preparar.sh       # descarga un núcleo de Ubuntu y prepara build/smoke
-bun tests/v64/smoke/prueba.mjs         # CPU (1218 casos), varias vCPU, estado, discos, red y carpetas
+bun tests/v64/smoke/prueba.mjs         # CPU (1218 casos de 64 bits y 245 de 32), varias vCPU, estado, discos, red y carpetas
 ```
 
 ### En modo nativo (`v64-native`)
@@ -162,6 +162,16 @@ const emulator = new V86({
 ```
 
 ---
+
+## Sistemas y programas de 32 bits
+
+`v86_64.wasm` ejecuta también sistemas de 32 bits y programas de 32 bits dentro de uno de 64 (modo
+compatibilidad, incluido el salto entre 32 y 64 bits que usa WoW64 en Windows), con el JIT de 32 bits
+heredado de v86. La opción `jit32: false` lo desactiva.
+
+En modo de 32 bits, CPUID anuncia hasta SSE3: el intérprete y el JIT de 32 bits no tienen SSE4 ni AVX.
+
+`make build/v86.wasm` genera un núcleo solo de 32 bits, de 2 MB en vez de 6,4.
 
 ## Varias CPU virtuales
 

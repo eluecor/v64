@@ -36,6 +36,7 @@ pub struct VcpuSlot {
     pub cr3: u64,
     pub cr2: u64,
     pub x2apic: bool,
+    pub sysenter_hi: [u32; 2],
     pub apic_id: u32,
     pub online: bool,
     pub halted: bool,
@@ -50,6 +51,7 @@ impl VcpuSlot {
             cr3: 0,
             cr2: 0,
             x2apic: false,
+            sysenter_hi: [0; 2],
             apic_id,
             online: apic_id == 0,
             halted: false,
@@ -288,6 +290,7 @@ unsafe fn save_active_to_slot(idx: usize) {
     slot.cr3 = mmu64::TLB64_CR3;
     slot.cr2 = mmu64::TLB64_CR2;
     slot.x2apic = crate::cpu::apic::X2APIC_ENABLED;
+    slot.sysenter_hi = crate::cpu::x86_64::SYSENTER_HI;
     slot.halted = *in_hlt;
 }
 
@@ -301,6 +304,7 @@ unsafe fn load_slot_to_active(idx: usize) {
     }
     mmu64::TLB64_CR2 = slot.cr2;
     crate::cpu::apic::X2APIC_ENABLED = slot.x2apic;
+    crate::cpu::x86_64::SYSENTER_HI = slot.sysenter_hi;
     *in_hlt = slot.halted;
     *last_virt_eip = -1;
     invalidate_rip_cache();

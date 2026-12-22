@@ -7,6 +7,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 
 const VIEWER_FILES = new Set(["src/browser/screen.js", "src/browser/keyboard.js", "src/browser/mouse.js", "src/browser/webgl_screen.js",
     "src/bus.js", "src/lib.js", "src/log.js", "src/const.js"]);
@@ -64,11 +65,13 @@ export class RemoteScreen
     }
     update_buffer(layers)
     {
-        if(!this.clients.size) return;
+        if(!this.clients.size && !this.sink) return;
         for(const l of layers)
         {
             const img = l.image_data, w = l.buffer_width, h = l.buffer_height;
             if(!img || w <= 0 || h <= 0) continue;
+            if(this.sink) this.sink(l);
+            if(!this.clients.size) continue;
             const mem = new Uint8Array(this.memory().buffer, img.offset, img.width * img.height * 4);
             const body = Buffer.allocUnsafe(16 + w * h * 4);
             [l.screen_x, l.screen_y, w, h].forEach((x, i) => body.writeUInt32LE(x, i * 4));
@@ -105,6 +108,56 @@ export class RemoteScreen
     pause() {}
     continue() {}
     destroy() {}
+}
+
+/** PNG (RGB, sin filtros) a partir de RGBA */
+function png(width, height, rgba)
+{
+    const raw = Buffer.alloc((width * 3 + 1) * height);
+    for(let y = 0, o = 0, i = 0; y < height; y++)
+    {
+        o++;
+        for(let x = 0; x < width; x++, i += 4) { raw[o++] = rgba[i]; raw[o++] = rgba[i + 1]; raw[o++] = rgba[i + 2]; }
+    }
+    const chunk = (type, data) => {
+        const b = Buffer.alloc(12 + data.length);
+        b.writeUInt32BE(data.length, 0); b.write(type, 4, "latin1"); data.copy(b, 8);
+        b.writeUInt32BE(crc32(b.subarray(4, 8 + data.length)), 8 + data.length);
+        return b;
+    };
+    const head = Buffer.alloc(13);
+    head.writeUInt32BE(width, 0); head.writeUInt32BE(height, 4); head[8] = 8; head[9] = 2;
+    return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", head), chunk("IDAT", zlib.deflateSync(raw, { level: 3 })), chunk("IEND", Buffer.alloc(0))]);
+}
+const CRC = new Int32Array(256).map((_, n) => { for(let k = 0; k < 8; k++) n = n & 1 ? n >>> 1 ^ 0xEDB88320 : n >>> 1; return n; });
+function crc32(b) { let c = -1; for(const x of b) c = CRC[(c ^ x) & 255] ^ c >>> 8; return (c ^ -1) >>> 0; }
+
+/**
+ * Guarda lo que hay en pantalla: `file`.png en modo grafico o `file`.txt en modo texto (y borra el
+ * otro). Escribe aparte y renombra, para que nadie lea un fichero a medias.
+ */
+export function capture(emulator, screen, file)
+{
+    screen.memory ||= () => emulator.v86.cpu.wasm_memory;
+    const vga = emulator.v86.cpu.devices.vga, graphical = !!(screen.last.get("set_mode") || [])[0];
+    const base = file.replace(/\.(png|txt)$/i, "");
+    const save = (ext, other, data) => { fs.writeFileSync(base + ".tmp", data); fs.renameSync(base + ".tmp", base + ext); fs.rmSync(base + other, { force: true }); };
+    if(!graphical) { save(".txt", ".png", screen.get_text_screen().map(l => l.trimEnd()).join("\n") + "\n"); return; }
+    const [w, h] = screen.last.get("set_size_graphical") || [];
+    if(!w || !h) return;
+    const out = new Uint8Array(w * h * 4);
+    screen.sink = l => {
+        const img = l.image_data, mem = new Uint8Array(screen.memory().buffer, img.offset, img.width * img.height * 4);
+        const cols = Math.min(l.buffer_width, w - l.screen_x), rows = Math.min(l.buffer_height, h - l.screen_y);
+        for(let y = 0; y < rows; y++)
+        {
+            const from = ((l.buffer_y + y) * img.width + l.buffer_x) * 4;
+            if(cols > 0) out.set(mem.subarray(from, from + cols * 4), ((l.screen_y + y) * w + l.screen_x) * 4);
+        }
+    };
+    try { vga.complete_redraw(); if(vga.svga_enabled) emulator.v86.cpu.svga_mark_dirty(); vga.screen_fill_buffer(); }
+    finally { screen.sink = undefined; }
+    save(".png", ".txt", png(w, h, out));
 }
 
 const INPUT = new Set(["keyboard-code", "mouse-click", "mouse-delta", "mouse-absolute", "mouse-wheel"]);

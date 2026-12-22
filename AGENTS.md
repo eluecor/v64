@@ -1,0 +1,81 @@
+# Guía para agentes que trabajen en v64
+
+v64 es un emulador de PC x86 y x86-64 (derivado de v86): núcleo en Rust compilado a WebAssembly con JIT,
+y dispositivos en JavaScript. Responde al usuario en español.
+
+## Lo esencial
+
+| Qué | Dónde |
+|---|---|
+| Intérprete de 64 bits, modo compatibilidad, excepciones | `src/rust/cpu/x86_64.rs` |
+| Intérprete clásico (16/32 bits), bucle principal, TLB clásica | `src/rust/cpu/cpu.rs`, `instructions*.rs` |
+| JIT de 64 bits: despacho y lotes / generación | `src/rust/jit.rs` / `src/rust/codegen64.rs` |
+| JIT de 32 bits (heredado de v86) | `src/rust/jit.rs`, `codegen.rs`, `jit_instructions.rs` |
+| APIC, IOAPIC, varias vCPU | `src/rust/cpu/apic.rs`, `ioapic.rs`, `smp.rs` |
+| ACPI, IDE, VGA, PCI | `src/acpi.js`, `src/ide.js`, `src/vga.js`, `src/pci.js` |
+| Máquina fuera del navegador | `tools/v64-node.mjs`, `tools/host/` |
+
+## Compilar y probar
+
+```bash
+RUSTC_BOOTSTRAP=1 CARGO_UNSTABLE_BUILD_STD=std,panic_abort make build/v86_64.wasm   # ~5 min
+bash tests/v64/smoke/preparar.sh       # una vez (Ubuntu/Debian)
+node tests/v64/smoke/prueba.mjs        # ~3 min; admite un filtro: ... prueba.mjs "32 bits"
+```
+
+- Hacen falta `rustup component add rust-src`, `rustup target add wasm32-unknown-unknown`, clang y Node.
+- En Windows, compila en WSL. Si no puedes instalarlo, sube el cambio a una rama con PR: la CI de GitHub
+  compila y deja el núcleo en el artefacto `v64-artifacts` (`gh run download`).
+- Usa Node 20 o posterior o Bun 1.5 o posterior. Bun 1.4.4 da cálculos erróneos.
+- **Antes de dar algo por bueno, pasa la batería completa.** Si tocas la CPU, añade un caso a
+  `tests/v64/difftest/gen.py` (64 bits) o `gen32.py` (32 bits) y su resultado, sacado de una CPU real, a
+  `esperado.txt` o `esperado32.txt`.
+
+## Depurar un sistema operativo sin nadie delante (p. ej. Windows 7)
+
+La ISO la pone el usuario. No la busques ni la descargues.
+
+```bash
+node tools/v64-node.mjs --cd win7.iso --disk win7.img --size 40G --mem 2048 --net none \
+     --capture pantalla.png --keys teclas.txt --state win7.estado 2> errores.txt
+```
+
+- **Ver:** `pantalla.png` se actualiza cada 5 s; en modo texto se escribe `pantalla.txt`.
+- **Actuar:** añade líneas a `teclas.txt` (se vacía al arrancar): `texto hola`, `intro`,
+  `teclas 0x38 0x3C 0xBC 0xB8` (códigos de teclado de la tabla 1; al soltar, +0x80), `raton 20 -5`
+  (desplazamiento) y `clic`. El texto sale con teclado de EE. UU.
+- **Paciencia:** copiar archivos puede llevar horas. Una captura que no cambia no es un cuelgue: comprueba
+  el uso de CPU y que crezca `win7.img`.
+- **Trabaja sobre una capa** cuando la instalación avance: `--disk win7.img --layer prueba.capa` permite
+  repetir desde el mismo punto sin estropear el disco.
+
+Cuando falle, por este orden:
+
+1. **Pantalla azul:** apunta el código y los parámetros. F8 al arrancar permite el modo seguro, el registro
+   de arranque y desactivar el reinicio automático.
+2. **`errores.txt`:** un triple fallo imprime las últimas excepciones, los cambios de modo y el estado de la
+   CPU. `V64_LOG=1` añade los mensajes de los dispositivos. Con la versión de depuración
+   (`make build/v86_64-debug.wasm` y `--wasm`) salen además los `dbg_log` del núcleo.
+3. **¿JIT o intérprete?** Repite con `V64_OPTS='{"disable_jit":true}'` (muy lento) o
+   `V64_OPTS='{"jit32":false}'`. Si el fallo desaparece, es del JIT: `jit64_disable` admite una máscara de
+   bits para apagarlo por partes (busca `JIT64_DISABLE_MASK`), y `jit64_verify: true` compara cada bloque
+   con el intérprete.
+4. **¿Instrucción sin implementar?** Un `#UD` inesperado (código 0x1E o 0x7E con 0xC000001D) apunta a eso.
+5. **¿Dispositivo?** 0x7B es el disco (IDE), 0xA5 es ACPI, 0x5C es el HAL (APIC, HPET).
+
+## Trampas conocidas
+
+- **64 ↔ 32 bits:** todo cambio pasa por `enter_compat_mode` y `leave_compat_mode`. En compatibilidad manda el
+  estado clásico (`reg32`, `instruction_pointer`); en 64 bits, `CPU64`.
+- **Traducciones:** si añades una forma de cambiar tablas de páginas o permisos, debe llamar a `jtlb_flush` o
+  `jtlb_flush_page`: de ahí depende también la caché de despacho del JIT.
+- **CPUID:** no anuncies nada que no esté completo, también en XSAVE y en 32 bits. El sistema lo usará.
+- **Interrupciones:** Linux y Windows duermen con `sti; hlt`. Las interrupciones pendientes se atienden justo
+  tras la instrucción que sigue a STI (`STI_SHADOW`).
+- **Tiempo:** el reloj del invitado es el real. Una pausa larga del emulador hace saltar plazos.
+- No ejecutes dos máquinas a la vez en equipos con poca memoria, y mide siempre alternando versiones.
+
+## Estado de Windows 7 x64
+
+**Nunca se ha arrancado en v64.** Están hechos y probados con Linux: ACPI, APIC, IOAPIC, HPET, IDE, CD, VGA,
+programas de 32 bits y el salto de WoW64. Guía de instalación: `docs/windows7.md`.
