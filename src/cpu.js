@@ -2754,14 +2754,23 @@ CPU.prototype.save_x64_state = function()
         mem.slice(cpuPtr, cpuPtr + cpuSize),
         hpetSize ? mem.slice(hpetPtr, hpetPtr + hpetSize) : null,
         extraPtr ? mem.slice(extraPtr, extraPtr + 32) : null,
+        this.smp_regions().map(([ptr, size]) => mem.slice(ptr, ptr + size)),
     ];
+};
+
+/** Memoria con el estado de las vCPU que esperan turno (ninguna con una sola CPU) */
+CPU.prototype.smp_regions = function()
+{
+    const exports = this.wm.exports;
+    if(!exports.smp_state_ptr || exports.get_smp_cpus() <= 1) return [];
+    return [0, 1, 2].map(part => [exports.smp_state_ptr(part) >>> 0, exports.smp_state_size() >>> 0]);
 };
 
 CPU.prototype.restore_x64_state = function(snapshot)
 {
     if(Array.isArray(snapshot))
     {
-        snapshot = { cpu64: snapshot[0], hpet: snapshot[1], extra: snapshot[2] };
+        snapshot = { cpu64: snapshot[0], hpet: snapshot[1], extra: snapshot[2], smp: snapshot[3] };
     }
     const exports = this.wm && this.wm.exports;
     if(!snapshot || !exports || !exports.x64_state_ptr || !exports.x64_state_size)
@@ -2783,6 +2792,16 @@ CPU.prototype.restore_x64_state = function(snapshot)
         {
             mem.set(snapshot.hpet, hpetPtr);
         }
+    }
+    if(snapshot.smp && snapshot.smp.length && exports.smp_state_ptr)
+    {
+        exports.set_smp_cpus(2); // para que smp_regions las enumere; el estado trae el numero real
+        const regions = this.smp_regions();
+        if(!regions.every(([, size], i) => snapshot.smp[i] && snapshot.smp[i].length === size))
+        {
+            throw new Error("El estado se guardo con otra version de v64 y varias vCPU: no se puede restaurar");
+        }
+        regions.forEach(([ptr], i) => mem.set(snapshot.smp[i], ptr));
     }
     if(exports.x64_after_restore)
     {

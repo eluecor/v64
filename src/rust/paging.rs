@@ -118,7 +118,12 @@ pub mod mmu64 {
     /// 1..=4095
     pub static mut JTLB_CTX: u64 = 1;
 
+    unsafe fn dispatch_epoch_bump() {
+        crate::jit::JIT64_DISPATCH_EPOCH = crate::jit::JIT64_DISPATCH_EPOCH.wrapping_add(1).max(1);
+    }
+
     pub unsafe fn jtlb_flush() {
+        dispatch_epoch_bump();
         JTLB_CTX += 1;
         if JTLB_CTX > 0xFFF {
             JTLB_CTX = 1;
@@ -129,6 +134,7 @@ pub mod mmu64 {
     }
 
     unsafe fn jtlb_flush_page(vaddr: u64) {
+        dispatch_epoch_bump();
         let i = (vaddr >> 12) as usize & (JTLB_SIZE - 1);
         for t in (*(&raw mut JTLB)).iter_mut() {
             t[i].tag = 0;

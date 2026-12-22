@@ -126,6 +126,12 @@ static mut APIC_BANK: [Apic; 8] = [APIC_DEFAULT; 8];
 #[cfg(feature = "x86_64")]
 static mut DEADLINE_BANK: [u64; 8] = [0; 8];
 
+#[cfg(feature = "x86_64")]
+pub unsafe fn bank_region(part: u32) -> (u32, usize) {
+    if part == 1 { (&raw const APIC_BANK as u32, core::mem::size_of::<[Apic; 8]>()) }
+    else { (&raw const DEADLINE_BANK as u32, core::mem::size_of::<[u64; 8]>()) }
+}
+
 /// ¿Tiene la vCPU `i` (que espera turno) una interrupcion que puede atender ya?
 #[cfg(feature = "x86_64")]
 #[allow(static_mut_refs)]

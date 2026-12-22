@@ -104,6 +104,22 @@ pub unsafe extern "C" fn set_smp_cpus(n: u32) {
     SMP.num_cpus = clamped;
 }
 
+/// Memoria que hay que guardar en el estado de la maquina con varias vCPU. `part`: 0 vCPU,
+/// 1 sus APIC, 2 sus IA32_TSC_DEADLINE. Devuelve la direccion y deja el tamano en
+/// `smp_state_size`.
+#[no_mangle]
+pub unsafe extern "C" fn smp_state_ptr(part: u32) -> u32 {
+    let (p, n) = match part {
+        0 => (&raw const SMP as u32, core::mem::size_of::<SmpState>()),
+        _ => crate::cpu::apic::bank_region(part),
+    };
+    SMP_STATE_SIZE = n as u32;
+    p
+}
+static mut SMP_STATE_SIZE: u32 = 0;
+#[no_mangle]
+pub unsafe extern "C" fn smp_state_size() -> u32 { SMP_STATE_SIZE }
+
 #[no_mangle]
 pub unsafe extern "C" fn get_smp_cpus() -> u32 {
     SMP.num_cpus as u32

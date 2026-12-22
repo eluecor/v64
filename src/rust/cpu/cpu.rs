@@ -5701,7 +5701,7 @@ pub unsafe fn dbg_cpu_text() -> u32 {
     let _ = write!(out, " jit64[bloques={} compil={} vaciados={} instr_bloques={} lect_lentas={} escr_lentas={} eval_cc={} interp={} dc_hit={} dc_miss={} miss_sinpag={} miss_sinbloque={} dispatch_llamadas={} encadenados={}] lentas_por={:?}", st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10], st[11], st[12], st[14], crate::cpu::x86_64::JIT64_SLOWWHY);
     let _ = write!(out, " regs:");
     for r in 0..16 { let _ = write!(out, " {:x}", crate::cpu::x86_64::CPU64.reg64[r]); }
-    let _ = write!(out, " salidas={:?} salidas_instr={:?} transiciones={:?}", crate::jit::JIT64_EXIT_HIST, crate::jit::JIT64_EXIT_INSNS, crate::jit::JIT64_TRANS);
+    let _ = write!(out, " salidas={:?} salidas_instr={:?} transiciones={:?} fallos_dc={:?}", crate::jit::JIT64_EXIT_HIST, crate::jit::JIT64_EXIT_INSNS, crate::jit::JIT64_TRANS, crate::jit::JIT64_MISS);
     #[allow(static_mut_refs)]
     {
         IRQ_RING_TEXT.clear();
