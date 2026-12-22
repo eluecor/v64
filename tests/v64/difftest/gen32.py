@@ -49,7 +49,61 @@ for op in "fsqrt frndint fabs fchs".split(): t(op, f'uint32_t x[4]; double r; FD
 t("fild_fist", 'int32_t a=R(i),r; int64_t b=(int64_t)R(i)<<20,q; __asm__ volatile("fildl %2; fistpl %0; fildll %3; fistpll %1":"=m"(r),"=m"(q):"m"(a),"m"(b)); M(r);M(q);M(q>>32);')
 t("fcomi", 'uint32_t x[4],y[4],f; FD(x,i); FD(y,i+3); __asm__ volatile("fldl %2; fldl %1; fcomip; fstp %%st(0); pushfl; pop %0":"=r"(f):"m"(x),"m"(y):"cc"); M(f&0x45);')
 
-print(r'''#include <stdint.h>
+# --- SSSE3, SSE4, AES, SHA, AVX, AVX2, FMA, F16C y BMI en 32 bits (las ejecuta el interprete de 64) ---
+def x2(name, asm, n=4, fill="V", out=None, clob=""):
+    """xmm0/xmm1 (o ymm si n=8) de entrada, %3 = memoria con el segundo operando; resultado en xmm0/ymm0"""
+    mv = "vmovups" if n == 8 else "movups"; r = "ymm" if n == 8 else "xmm"
+    more = f"{fill}(x+4,i+7);{fill}(y+4,i+9);" if n == 8 else ""
+    end = ";vzeroupper" if n == 8 else ""
+    t(name, f'uint32_t x[8],y[8] __attribute__((aligned(16))),r[8]; {fill}(x,i); {fill}(y,i+3); {more} __asm__ volatile("{mv} %1,%%{r}0; {mv} %2,%%{r}1; {asm}; {mv} %%{r}0,%0{end}":"=m"(r):"m"(x),"m"(y),"m"(*y),"a"(i):"xmm0","xmm1","xmm2","ecx","edx","cc","memory"); for(int k=0;k<{n};k++)M(r[k]);')
+for op in "pshufb phaddw phaddd phaddsw phsubw phsubd pabsb pabsw pabsd psignb psignw psignd pmulhrsw pmaddubsw pminsb pminsd pminuw pminud pmaxsb pmaxsd pmaxuw pmaxud pmulld pmuldq pcmpeqq pcmpgtq packusdw pmovzxbw pmovzxwd pmovsxbd pmovsxdq phminposuw aesenc aesenclast aesdec aesdeclast aesimc sha1msg1 sha1nexte sha256msg1 sha256msg2".split():
+    x2("m_"+op, f"{op} %%xmm1,%%xmm0")
+    if op in ("pshufb", "pmulld", "aesenc", "pmovzxbw", "pminud"): x2("m_"+op+"_mem", f"{op} %3,%%xmm0")
+for op, im in (("palignr", 5), ("pblendw", 0xA5), ("mpsadbw", 5), ("pclmulqdq", 1), ("aeskeygenassist", 7), ("sha1rnds4", 2), ("pcmpistrm", 0x44)): x2("m_"+op, f"{op} ${im},%%xmm1,%%xmm0"); x2("m_"+op+"_mem", f"{op} ${im},%3,%%xmm0")
+for op, im in (("roundps", 1), ("roundps", 2), ("blendps", 5), ("insertps", 0x5A), ("dpps", 0xF1)): x2(f"m_{op}_{im}", f"{op} ${im},%%xmm1,%%xmm0", fill="F")
+for op, im in (("roundsd", 3), ("roundpd", 1), ("blendpd", 2), ("dppd", 0x31)): x2(f"m_{op}_{im}", f"{op} ${im},%%xmm1,%%xmm0", fill="FD")
+x2("m_pinsr", "pinsrd $1,%%eax,%%xmm0; pinsrb $13,%%eax,%%xmm0; pinsrd $3,%3,%%xmm0"); x2("m_pextr", "pextrd $2,%%xmm1,%%ecx; pextrb $5,%%xmm1,%%edx; add %%ecx,%%edx; pinsrd $0,%%edx,%%xmm0")
+x2("m_blendv", "movdqa %%xmm0,%%xmm2; pshufd $0x1b,%%xmm1,%%xmm0; pblendvb %%xmm0,%%xmm1,%%xmm2; blendvps %%xmm0,%%xmm2,%%xmm1; movdqa %%xmm1,%%xmm0")
+x2("m_ptest", "ptest %%xmm1,%%xmm0; sete %%cl; setb %%dl; movzbl %%cl,%%ecx; movzbl %%dl,%%edx; pinsrd $0,%%ecx,%%xmm0; pinsrd $1,%%edx,%%xmm0")
+x2("m_pcmpestri", "mov $11,%%eax; mov $9,%%edx; pcmpestri $0x0c,%%xmm1,%%xmm0; seto %%dl; setb %%dh; movzwl %%dx,%%edx; and $0x101,%%edx; pinsrd $0,%%ecx,%%xmm0; pinsrd $1,%%edx,%%xmm0")
+for op in "vpaddd vpsubb vpmulld vpshufb vpand vpxor vpcmpeqb vpcmpgtd vpunpcklbw vpackssdw vpminub vpmaxsd vpsllvd vpsrlvq vpsravd vpermd vphaddw vpsignw vpmaddwd vpsadbw".split():
+    x2("y_"+op, f"{op} %%ymm1,%%ymm0,%%ymm0", 8)
+    if op in ("vpaddd", "vpcmpeqb", "vpermd"): x2("y_"+op+"_mem", f"{op} %3,%%ymm1,%%ymm0", 8)
+for op in "vaddps vmulps vdivps vminps vmaxps vsubps vunpckhps".split(): x2("y_"+op, f"{op} %%ymm1,%%ymm0,%%ymm0", 8, "F")
+for op in "vaddpd vmulpd vdivpd vfmadd231pd vfmsub213pd vfnmadd132pd vaddsd vsqrtsd vfmadd213sd".split():
+    q = "xmm" if op[-2:] == "sd" else "ymm"; x2("y_"+op, f"{op} %%{q}1,%%{q}0,%%{q}0", 8, "FD")
+for op in "vfmadd231ps vfnmsub213ps vfmaddsub132ps".split(): x2("y_"+op, f"{op} %%ymm1,%%ymm0,%%ymm0", 8, "F")
+for op, im in (("vpalignr", 7), ("vpblendd", 0x5A), ("vperm2i128", 0x21), ("vshufps", 0x4E), ("vpblendw", 0x33)): x2("y_"+op, f"{op} ${im},%%ymm1,%%ymm0,%%ymm0", 8)
+for nm, a in (("vpermq", "vpermq $0x1b,%%ymm1,%%ymm0"), ("vpbroadcastd", "vpbroadcastd %3,%%ymm0"), ("vpbroadcastb", "vpbroadcastb %%xmm1,%%ymm0"), ("vextracti128", "vextracti128 $1,%%ymm1,%%xmm0"),
+              ("vinserti128", "vinserti128 $1,%3,%%ymm0,%%ymm0"), ("vpblendvb", "vpslld $3,%%ymm1,%%ymm2; vpblendvb %%ymm2,%%ymm1,%%ymm0,%%ymm0"), ("vpslldq", "vpslldq $5,%%ymm1,%%ymm0"),
+              ("vpmovmskb", "vpmovmskb %%ymm1,%%ecx; vmovd %%ecx,%%xmm0"), ("vptest", "vptest %%ymm1,%%ymm0; sete %%cl; movzbl %%cl,%%ecx; vpinsrd $0,%%ecx,%%xmm0,%%xmm0"),
+              ("alto_conservado", "vpcmpeqd %%ymm0,%%ymm0,%%ymm0; pxor %%xmm0,%%xmm0; paddd %%xmm1,%%xmm0"), ("vzeroupper", "vzeroupper; vpaddd %%ymm1,%%ymm0,%%ymm0"),
+              ("vcvtph2ps", "vcvtps2ph $0,%%ymm1,%%xmm0; vcvtph2ps %%xmm0,%%ymm0"),
+              ("vpgatherdd", "vpcmpeqd %%ymm2,%%ymm2,%%ymm2; vpsrld $29,%%ymm1,%%ymm1; lea %1,%%ecx; vpgatherdd %%ymm2,(%%ecx,%%ymm1,4),%%ymm0"),
+              ("vpgatherdd_desp", "vpcmpeqd %%xmm2,%%xmm2,%%xmm2; vpsrld $30,%%xmm1,%%xmm1; lea 16+%1,%%ecx; vpgatherdd %%xmm2,-16(%%ecx,%%xmm1,4),%%xmm0"),
+              ("vmaskmov", "vpmaskmovd %3,%%ymm1,%%ymm0"), ("vcvtsi", "vcvtsi2sd %%eax,%%xmm1,%%xmm0; vcvttsd2si %%xmm0,%%ecx; vpinsrd $2,%%ecx,%%xmm0,%%xmm0")):
+    x2("y_"+nm, a, 8, "F" if "ph2ps" in nm else "V")
+for op, fl in (("vhaddps", "F"), ("vhsubps", "F"), ("vhaddpd", "FD"), ("vhsubpd", "FD"), ("vaddsubps", "F"), ("vfmsubadd213pd", "FD"), ("vpmuldq", "V"), ("vphsubsw", "V")): x2("y_"+op, f"{op} %%ymm1,%%ymm0,%%ymm0", 8, fl)
+x2("y_vdpps", "vdpps $0xF5,%%ymm1,%%ymm0,%%ymm0", 8, "F")
+for op, fl in (("addsubps", "F"), ("addsubpd", "FD"), ("haddps", "F"), ("hsubpd", "FD")): x2("m_"+op, f"{op} %%xmm1,%%xmm0", fill=fl)
+x2("m_lddqu", "lddqu %3,%%xmm2; pxor %%xmm2,%%xmm0")
+# direccionamiento: base+indice*escala+desp, solo desp, ebp/esp (SS), segmento explicito y 16 bits
+x2("m_direcciones", "lea %3,%%ecx; mov $1,%%edx; paddb %%xmm0,%%xmm1; pshufb (%%ecx),%%xmm0; pshufb -16(%%ecx,%%edx,8),%%xmm1; pmulld %%xmm1,%%xmm0".replace("pshufb -16(%%ecx,%%edx,8),%%xmm1", "sub $16,%%ecx; pabsb 8(%%ecx,%%edx,8),%%xmm1"))
+x2("m_pila", "push %%ebp; sub $64,%%esp; movdqu %%xmm1,16(%%esp); mov %%esp,%%ebp; vpaddd 16(%%esp),%%xmm0,%%xmm0; vpsignd 16(%%ebp),%%xmm0,%%xmm0; pmovzxbw 20(%%ebp),%%xmm2; ds pmovzxbw 24(%%ebp),%%xmm1; es paddd %%xmm1,%%xmm0; add $64,%%esp; pop %%ebp; paddd %%xmm2,%%xmm0")
+t("m_segmento_gs", 'uint32_t r,q; __asm__ volatile("mov %%gs:0,%0; movbe %%gs:0,%1; bswap %1":"=r"(r),"=r"(q)); M(r==q); uint32_t v[4],w[4]; __asm__ volatile("movdqu %%gs:0,%%xmm1; pmovzxbd %%gs:0,%%xmm0; pshufb %2,%%xmm1; pmovzxbd %%xmm1,%%xmm1; movups %%xmm0,%0; movups %%xmm1,%1":"=m"(v),"=m"(w):"m"(*(const uint32_t(*)[4])"\\0\\1\\2\\3\\4\\5\\6\\7\\10\\11\\12\\13\\14\\15\\16\\17"):"xmm0","xmm1"); M(!memcmp(v,w,16));'.replace('movdqu %%gs:0,%%xmm1; ', 'movdqu %%gs:0,%%xmm1; ').replace('"m"(*(const uint32_t(*)[4])"\\\\0\\\\1\\\\2\\\\3\\\\4\\\\5\\\\6\\\\7\\\\10\\\\11\\\\12\\\\13\\\\14\\\\15\\\\16\\\\17")', '"m"(ID)'))
+t("m_desalineada_cruce", 'static uint8_t p[8300]; static int init; if(!init){init=1;for(int k=0;k<8300;k++)p[k]=k*7+3;} uint8_t*q=(uint8_t*)(((uintptr_t)p+4095)&~4095u)+4096-1-i%40; if(q+40>p+8300)q-=4096; uint32_t r[8]; __asm__ volatile("vpabsb (%1),%%ymm0; vpaddd (%1),%%ymm0,%%ymm0; vmovdqu %%ymm0,%0; vmovdqu %%ymm0,(%1); vzeroupper":"=m"(r):"r"(q):"xmm0","memory"); for(int k=0;k<8;k++)M(r[k]);')
+for op in "andn bextr bzhi pdep pext sarx shlx shrx mulx".split():
+    fl = {"andn": ZF|SF, "bextr": ZF, "bzhi": ZF|SF|CF}.get(op, 0)
+    rr("b_"+op, f"{op} %%ecx,%%eax,%%edx", fl)
+for op in "blsi blsr blsmsk tzcnt lzcnt".split(): rr("b_"+op, f"{op} %%ecx,%%eax", {"blsi": ZF|SF|CF, "blsr": ZF|SF|CF, "blsmsk": SF|CF}.get(op, ZF|CF))
+rr("b_rorx", "rorx $7,%%ecx,%%eax", 0); rr("b_tzcntw", "tzcntw %%cx,%%ax; lzcntw %%dx,%%dx", 0); rr("b_adx", "stc; adcx %%ecx,%%eax; adox %%ecx,%%edx", CF|OF); rr("b_crc32", "crc32b %%cl,%%eax; crc32l %%ecx,%%eax; crc32w %%cx,%%edx", 0)
+rr("b_movbe", "push %%ecx; movbe (%%esp),%%eax; movbe %%edx,(%%esp); pop %%edx; push %%ecx; movbew (%%esp),%%cx; add $4,%%esp", 0)
+rr("b_flags_vivos", "cmp %%ecx,%%eax; .byte 0xc5,0xf8,0x77; pshufb %%xmm0,%%xmm0; sbb %%edx,%%eax", AR)
+t("m_xgetbv", 'uint32_t a,d; __asm__ volatile("xgetbv":"=a"(a),"=d"(d):"c"(0)); M(a&7);M(d);')
+t("m_mmx_pshufb", 'uint32_t x[4],r[2]; V(x,i); __asm__ volatile("movq %1,%%mm0; pshufb 8+%1,%%mm0; pabsw %%mm0,%%mm1; paddb %%mm1,%%mm0; movq %%mm0,%0; emms":"=m"(r):"m"(x)); M(r[0]);M(r[1]);')
+
+print(r'''#define _GNU_SOURCE
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -59,11 +113,12 @@ print(r'''#include <stdint.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <asm/ldt.h>
+#include <ucontext.h>
 #define ITER 4000
 static uint32_t H; static void M(uint32_t v){for(int k=0;k<4;k++){H^=v>>k*8&255;H*=16777619;}}
 static void MD(double d){uint32_t x[2];memcpy(x,&d,8);if(d!=d){x[0]=0;x[1]=0x7ff80000;}M(x[0]);M(x[1]);}
 static uint32_t R(uint32_t i){static const uint32_t e[]={0,1,2,0x7f,0x80,0xff,0x7fff,0x8000,0xffff,0x7fffffff,0x80000000,0xffffffff,0xfffffffe,0x80000001};i*=2654435761u;i^=i>>15;i*=2246822519u;i^=i>>13;return i%5?i:e[(i>>8)%14];}
-static void V(uint32_t*x,int i){for(int k=0;k<4;k++)x[k]=R(i*4+k);}
+static const uint8_t ID[16]={0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}; static void V(uint32_t*x,int i){for(int k=0;k<4;k++)x[k]=R(i*4+k);}
 static void F(uint32_t*x,int i){for(int k=0;k<4;k++){float f=(int32_t)R(i*4+k)/1000.0f;memcpy(x+k,&f,4);}}
 static void FD(uint32_t*x,int i){for(int k=0;k<2;k++){double f=(int32_t)R(i*4+k)/1000.0;memcpy(x+2*k,&f,8);}}
 ''')
@@ -79,6 +134,13 @@ static void T_wow64(void){if(!is64()){uint64_t v=0;for(uint32_t i=0;i<ITER;i++){
 static volatile uint32_t nsig; static void h(int s,siginfo_t*si,void*u){(void)s;(void)u;nsig++;M((uintptr_t)si->si_addr);mprotect((void*)((uintptr_t)si->si_addr&~4095u),4096,3);}
 static void T_fallos_de_pagina(void){struct sigaction sa;memset(&sa,0,sizeof sa);sa.sa_sigaction=h;sa.sa_flags=SA_SIGINFO;sigaction(SIGSEGV,&sa,0);
  uint8_t*p=mmap((void*)0x20000000,4096*64,0,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED,-1,0);uint32_t s=0;for(int r=0;r<20;r++){for(int i=0;i<4096*64;i+=13){p[i]+=i+r;s+=p[i];}if(r%4==0)mprotect(p,4096*64,0);}M(s);M(nsig);}
+static void T_m_fallos(void){struct sigaction sa;memset(&sa,0,sizeof sa);sa.sa_sigaction=h;sa.sa_flags=SA_SIGINFO;sigaction(SIGSEGV,&sa,0);
+ uint8_t*p=mmap((void*)0x21000000,4096*64,0,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED,-1,0);uint32_t s=0;for(int r=0;r<20;r++){for(int i=0;i<4096*64-32;i+=61){uint32_t v,c=i;
+ __asm__ volatile("vmovd %2,%%xmm1; vpbroadcastd %%xmm1,%%ymm1; vpaddd (%1),%%ymm1,%%ymm0; pshufb %%xmm1,%%xmm0; vmovdqu %%ymm0,(%1); crc32l 4(%1),%0; vzeroupper":"=r"(v):"r"(p+i),"r"(c),"0"(r):"xmm0","xmm1","memory");s+=v;}if(r%4==0)mprotect(p,4096*64,0);}M(s);M(nsig);}
+static volatile uint32_t nill; static void hi(int s,siginfo_t*si,void*u){(void)si;nill+=s;((ucontext_t*)u)->uc_mcontext.gregs[REG_EIP]+=((uint8_t*)((ucontext_t*)u)->uc_mcontext.gregs[REG_EIP])[0]==0x66?6:4;}
+static uint8_t al[64] __attribute__((aligned(64)));
+static void T_m_excepciones(void){struct sigaction sa;memset(&sa,0,sizeof sa);sa.sa_sigaction=hi;sa.sa_flags=SA_SIGINFO;sigaction(SIGSEGV,&sa,0);sigaction(SIGILL,&sa,0);
+ for(int i=0;i<3000;i++){uint32_t f;__asm__ volatile("cmp $7,%1; .byte 0x66,0x0f,0x38,0x00,0x42,0x01; .byte 0x0f,0x38,0xff,0xc0; pushfl; pop %0":"=r"(f):"r"(i%14),"d"(al):"xmm0","cc");M(f&0x8d5);}M(nill);}
 static __thread uint32_t tls=5; static void T_tls_y_syscalls(void){for(int i=0;i<3000;i++){tls+=getppid()!=0;tls=tls*3+i;}M(tls);}
 static void T_int80(void){for(int i=0;i<3000;i++){int r;__asm__ volatile("int $0x80":"=a"(r):"0"(SYS_getpid):"memory");M(r==getpid());}}
 static void T_segmento_ldt(void){static uint32_t z[4];for(int i=0;i<200;i++){struct user_desc u;memset(&u,0,sizeof u);u.entry_number=i%8;u.base_addr=(uintptr_t)z;u.limit=15;u.seg_32bit=1;u.useable=1;
@@ -86,5 +148,5 @@ static void T_segmento_ldt(void){static uint32_t z[4];for(int i=0;i<200;i++){str
 static void T_smc(void){uint8_t*c=mmap(0,4096,7,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);for(int i=0;i<300;i++){c[0]=0xb8;memcpy(c+1,&i,4);c[5]=0xc3;for(int k=0;k<200;k++)M(((int(*)(void))c)());}}
 static struct{const char*n;void(*f)(void);}T[]={''')
 for n, _ in T: print(f'{{"{n}",T_{n}}},')
-print(r'''{"wow64",T_wow64},{"fallos_de_pagina",T_fallos_de_pagina},{"tls_y_syscalls",T_tls_y_syscalls},{"int80",T_int80},{"segmento_ldt",T_segmento_ldt},{"smc",T_smc}};
+print(r'''{"wow64",T_wow64},{"fallos_de_pagina",T_fallos_de_pagina},{"tls_y_syscalls",T_tls_y_syscalls},{"int80",T_int80},{"segmento_ldt",T_segmento_ldt},{"smc",T_smc},{"m_fallos",T_m_fallos},{"m_excepciones",T_m_excepciones}};
 int main(int c,char**v){for(unsigned k=0;k<sizeof T/sizeof*T;k++){if(c>1&&strcmp(v[1],T[k].n))continue;fflush(stdout);if(!fork()){H=2166136261u;alarm(120);T[k].f();printf("%s %08x\n",T[k].n,H);fflush(stdout);_exit(0);}int st;wait(&st);if(st)printf("%s MUERTO%d\n",T[k].n,WTERMSIG(st));}puts("FIN32");}''')

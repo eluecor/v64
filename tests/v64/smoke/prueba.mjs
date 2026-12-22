@@ -70,7 +70,7 @@ async function cpu(program, expected)
 
 const tests = {
     async "CPU de 64 bits: 1221 casos frente a una CPU real"() { await cpu("/bin/difftest", "esperado.txt"); },
-    async "programas de 32 bits en un nucleo de 64: 245 casos"() { await cpu("/bin/difftest32", "esperado32.txt"); },
+    async "programas de 32 bits en un nucleo de 64: 424 casos"() { await cpu("/bin/difftest32", "esperado32.txt"); },
     async "varias vCPU y estado guardado a mitad de trabajo"()
     {
         const state = path.join(TMP, "estado.bin"), a = await new Machine("--cpus", "3", "--state", state).boot();

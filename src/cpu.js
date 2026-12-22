@@ -1040,6 +1040,11 @@ CPU.prototype.init = function(settings, device_bus)
         this.set_jit_config(0, 1);
     }
 
+    if(settings.modern32 !== undefined && this.wm.exports["modern32_set"])
+    {
+        // false: los programas de 32 bits no ven SSSE3, SSE4, AVX, AES...
+        this.wm.exports["modern32_set"](settings.modern32 ? 1 : 0);
+    }
     if(settings.jit32 !== undefined && this.wm.exports["jit32_set_mode"])
     {
         this.wm.exports["jit32_set_mode"](settings.jit32 === true ? 2 : settings.jit32 | 0);

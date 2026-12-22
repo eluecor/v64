@@ -12,6 +12,7 @@ unsafe fn unimplemented_sse() {
 use crate::config;
 #[cfg(feature = "x86_64")]
 use crate::cpu::apic;
+use crate::cpu::arith::{lzcnt16, lzcnt32, tzcnt16, tzcnt32};
 use crate::cpu::arith::{
     bsf16, bsf32, bsr16, bsr32, bt_mem, bt_reg, btc_mem, btc_reg, btr_mem, btr_reg, bts_mem,
     bts_reg, cmpxchg16, cmpxchg32, cmpxchg8, popcnt, shld16, shld32, shrd16, shrd32, xadd16,
@@ -225,9 +226,25 @@ pub unsafe fn instr16_0F01_1_mem(addr: i32) { sidt(addr, 0xFFFFFF) }
 pub unsafe fn instr32_0F01_1_mem(addr: i32) { sidt(addr, -1) }
 
 #[no_mangle]
-pub unsafe fn instr16_0F01_2_reg(_r: i32) { trigger_ud(); }
+pub unsafe fn instr16_0F01_2_reg(r: i32) {
+    // XGETBV y XSETBV
+    if r <= 1 {
+        modern_instruction(false);
+    }
+    else {
+        trigger_ud();
+    }
+}
 #[no_mangle]
-pub unsafe fn instr32_0F01_2_reg(_r: i32) { trigger_ud(); }
+pub unsafe fn instr32_0F01_2_reg(r: i32) {
+    // XGETBV y XSETBV
+    if r <= 1 {
+        modern_instruction(false);
+    }
+    else {
+        trigger_ud();
+    }
+}
 
 unsafe fn lgdt(addr: i32, mask: i32) {
     if 0 != *cpl {
@@ -1761,12 +1778,24 @@ pub unsafe fn instr_0F37() {
     // getsec
     undefined_instruction();
 }
+/// Instruccion de 32 bits que solo conoce el interprete de 64 (SSSE3, SSE4, AES, VEX, XSAVE...)
+#[cold]
+#[inline(never)]
+pub unsafe fn modern_instruction(vex: bool) {
+    #[cfg(feature = "x86_64")]
+    crate::cpu::x86_64::compat_interpret(vex);
+    #[cfg(not(feature = "x86_64"))]
+    {
+        let _ = vex;
+        trigger_ud();
+    }
+}
 #[no_mangle]
-pub unsafe fn instr_0F38() { unimplemented_sse(); }
+pub unsafe fn instr_0F38() { modern_instruction(false); }
 #[no_mangle]
 pub unsafe fn instr_0F39() { unimplemented_sse(); }
 #[no_mangle]
-pub unsafe fn instr_0F3A() { unimplemented_sse(); }
+pub unsafe fn instr_0F3A() { modern_instruction(false); }
 #[no_mangle]
 pub unsafe fn instr_0F3B() { unimplemented_sse(); }
 #[no_mangle]
@@ -3933,13 +3962,11 @@ pub unsafe fn instr_0FA2() {
         dbg_log!("cpuid: eax={:08x}", read_reg32(EAX));
     }
 
-    // Fuera del modo de 64 bits ejecuta el interprete clasico, que no conoce VEX, SSSE3, SSE4, AES...
-    // Anunciarlos haria que los programas de 32 bits eligieran rutinas que acaban en #UD.
+    // Fuera del modo de 64 bits: lo que solo existe o solo se ha probado en 64
     #[cfg(feature = "x86_64")]
-    if !is_64bit_mode() {
+    if !is_64bit_mode() && !crate::cpu::x86_64::MODERN32 {
         match level {
-            // SSE3, POPCNT, RDRAND, hipervisor y temporizador TSC-deadline del APIC
-            1 => ecx &= 1 << 0 | 1 << 23 | 1 << 30 | 1 << 31 | 1 << 24,
+            1 => ecx &= 1 << 0 | 1 << 23 | 1 << 24 | 1 << 30 | 1 << 31, // SSE3, POPCNT, TSC-deadline, RDRAND
             7 => {
                 ebx &= 1 << 9; // ERMS
                 ecx = 0;
@@ -3950,8 +3977,20 @@ pub unsafe fn instr_0FA2() {
                 ecx = 0;
                 edx = 0;
             },
+            0x80000001 => ecx = 0,
+            _ => {},
+        }
+    }
+    #[cfg(feature = "x86_64")]
+    if !is_64bit_mode() {
+        match level {
+            1 => ecx &= !(1 << 13 | 1 << 17 | 1 << 21), // CMPXCHG16B, PCID, x2APIC
+            7 => {
+                ebx &= 1 << 3 | 1 << 5 | 1 << 8 | 1 << 9 | 1 << 19 | 1 << 29; // BMI1/2, AVX2, ERMS, ADX, SHA
+                ecx &= 1 << 8; // GFNI
+            },
             0x80000001 => {
-                ecx = 0; // LAHF en 64 bits, LZCNT, PREFETCHW
+                ecx &= 1 << 5; // LZCNT (no LAHF en 64 bits ni PREFETCHW)
                 edx &= !(1 << 11 | 1 << 27); // SYSCALL, RDTSCP
             },
             _ => {},
@@ -4109,19 +4148,27 @@ pub unsafe fn instr_0FAE_3_mem(addr: i32) {
     // stmxcsr
     return_on_pagefault!(safe_write32(addr, *mxcsr));
 }
+unsafe fn xsave_instruction() {
+    if *cr.offset(4) & (1 << 18) == 0 {
+        trigger_ud();
+    }
+    else {
+        modern_instruction(false);
+    }
+}
 #[no_mangle]
 pub unsafe fn instr_0FAE_4_reg(_r: i32) { trigger_ud(); }
 #[no_mangle]
 pub unsafe fn instr_0FAE_4_mem(_addr: i32) {
     // xsave
-    undefined_instruction();
+    xsave_instruction();
 }
 pub unsafe fn instr_0FAE_5_reg(_r: i32) {
     // lfence
 }
 pub unsafe fn instr_0FAE_5_mem(_addr: i32) {
     // xrstor
-    undefined_instruction();
+    xsave_instruction();
 }
 #[no_mangle]
 pub unsafe fn instr_0FAE_6_reg(_r: i32) {
@@ -4130,7 +4177,7 @@ pub unsafe fn instr_0FAE_6_reg(_r: i32) {
 #[no_mangle]
 pub unsafe fn instr_0FAE_6_mem(_addr: i32) {
     // xsaveopt
-    undefined_instruction();
+    xsave_instruction();
 }
 #[no_mangle]
 pub unsafe fn instr_0FAE_7_reg(_r: i32) {
@@ -4296,41 +4343,46 @@ pub unsafe fn instr32_0FBB_reg(r1: i32, r2: i32) {
 }
 #[no_mangle]
 pub unsafe fn instr32_0FBB_mem(addr: i32, r: i32) { btc_mem(addr, read_reg32(r)); }
+/// F3 0F BC/BD: TZCNT y LZCNT
+#[inline(always)]
+unsafe fn bit_count_prefix() -> bool {
+    cfg!(feature = "x86_64") && *prefixes & crate::prefix::PREFIX_F3 != 0
+}
 pub unsafe fn instr16_0FBC_mem(addr: i32, r: i32) {
     write_reg16(
         r,
-        bsf16(read_reg16(r), return_on_pagefault!(safe_read16(addr))),
+        if bit_count_prefix() { tzcnt16(0, return_on_pagefault!(safe_read16(addr))) } else { bsf16(read_reg16(r), return_on_pagefault!(safe_read16(addr))) },
     );
 }
 pub unsafe fn instr16_0FBC_reg(r1: i32, r: i32) {
-    write_reg16(r, bsf16(read_reg16(r), read_reg16(r1)));
+    write_reg16(r, if bit_count_prefix() { tzcnt16(0, read_reg16(r1)) } else { bsf16(read_reg16(r), read_reg16(r1)) });
 }
 pub unsafe fn instr32_0FBC_mem(addr: i32, r: i32) {
     write_reg32(
         r,
-        bsf32(read_reg32(r), return_on_pagefault!(safe_read32s(addr))),
+        if bit_count_prefix() { tzcnt32(0, return_on_pagefault!(safe_read32s(addr))) } else { bsf32(read_reg32(r), return_on_pagefault!(safe_read32s(addr))) },
     );
 }
 pub unsafe fn instr32_0FBC_reg(r1: i32, r: i32) {
-    write_reg32(r, bsf32(read_reg32(r), read_reg32(r1)));
+    write_reg32(r, if bit_count_prefix() { tzcnt32(0, read_reg32(r1)) } else { bsf32(read_reg32(r), read_reg32(r1)) });
 }
 pub unsafe fn instr16_0FBD_mem(addr: i32, r: i32) {
     write_reg16(
         r,
-        bsr16(read_reg16(r), return_on_pagefault!(safe_read16(addr))),
+        if bit_count_prefix() { lzcnt16(0, return_on_pagefault!(safe_read16(addr))) } else { bsr16(read_reg16(r), return_on_pagefault!(safe_read16(addr))) },
     );
 }
 pub unsafe fn instr16_0FBD_reg(r1: i32, r: i32) {
-    write_reg16(r, bsr16(read_reg16(r), read_reg16(r1)));
+    write_reg16(r, if bit_count_prefix() { lzcnt16(0, read_reg16(r1)) } else { bsr16(read_reg16(r), read_reg16(r1)) });
 }
 pub unsafe fn instr32_0FBD_mem(addr: i32, r: i32) {
     write_reg32(
         r,
-        bsr32(read_reg32(r), return_on_pagefault!(safe_read32s(addr))),
+        if bit_count_prefix() { lzcnt32(0, return_on_pagefault!(safe_read32s(addr))) } else { bsr32(read_reg32(r), return_on_pagefault!(safe_read32s(addr))) },
     );
 }
 pub unsafe fn instr32_0FBD_reg(r1: i32, r: i32) {
-    write_reg32(r, bsr32(read_reg32(r), read_reg32(r1)));
+    write_reg32(r, if bit_count_prefix() { lzcnt32(0, read_reg32(r1)) } else { bsr32(read_reg32(r), read_reg32(r1)) });
 }
 pub unsafe fn instr16_0FBE_mem(addr: i32, r: i32) {
     write_reg16(r, return_on_pagefault!(safe_read8(addr)) << 24 >> 24);
@@ -4580,7 +4632,15 @@ pub unsafe fn instr_0FCE() { bswap(ESI); }
 #[no_mangle]
 pub unsafe fn instr_0FCF() { bswap(EDI); }
 #[no_mangle]
-pub unsafe fn instr_0FD0() { unimplemented_sse(); }
+pub unsafe fn instr_0FD0() {
+    // ADDSUBPD (66), ADDSUBPS (F2)
+    if *prefixes & (crate::prefix::PREFIX_66 | crate::prefix::PREFIX_F2) != 0 {
+        modern_instruction(false);
+    }
+    else {
+        trigger_ud();
+    }
+}
 #[no_mangle]
 pub unsafe fn instr_0FD1(source: u64, r: i32) {
     // psrlw mm, mm/m64
@@ -5438,7 +5498,15 @@ pub unsafe fn instr_660FEF_mem(addr: i32, r: i32) {
     instr_660FEF(return_on_pagefault!(safe_read128s(addr)), r);
 }
 #[no_mangle]
-pub unsafe fn instr_0FF0() { unimplemented_sse(); }
+pub unsafe fn instr_0FF0() {
+    // LDDQU (F2)
+    if *prefixes & crate::prefix::PREFIX_F2 != 0 {
+        modern_instruction(false);
+    }
+    else {
+        trigger_ud();
+    }
+}
 #[no_mangle]
 pub unsafe fn instr_0FF1(source: u64, r: i32) {
     // psllw mm, mm/m64

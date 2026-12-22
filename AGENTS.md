@@ -69,6 +69,10 @@ Cuando falle, por este orden:
   estado clásico (`reg32`, `instruction_pointer`); en 64 bits, `CPU64`.
 - **Traducciones:** si añades una forma de cambiar tablas de páginas o permisos, debe llamar a `jtlb_flush` o
   `jtlb_flush_page`: de ahí depende también la caché de despacho del JIT.
+- **SSE4/AVX en 32 bits:** las ejecuta `step64_exclusive_opcode` con `COMPAT_EXEC` (ver `compat_step`). El JIT de
+  32 bits las reconoce en `analysis::skip_modern`, que debe calcular bien su longitud. Una función nueva que lea
+  registros desde el JIT de 32 bits necesita que antes se vuelquen a memoria.
+- **Instrucciones SSE/VEX nuevas:** pasa `tests/v64/difftest/barrido.c`, que compara todos los opcodes.
 - **CPUID:** no anuncies nada que no esté completo, también en XSAVE y en 32 bits. El sistema lo usará.
 - **Interrupciones:** Linux y Windows duermen con `sti; hlt`. Las interrupciones pendientes se atienden justo
   tras la instrucción que sigue a STI (`STI_SHADOW`).

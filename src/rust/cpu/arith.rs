@@ -1111,6 +1111,20 @@ pub unsafe fn bsr32(old: i32, bit_base: i32) -> i32 {
         return *last_result;
     };
 }
+unsafe fn bit_count_result(r: i32, size: i32) -> i32 {
+    // TZCNT/LZCNT: CF si el origen es 0, ZF si el resultado es 0
+    *flags_changed = 0;
+    *flags = *flags & !FLAGS_ALL | (r == size) as i32 | ((r == 0) as i32) << 6;
+    r
+}
+#[no_mangle]
+pub unsafe fn tzcnt16(_old: i32, v: i32) -> i32 { bit_count_result((v as u16).trailing_zeros() as i32, 16) }
+#[no_mangle]
+pub unsafe fn tzcnt32(_old: i32, v: i32) -> i32 { bit_count_result((v as u32).trailing_zeros() as i32, 32) }
+#[no_mangle]
+pub unsafe fn lzcnt16(_old: i32, v: i32) -> i32 { bit_count_result((v as u16).leading_zeros() as i32, 16) }
+#[no_mangle]
+pub unsafe fn lzcnt32(_old: i32, v: i32) -> i32 { bit_count_result((v as u32).leading_zeros() as i32, 32) }
 #[no_mangle]
 pub unsafe fn popcnt(v: i32) -> i32 {
     *flags_changed = 0;

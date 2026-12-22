@@ -957,11 +957,20 @@ pub unsafe fn trace64_dump() {
     TRACE64_POS = 0;
 }
 
+/// Interrupciones y excepciones entregadas (para saber si una instruccion ha terminado en una)
+pub static mut EXCEPTIONS_DELIVERED: u32 = 0;
+
 pub unsafe fn call_interrupt_vector(
     interrupt_nr: i32,
     is_software_int: bool,
     error_code: Option<i32>,
 ) {
+    EXCEPTIONS_DELIVERED = EXCEPTIONS_DELIVERED.wrapping_add(1);
+    // La entrega (pila del nucleo, IDT) ya no usa las direcciones de 32 bits de la instruccion
+    #[cfg(feature = "x86_64")]
+    {
+        crate::cpu::x86_64::COMPAT_EXEC = false;
+    }
     if INTERRUPT_RECURSION_DEPTH >= 3 {
         // Triple fault / unmapped stack during exception delivery: reset cleanly instead of stack overflow
         dbg_log!("Triple fault (recursive interrupt {:x}), resetting CPU", interrupt_nr);
@@ -2261,7 +2270,7 @@ pub unsafe fn translate_address_vaddr(
     is_instruction_fetch: bool,
 ) -> OrPageFault<PhysAddr> {
     #[cfg(feature = "x86_64")]
-    if is_long_mode_active() {
+    if is_long_mode_active() && !crate::cpu::x86_64::COMPAT_EXEC {
         return crate::paging::mmu64::translate_address64(
             address,
             for_writing,

@@ -169,7 +169,10 @@ const emulator = new V86({
 compatibilidad, incluido el salto entre 32 y 64 bits que usa WoW64 en Windows), con el JIT de 32 bits
 heredado de v86. La opción `jit32: false` lo desactiva.
 
-En modo de 32 bits, CPUID anuncia hasta SSE3: el intérprete y el JIT de 32 bits no tienen SSE4 ni AVX.
+Los programas de 32 bits disponen también de SSSE3, SSE4, AES, SHA, AVX, AVX2, FMA, F16C, BMI y XSAVE. Las
+ejecuta el intérprete de 64 bits, llamado desde el JIT de 32: funcionan, pero no están compiladas, y la primera
+vez que un sistema de 32 bits las usa se pagan unos 2 segundos. La opción `modern32: false` las oculta en CPUID
+y lo evita. El núcleo solo de 32 bits no las tiene.
 
 `make build/v86.wasm` genera un núcleo solo de 32 bits, de 2 MB en vez de 6,4.
 
