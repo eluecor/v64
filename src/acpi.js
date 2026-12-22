@@ -24,7 +24,8 @@ export function ACPI(cpu, bus)
     var io = cpu.io;
 
     var acpi = {
-        pci_id: 0x07 << 3,
+        // OVMF espera la gestion de energia donde la tiene PIIX4: 00:01.3
+        pci_id: cpu.is_uefi() ? 1 << 3 | 3 : 0x07 << 3,
         pci_space: [
             0x86, 0x80, 0x13, 0x71, 0x07, 0x00, 0x80, 0x02, 0x08, 0x00, 0x80, 0x06, 0x00, 0x00, 0x80, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -37,6 +38,12 @@ export function ACPI(cpu, bus)
 
     // 00:07.0 Bridge: Intel Corporation 82371AB/EB/MB PIIX4 ACPI (rev 08)
     cpu.devices.pci.register_device(acpi);
+    if(cpu.is_uefi())
+    {
+        const space = cpu.devices.pci.device_spaces[acpi.pci_id];
+        space[0x40 >> 2] = 0xB001;  // PMBA: los puertos de abajo
+        space[0x80 >> 2] = 1;       // PMIOSE
+    }
 
     this.timer_last_value = 0;
     this.timer_imprecision_offset = 0;

@@ -9,7 +9,7 @@ import path from "node:path";
 import { VIEWER_FILES } from "./host/pantalla.mjs";
 
 const root = path.join(import.meta.dir, ".."), target = process.argv[2];
-const assets = ["build/v86_64.wasm", "bios/seabios.bin", "bios/vgabios.bin", "tools/host/visor.html", ...VIEWER_FILES];
+const assets = ["build/v86_64.wasm", "bios/seabios.bin", "bios/vgabios.bin", "bios/ovmf.fd.gz", "tools/host/visor.html", ...VIEWER_FILES];
 const entry = path.join(root, "build/v64-empaquetado.mjs");
 const from = f => JSON.stringify(path.join(root, f));
 fs.writeFileSync(entry,

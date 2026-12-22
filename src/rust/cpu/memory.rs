@@ -93,9 +93,48 @@ pub fn in_mapped_range(addr: PhysAddr) -> bool {
     return addr >= 0xA0000 && addr < 0xC0000 || addr >= unsafe { *memory_size };
 }
 
-pub const VGA_LFB_ADDRESS: PhysAddr = 0xE0000000;
+/// Direccion de la memoria de video. Fija con SeaBIOS; UEFI la recoloca (ver vga.js)
+#[allow(non_upper_case_globals)]
+pub static mut VGA_LFB_ADDRESS: PhysAddr = 0xE0000000;
+#[no_mangle]
+pub unsafe fn svga_set_address(addr: u32) {
+    VGA_LFB_ADDRESS = addr;
+    crate::cpu::cpu::full_clear_tlb();
+}
+
+/// Memoria flash con el firmware UEFI, justo debajo de los 4 GB. Las lecturas se atienden aqui (el
+/// firmware ejecuta desde ella); las escrituras son ordenes a la flash y van a uefi.js.
+static mut FLASH_BASE: PhysAddr = 0;
+static mut FLASH_MEM: *mut u8 = ptr::null_mut();
+/// false mientras la flash devuelve su registro de estado en vez de los datos
+static mut FLASH_READABLE: bool = false;
+
+/// Reserva la memoria con la flash justo delante. Asi `mem8 + direccion` (modulo 2^32) cae en la flash para
+/// las direcciones de debajo de los 4 GB, y la lectura de instrucciones no necesita ninguna comprobacion.
+#[no_mangle]
+pub unsafe fn allocate_memory_with_flash(size: u32, flash_size: u32) -> u32 {
+    dbg_assert!(mem8.is_null() && flash_size & 0xFFF == 0);
+    let layout = alloc::Layout::from_size_align((flash_size + size) as usize, 0x1000).unwrap();
+    FLASH_MEM = alloc::alloc(layout);
+    FLASH_BASE = 0u32.wrapping_sub(flash_size);
+    FLASH_READABLE = true;
+    mem8 = FLASH_MEM.add(flash_size as usize);
+    mem8 as u32
+}
+#[no_mangle]
+pub unsafe fn flash_set_readable(readable: bool) { FLASH_READABLE = readable; }
+
+#[inline(always)]
+unsafe fn flash_ptr(addr: PhysAddr) -> Option<*mut u8> {
+    if FLASH_READABLE && addr >= FLASH_BASE {
+        Some(FLASH_MEM.offset((addr - FLASH_BASE) as isize))
+    }
+    else {
+        None
+    }
+}
 pub fn in_svga_lfb(addr: PhysAddr) -> bool {
-    addr >= VGA_LFB_ADDRESS && addr <= unsafe { VGA_LFB_ADDRESS + (vga_memory_size - 1) }
+    unsafe { addr.wrapping_sub(VGA_LFB_ADDRESS) < vga_memory_size }
 }
 
 fn in_apic_mmio_range(addr: PhysAddr) -> bool {
@@ -119,6 +158,9 @@ pub fn in_apic_or_ioapic_mmio_range(addr: PhysAddr) -> bool {
 #[no_mangle]
 pub fn read8(addr: PhysAddr) -> i32 {
     if in_mapped_range(addr) {
+        if let Some(p) = unsafe { flash_ptr(addr) } {
+            return unsafe { ptr::read_unaligned(p as *const u8) as i32 };
+        }
         if in_svga_lfb(addr) {
             unsafe { *vga_mem8.offset((addr - VGA_LFB_ADDRESS) as isize) as i32 }
         }
@@ -150,6 +192,9 @@ pub fn read8_no_mmap_check(addr: PhysAddr) -> i32 { unsafe { *mem8.offset(addr a
 #[no_mangle]
 pub fn read16(addr: PhysAddr) -> i32 {
     if in_mapped_range(addr) {
+        if let Some(p) = unsafe { flash_ptr(addr) } {
+            return unsafe { ptr::read_unaligned(p as *const u16) as i32 };
+        }
         if in_svga_lfb(addr) {
             unsafe {
                 ptr::read_unaligned(vga_mem8.offset((addr - VGA_LFB_ADDRESS) as isize) as *const u16)
@@ -171,6 +216,9 @@ pub fn read16_no_mmap_check(addr: PhysAddr) -> i32 {
 #[no_mangle]
 pub fn read32s(addr: PhysAddr) -> i32 {
     if in_mapped_range(addr) {
+        if let Some(p) = unsafe { flash_ptr(addr) } {
+            return unsafe { ptr::read_unaligned(p as *const i32) };
+        }
         if in_svga_lfb(addr) {
             unsafe {
                 ptr::read_unaligned(vga_mem8.offset((addr - VGA_LFB_ADDRESS) as isize) as *const i32)
@@ -202,6 +250,9 @@ pub fn read32_no_mmap_check(addr: PhysAddr) -> i32 {
 
 pub unsafe fn read64s(addr: PhysAddr) -> i64 {
     if in_mapped_range(addr) {
+        if let Some(p) = unsafe { flash_ptr(addr) } {
+            return unsafe { ptr::read_unaligned(p as *const i64) };
+        }
         if in_svga_lfb(addr) {
             ptr::read_unaligned(vga_mem8.offset((addr - VGA_LFB_ADDRESS) as isize) as *const i64)
         }
@@ -216,6 +267,9 @@ pub unsafe fn read64s(addr: PhysAddr) -> i64 {
 
 pub unsafe fn read128(addr: PhysAddr) -> reg128 {
     if in_mapped_range(addr) {
+        if let Some(p) = unsafe { flash_ptr(addr) } {
+            return unsafe { ptr::read_unaligned(p as *const reg128) };
+        }
         if in_svga_lfb(addr) {
             ptr::read_unaligned(vga_mem8.offset((addr - VGA_LFB_ADDRESS) as isize) as *const reg128)
         }

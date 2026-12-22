@@ -22,10 +22,10 @@ navegador, con un disco virtual que se conserva entre sesiones.
 
 ## 1. Preparar v64
 
-1. Descarga el repositorio (rama `fix/boot-linux`):
+1. Descarga el repositorio (rama `main`):
 
    ```
-   git clone -b fix/boot-linux https://github.com/eluecor/v64.git
+   git clone https://github.com/eluecor/v64.git
    cd v64
    ```
 

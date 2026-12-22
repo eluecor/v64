@@ -13,7 +13,7 @@ cp x/boot/vmlinuz-"$V" "$OUT/vmlinuz"; chmod 644 "$OUT/vmlinuz"
 R=$W/r; mkdir -p "$R"/{bin,sbin,proc,sys,dev,etc,tmp,root,mod,mnt}
 cp "$(find x -name busybox -type f | head -1)" "$R/bin/busybox"
 cp "$ROOT/tests/v64/linux/init" "$R/init"; chmod +x "$R/init"
-for m in netfs 9pnet 9pnet_virtio 9p isofs 8390 ne2k-pci; do
+for m in netfs 9pnet 9pnet_virtio 9p isofs 8390 ne2k-pci libahci ahci nvme-auth nvme-core nvme xhci-pci-renesas xhci-pci hid usbhid hid-generic; do
     f=$(find x -name "$m.ko*" | head -1)
     [ -n "$f" ] || continue   # incluido en el nucleo
     case $f in *.zst) zstd -qd "$f" -o "$R/mod/$m.ko" ;; *) cp "$f" "$R/mod/" ;; esac

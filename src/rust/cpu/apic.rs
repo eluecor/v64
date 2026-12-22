@@ -749,7 +749,8 @@ pub unsafe extern "C" fn apic_deliver_msi(addr: u32, data: u32) {
     let dest_apic_id = ((addr >> 12) & 0xFF) as u8;
     let dest_mode = ((addr >> 2) & 1) as u8;
     route(&mut get_apic(), vector, mode, is_level, dest_apic_id, dest_mode);
-    crate::cpu::cpu::handle_irqs_not_in_jit();
+    // Como las demas interrupciones: si llega a mitad de una instruccion, espera a que termine
+    crate::cpu::cpu::device_irq_changed_pub();
 }
 
 fn deliver(apic: &mut Apic, vector: u8, mode: u8, is_level: bool) {

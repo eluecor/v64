@@ -35,6 +35,7 @@ import { VirtIOBlk } from "./virtio_blk.js";
 import { NVMeController } from "./nvme.js";
 import { AHCIController } from "./ahci.js";
 import { XHCIController } from "./xhci.js";
+import { Flash, acpi_files, kernel_items } from "./uefi.js";
 import { HDAController } from "./hda.js";
 import { VGAScreen } from "./vga.js";
 import { VirtioBalloon } from "./virtio_balloon.js";
@@ -596,6 +597,7 @@ CPU.prototype.get_state = function()
     state[96] = this.devices.ahci;
     state[97] = this.devices.xhci;
     state[98] = this.devices.hda_audio;
+    state[99] = this.flash;
 
     return state;
 };
@@ -772,6 +774,7 @@ CPU.prototype.set_state = function(state)
     this.devices.nvme && state[95] && this.devices.nvme.set_state(state[95]);
     this.devices.ahci && state[96] && this.devices.ahci.set_state(state[96]);
     this.devices.xhci && state[97] && this.devices.xhci.set_state(state[97]);
+    this.flash && state[99] && this.flash.set_state(state[99]);
     this.devices.hda_audio && state[98] && this.devices.hda_audio.set_state(state[98]);
 
     this.fw_value = state[62];
@@ -1019,7 +1022,9 @@ CPU.prototype.create_memory = function(size, minimum_size)
 
     this.memory_size[0] = size;
 
-    const memory_offset = this.allocate_memory(size);
+    const memory_offset = (this.is_uefi() ?
+        this.wm.exports["allocate_memory_with_flash"](size, this.bios.main.byteLength) :
+        this.allocate_memory(size)) >>> 0;
 
     this.mem8 = view(Uint8Array, this.wasm_memory, memory_offset, size);
     this.mem32s = view(Uint32Array, this.wasm_memory, memory_offset, size >> 2);
@@ -1030,6 +1035,9 @@ CPU.prototype.create_memory = function(size, minimum_size)
  */
 CPU.prototype.init = function(settings, device_bus)
 {
+    this.bios.main = settings.bios;
+    this.bios.vga = settings.vga_bios;
+
     this.create_memory(
         settings.memory_size || 64 * 1024 * 1024,
         settings.initrd ? 64 * 1024 * 1024 : 1024 * 1024,
@@ -1069,12 +1077,16 @@ CPU.prototype.init = function(settings, device_bus)
     var io = new IO(this);
     this.io = io;
 
-    this.bios.main = settings.bios;
-    this.bios.vga = settings.vga_bios;
 
     this.load_bios();
 
-    if(settings.bzimage)
+    if(this.is_uefi())
+    {
+        const cpus = Math.max(1, Math.min(8, settings.smp_cpus | 0));
+        this.option_roms.push(...acpi_files(this.memory_size[0], cpus));
+        this.fw_items = settings.bzimage ? kernel_items(settings.bzimage, settings.initrd, settings.cmdline || "") : {};
+    }
+    else if(settings.bzimage)
     {
         const option_rom = load_kernel(this.mem8, settings.bzimage, settings.initrd, settings.cmdline || "");
 
@@ -1151,7 +1163,7 @@ CPU.prototype.init = function(settings, device_bus)
         }
         else if(value === FW_CFG_ID)
         {
-            this.fw_value = i32(0);
+            this.fw_value = i32(this.is_uefi() ? 1 : 0); // OVMF exige la version 1
         }
         else if(value === FW_CFG_RAM_SIZE)
         {
@@ -1159,11 +1171,11 @@ CPU.prototype.init = function(settings, device_bus)
         }
         else if(value === FW_CFG_NB_CPUS)
         {
-            this.fw_value = i32(1);
+            this.fw_value = i32(this.is_uefi() ? settings.smp_cpus || 1 : 1);
         }
         else if(value === FW_CFG_MAX_CPUS)
         {
-            this.fw_value = i32(1);
+            this.fw_value = i32(this.is_uefi() ? settings.smp_cpus || 1 : 1);
         }
         else if(value === FW_CFG_BOOT_MENU)
         {
@@ -1208,6 +1220,10 @@ CPU.prototype.init = function(settings, device_bus)
         {
             const i = value - FW_CFG_FILE_START;
             this.fw_value = this.option_roms[i].data;
+        }
+        else if(this.fw_items && this.fw_items[value])
+        {
+            this.fw_value = this.fw_items[value];
         }
         else
         {
@@ -1269,7 +1285,9 @@ CPU.prototype.init = function(settings, device_bus)
         this.devices.fdc = new FloppyController(this, settings.fda, settings.fdb);
 
         const ide_config = [[undefined, undefined], [undefined, undefined]];
-        if(settings.hda)
+        // con AHCI o NVMe, el disco va solo en ese controlador (en dos a la vez, el sistema lo corromperia)
+        const hda_elsewhere = settings.ahci && !settings.ahci_disk || settings.nvme && !settings.nvme_disk;
+        if(settings.hda && !hda_elsewhere)
         {
             ide_config[0][0] = { buffer: settings.hda };
             ide_config[0][1] = { buffer: settings.hdb };
@@ -1323,7 +1341,7 @@ CPU.prototype.init = function(settings, device_bus)
         }
         if(settings.xhci)
         {
-            this.devices.xhci = new XHCIController(this);
+            this.devices.xhci = new XHCIController(this, device_bus);
         }
         if(settings.hda_audio)
         {
@@ -1772,6 +1790,11 @@ CPU.prototype.fill_cmos = function(rtc, settings)
     if(settings.fastboot) rtc.cmos_write(0x3f, 0x01);
 };
 
+CPU.prototype.is_uefi = function()
+{
+    return !!this.bios.main && this.bios.main.byteLength > 0x100000;
+};
+
 CPU.prototype.load_bios = function()
 {
     var bios = this.bios.main;
@@ -1787,30 +1810,13 @@ CPU.prototype.load_bios = function()
 
     // load bios (SeaBIOS <= 1MB in low RAM, or UEFI/OVMF > 1MB mapped at 4GB - size)
     var data = new Uint8Array(bios);
-    if(bios.byteLength > 0x100000)
+    if(this.is_uefi())
     {
-        var pflash_base = (0x100000000 - bios.byteLength) >>> 0;
-        var pflash = new Uint8Array(data);
-        this.io.mmap_register(pflash_base, bios.byteLength,
-            addr => pflash[(addr - pflash_base) >>> 0],
-            (addr, value) => { pflash[(addr - pflash_base) >>> 0] = value & 0xFF; },
-            addr =>
-            {
-                var off = (addr - pflash_base) >>> 0;
-                return (pflash[off] | (pflash[off + 1] << 8) | (pflash[off + 2] << 16) | (pflash[off + 3] << 24)) | 0;
-            },
-            (addr, value) =>
-            {
-                var off = (addr - pflash_base) >>> 0;
-                pflash[off] = value & 0xFF;
-                pflash[off + 1] = (value >>> 8) & 0xFF;
-                pflash[off + 2] = (value >>> 16) & 0xFF;
-                pflash[off + 3] = (value >>> 24) & 0xFF;
-            }
-        );
-        this.write_blob(pflash.subarray(bios.byteLength - 0x20000), 0xE0000);
+        if(!this.flash) this.flash = new Flash(this, data);
+        // el procesador empieza en F000:FFF0
+        this.write_blob(this.flash.data().subarray(data.length - 0x20000), 0xE0000);
+        return;
     }
-    else
     {
         var start = 0x100000 - bios.byteLength;
         this.write_blob(data, start);

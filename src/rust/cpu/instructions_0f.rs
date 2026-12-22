@@ -1294,7 +1294,6 @@ pub unsafe fn instr_0F30() {
                 "Changing APIC address not supported"
             );
             #[cfg(not(feature = "x86_64"))]
-            #[cfg(not(feature = "x86_64"))]
             dbg_assert!(low & IA32_APIC_BASE_EXTD == 0, "x2apic not supported");
             #[cfg(feature = "x86_64")]
             apic::set_x2apic_enabled(low & IA32_APIC_BASE_EXTD != 0);
@@ -1527,6 +1526,13 @@ pub unsafe fn instr_0F32() {
                 low = APIC_MEM_ADDRESS as i32;
                 if *apic_enabled {
                     low |= IA32_APIC_BASE_EN
+                }
+                #[cfg(not(feature = "x86_64"))]
+                let bsp = true;
+                #[cfg(feature = "x86_64")]
+                let bsp = crate::cpu::smp::current_apic_id() == 0;
+                if bsp {
+                    low |= IA32_APIC_BASE_BSP
                 }
                 #[cfg(feature = "x86_64")]
                 if apic::is_x2apic_enabled() {

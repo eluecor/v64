@@ -13,6 +13,7 @@ y dispositivos en JavaScript. Responde al usuario en español.
 | JIT de 32 bits (heredado de v86) | `src/rust/jit.rs`, `codegen.rs`, `jit_instructions.rs` |
 | APIC, IOAPIC, varias vCPU | `src/rust/cpu/apic.rs`, `ioapic.rs`, `smp.rs` |
 | ACPI, IDE, VGA, PCI | `src/acpi.js`, `src/ide.js`, `src/vga.js`, `src/pci.js` |
+| SATA, NVMe, USB, UEFI | `src/ahci.js`, `src/nvme.js`, `src/xhci.js`, `src/uefi.js` |
 | Máquina fuera del navegador | `tools/v64-node.mjs`, `tools/host/` |
 
 ## Compilar y probar
@@ -82,8 +83,16 @@ Cuando falle, por este orden:
 - **CPUID:** no anuncies nada que no esté completo, también en XSAVE y en 32 bits. El sistema lo usará.
 - **Interrupciones:** Linux y Windows duermen con `sti; hlt`. Las interrupciones pendientes se atienden justo
   tras la instrucción que sigue a STI (`STI_SHADOW`).
+- **MMIO en JavaScript:** las direcciones llegan con signo; usa `addr - base >>> 0`.
+- **Vistas de la memoria de wasm:** si crece, dejan de valer. No las guardes; créalas en cada uso.
+- **Zonas para llamadas y retornos:** probado y descartado (menos de un 1 % de despachos menos).
 - **Tiempo:** el reloj del invitado es el real. Una pausa larga del emulador hace saltar plazos.
 - No ejecutes dos máquinas a la vez en equipos con poca memoria, y mide siempre alternando versiones.
+
+## ReactOS
+
+Arranca desde su CD hasta el escritorio (32 bits, compatible con NT 5.2), con red por DHCP:
+`node tools/v64-node.mjs --mem 1024 --cd bootcd.iso --screen`. Escribe sus mensajes de depuración por COM1.
 
 ## Estado de Windows 7 x64
 

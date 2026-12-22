@@ -245,10 +245,13 @@ export function VGAScreen(cpu, bus, screen, vga_memory_size)
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf4, 0x1a, 0x00, 0x11,
         0x00, 0x00, 0xbe, 0xfe, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
+    this.lfb_address = VGA_LFB_ADDRESS;
     this.pci_id = 0x12 << 3;
     this.pci_bars = [
         {
             size: this.vga_memory_size,
+            // SeaBIOS y su VGA BIOS cuentan con la direccion fija; UEFI la recoloca
+            on_remap: cpu.is_uefi() ? (from, to) => this.set_lfb_address(to) : undefined,
         },
     ];
 
@@ -368,6 +371,9 @@ export function VGAScreen(cpu, bus, screen, vga_memory_size)
 
     io.register_write(0x1CF, this, undefined, this.port1CF_write);
     io.register_read(0x1CF, this, undefined, this.port1CF_read);
+    // el mismo registro, alineado: es el que usa el controlador de video de OVMF
+    io.register_write(0x1D0, this, undefined, this.port1CF_write);
+    io.register_read(0x1D0, this, undefined, this.port1CF_read);
 
 
     const vga_offset = cpu.svga_allocate_memory(this.vga_memory_size) >>> 0;
@@ -394,6 +400,13 @@ export function VGAScreen(cpu, bus, screen, vga_memory_size)
 
     cpu.devices.pci.register_device(this);
 }
+
+/** UEFI recoloca la memoria de video */
+VGAScreen.prototype.set_lfb_address = function(address)
+{
+    this.lfb_address = address >>> 0;
+    this.cpu.wm.exports["svga_set_address"](this.lfb_address);
+};
 
 VGAScreen.prototype.get_state = function()
 {
@@ -464,12 +477,14 @@ VGAScreen.prototype.get_state = function()
     state[62] = this.dac_mask;
     state[63] = this.character_map_select;
     state[64] = this.font_page_ab_enabled;
+    state[65] = this.lfb_address;
 
     return state;
 };
 
 VGAScreen.prototype.set_state = function(state)
 {
+    if(state[65] !== undefined && state[65] !== this.lfb_address) this.set_lfb_address(state[65]);
     this.vga_memory_size = state[0];
     this.cursor_address = state[1];
     this.cursor_scanline_start = state[2];
@@ -574,7 +589,7 @@ VGAScreen.prototype.vga_memory_read = function(addr)
     if(this.svga_enabled)
     {
         // vbe banked mode (accessing svga memory through the regular vga memory range)
-        return this.cpu.read8((addr - 0xA0000 | this.svga_bank_offset) + VGA_LFB_ADDRESS | 0);
+        return this.cpu.read8((addr - 0xA0000 | this.svga_bank_offset) + this.lfb_address | 0);
     }
 
     var memory_space_select = this.miscellaneous_graphics_register >> 2 & 0x3;
@@ -648,7 +663,7 @@ VGAScreen.prototype.vga_memory_write = function(addr, value)
     if(this.svga_enabled)
     {
         // vbe banked mode (accessing svga memory through the regular vga memory range)
-        this.cpu.write8((addr - 0xA0000 | this.svga_bank_offset) + VGA_LFB_ADDRESS | 0, value);
+        this.cpu.write8((addr - 0xA0000 | this.svga_bank_offset) + this.lfb_address | 0, value);
         return;
     }
 

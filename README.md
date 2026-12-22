@@ -22,7 +22,7 @@ Conserva el frontend, bus de dispositivos y núcleo de 32 bits de `v86`, añadie
 ### SMP, ACPI, PCIe y Firmware
 - **SMP hasta 8 vCPUs** (`src/rust/cpu/smp.rs`): `INIT`/`SIPI`, bancos APIC por vCPU, planificación en `HLT` y por quantum (`schedule_next_vcpu`), e instalación de tablas ACPI (`RSDP`, `XSDT`, `FADT`, `MADT`, `MCFG`).
 - **PCIe ECAM (`0xE000_0000`)**, **BARs de 32/64 bits** con reubicación dinámica MMIO en navegador (`src/pci.js`, `src/io.js`), **PCI MSI** y **MSI-X** entregando vectores directamente al LAPIC (`apic_deliver_msi`).
-- **Firmware**: compatible con **SeaBIOS** y **UEFI / OVMF (`pflash`)** (mapeo automático para imágenes `> 1 MB` en navegador y `--uefi` en `v64-native`).
+- **Firmware**: compatible con **SeaBIOS** y **UEFI / OVMF (`pflash`)** (memoria flash con variables, `src/uefi.js`; `--uefi` en el lanzador).
 
 ### Dispositivos modernos (Navegador + Nativo)
 | Dispositivo | Navegador (JS + WASM) | Nativo (`v64-native`) | Notas |
@@ -118,6 +118,11 @@ guarda su contenido.
 - **Discos con capas.** `--disk base.img --layer cambios.capa` guarda solo los cambios y no toca el
   base, así que varias máquinas pueden partir del mismo. No modifiques el base después de crear capas:
   v64 lo detecta y no arranca. `--flatten nuevo.img` junta las dos cosas.
+
+- **UEFI.** `--uefi` arranca con OVMF (incluido) en vez de la BIOS y `--uefi-vars vars.fd` conserva sus
+  variables. Con `--kernel` también arranca Linux directamente.
+- **Otros dispositivos.** `--disk-bus ahci` (SATA) o `--disk-bus nvme`, y `--usb` para añadir teclado y tableta USB.
+  Desde un disco NVMe solo se arranca con `--uefi`. AHCI trabaja sin NCQ.
 
 En el navegador, `v64.html` también admite una carpeta como CD, y la red funciona con el puente
 `bun tools/v64-red.mjs` abierto (`ws://127.0.0.1:8086` en «Puente de red»).
