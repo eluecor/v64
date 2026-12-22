@@ -443,6 +443,13 @@ static mut HOT64_CNT: [u16; 1 << 16] = [0; 1 << 16];
 #[cfg(feature = "x86_64")]
 pub const JIT64_TARGET_THRESHOLD: u16 = 50;
 
+/// Si el flujo de control ha entrado alguna vez por esta direccion (aproximado)
+#[cfg(feature = "x86_64")]
+pub unsafe fn jit64_target_seen(phys_addr: u32, is_user: bool) -> bool {
+    let key = phys_addr ^ (is_user as u32) << 31;
+    HOT64_TAG[((key.wrapping_mul(0x9E37_79B1)) >> 16) as usize] == key
+}
+
 #[cfg(feature = "x86_64")]
 pub unsafe fn jit64_note_target(rip: u64, is_user: bool) {
     if JIT_DISABLED {

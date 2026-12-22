@@ -9,7 +9,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
 
-const VIEWER_FILES = new Set(["src/browser/screen.js", "src/browser/keyboard.js", "src/browser/mouse.js", "src/browser/webgl_screen.js",
+export const VIEWER_FILES = new Set(["src/browser/screen.js", "src/browser/keyboard.js", "src/browser/mouse.js", "src/browser/webgl_screen.js",
     "src/bus.js", "src/lib.js", "src/log.js", "src/const.js"]);
 
 // vga.js solo crea su imagen si existe ImageData
@@ -165,7 +165,7 @@ const is_input = m => Array.isArray(m) && INPUT.has(m[0]) &&
     (typeof m[1] === "number" || Array.isArray(m[1]) && m[1].length <= 4 && m[1].every(x => ["number", "boolean"].includes(typeof x)));
 
 /** @return {Promise<string>} direccion que hay que abrir */
-export function serve_screen(emulator, screen, port, root)
+export function serve_screen(emulator, screen, port, asset)
 {
     const key = crypto.randomBytes(16).toString("hex");
     const vga = () => emulator.v86.cpu.devices.vga;
@@ -189,14 +189,14 @@ export function serve_screen(emulator, screen, port, root)
         if(!/^(127\.0\.0\.1|localhost):\d+$/.test(req.headers.host || "")) { res.writeHead(403).end(); return; }
         if(VIEWER_FILES.has(file) && req.method === "GET")
         {
-            res.writeHead(200, { "Content-Type": "text/javascript", "Cache-Control": "no-store" }).end(fs.readFileSync(path.join(root, file)));
+            res.writeHead(200, { "Content-Type": "text/javascript", "Cache-Control": "no-store" }).end(fs.readFileSync(asset(file)));
             return;
         }
         if(u.searchParams.get("clave") !== key) { res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" }).end("Abre la dirección completa que muestra v64 al arrancar."); return; }
         if(u.pathname === "/" && req.method === "GET")
         {
             res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" })
-                .end(fs.readFileSync(path.join(root, "tools/host/visor.html")));
+                .end(fs.readFileSync(asset("tools/host/visor.html")));
         }
         else if(u.pathname === "/pantalla" && req.method === "GET")
         {

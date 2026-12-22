@@ -17,7 +17,9 @@ import { Nat } from "./host/red.mjs";
 
 globalThis.DEBUG = false;
 const ROOT = path.join(path.dirname(url.fileURLToPath(import.meta.url)), "..");
-const HELP = `Uso: node tools/v64-node.mjs [opciones]
+// En el ejecutable unico (tools/empaquetar.mjs) los archivos del proyecto van dentro
+const asset = f => globalThis.V64_ASSETS?.[f] || path.join(ROOT, f);
+const HELP = `Uso: ${globalThis.V64_ASSETS ? "v64" : "node tools/v64-node.mjs"} [opciones]
  Arranque
   --kernel FICHERO   nucleo Linux (bzImage)   --initrd FICHERO   --cmdline TEXTO
   --cd RUTA          ISO en el CD-ROM (arranca primero del CD), o una carpeta como CD de datos
@@ -104,12 +106,12 @@ if(args.flatten)
 const { V86 } = await import("../src/browser/starter.js");
 const cd_folder = args.cd && fs.statSync(args.cd).isDirectory();
 const options = {
-    wasm_path: args.wasm || path.join(ROOT, "build/v86_64.wasm"),
+    wasm_path: args.wasm || asset("build/v86_64.wasm"),
     memory_size: (parseInt(args.mem, 10) || 1024) << 20,
     vga_memory_size: 16 << 20,
     acpi: !args["no-acpi"],
-    bios: { buffer: read(path.join(ROOT, "bios/seabios.bin")) },
-    vga_bios: { buffer: read(path.join(ROOT, "bios/vgabios.bin")) },
+    bios: { buffer: read(asset("bios/seabios.bin")) },
+    vga_bios: { buffer: read(asset("bios/vgabios.bin")) },
     boot_order: args.cd && !cd_folder ? 0x213 : 0x201,
     smp_cpus: parseInt(args.cpus, 10) || 1,
     disable_speaker: true,
@@ -170,7 +172,7 @@ if(args.keys)
     }, 500).unref();
 }
 if(serve_screen) emulator.add_listener("emulator-ready", () => {
-    serve_screen(emulator, screen, args.screen, ROOT).then(
+    serve_screen(emulator, screen, args.screen, asset).then(
         u => process.stderr.write(`\r\n[v64] Pantalla: ${u}\r\n`),
         e => process.stderr.write(`\r\n[v64] No se pudo abrir la pantalla: ${e.message}\r\n`));
 });

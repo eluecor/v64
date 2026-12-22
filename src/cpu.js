@@ -1050,6 +1050,16 @@ CPU.prototype.init = function(settings, device_bus)
         this.wm.exports["jit32_set_mode"](settings.jit32 === true ? 2 : settings.jit32 | 0);
     }
 
+    // Depuracion del JIT de 64 bits (ver AGENTS.md)
+    if(settings.jit64_disable && this.wm.exports["jit64_set_disable_mask"])
+    {
+        this.wm.exports["jit64_set_disable_mask"](settings.jit64_disable);
+    }
+    if(settings.jit64_verify && this.wm.exports["jit64_set_verify"])
+    {
+        this.wm.exports["jit64_set_verify"](1);
+    }
+
     settings.cpuid_level && this.set_cpuid_level(settings.cpuid_level);
 
     this.acpi_enabled[0] = +settings.acpi;

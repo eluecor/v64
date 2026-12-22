@@ -37,11 +37,26 @@ pub fn allocate_memory(size: u32) -> u32 {
     };
     dbg_log!("Allocate memory size={}m", size >> 20);
     let layout = alloc::Layout::from_size_align(size as usize, 0x1000).unwrap();
-    let ptr = unsafe { alloc::alloc(layout) as u32 };
+    #[cfg(not(feature = "native"))]
     unsafe {
-        mem8 = ptr as *mut u8;
-    };
-    ptr
+        mem8 = alloc::alloc(layout);
+        mem8 as u32
+    }
+    // En nativo, por debajo de 4 GB: las TLB guardan direcciones del anfitrion en 32 bits
+    #[cfg(feature = "native")]
+    unsafe {
+        extern "C" {
+            fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        }
+        const LOW: *mut u8 = 0x1000_0000 as *mut u8;
+        // PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE. La direccion es una sugerencia
+        mem8 = mmap(LOW, layout.size(), 3, 0x2 | 0x20 | 0x4000, -1, 0);
+        assert!(
+            mem8 as usize != usize::MAX && mem8 as usize + layout.size() <= 1 << 32,
+            "No hay memoria libre por debajo de 4 GB"
+        );
+        mem8 as u32
+    }
 }
 
 #[no_mangle]

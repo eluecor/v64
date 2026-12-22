@@ -31,6 +31,8 @@ node tests/v64/smoke/prueba.mjs        # ~3 min; admite un filtro: ... prueba.mj
   `tests/v64/difftest/gen.py` (64 bits) o `gen32.py` (32 bits) y su resultado, sacado de una CPU real, a
   `esperado.txt` o `esperado32.txt`.
 
+`V64_EXE=build/v64 node tests/v64/smoke/prueba.mjs` prueba el ejecutable de `tools/empaquetar.mjs`.
+
 ## Depurar un sistema operativo sin nadie delante (p. ej. Windows 7)
 
 La ISO la pone el usuario. No la busques ni la descargues.
@@ -73,6 +75,10 @@ Cuando falle, por este orden:
   32 bits las reconoce en `analysis::skip_modern`, que debe calcular bien su longitud. Una función nueva que lea
   registros desde el JIT de 32 bits necesita que antes se vuelquen a memoria.
 - **Instrucciones SSE/VEX nuevas:** pasa `tests/v64/difftest/barrido.c`, que compara todos los opcodes.
+- **Zonas del JIT de 64 bits:** un salto condicional a otro punto de la misma página sigue dentro de la función
+  (`emit_zone_exit`). Cada tramo empieza con los registros en memoria y solo se salta hacia delante, salvo a su
+  propio inicio o al del bloque. El bit 31 de `JIT64_DISABLE_MASK` las apaga.
+- **`v64-native`** no arranca ningún sistema; el ejecutable utilizable es el de `tools/empaquetar.mjs`.
 - **CPUID:** no anuncies nada que no esté completo, también en XSAVE y en 32 bits. El sistema lo usará.
 - **Interrupciones:** Linux y Windows duermen con `sti; hlt`. Las interrupciones pendientes se atienden justo
   tras la instrucción que sigue a STI (`STI_SHADOW`).

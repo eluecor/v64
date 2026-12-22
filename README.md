@@ -1,6 +1,6 @@
 # v64
 
-**v64** es una expansión de [v86 (copy.sh)](https://github.com/copy/v86) diseñada para ejecutar sistemas operativos modernos de **64 bits (x86-64)** tanto en el **navegador (WebAssembly + JavaScript)** como en un **host nativo (`v64-native`)**.
+**v64** es una expansión de [v86 (copy.sh)](https://github.com/copy/v86) diseñada para ejecutar sistemas operativos modernos de **64 bits (x86-64)** tanto en el **navegador (WebAssembly + JavaScript)** como **fuera de él**, con Bun, Node.js o un único ejecutable.
 
 Conserva el frontend, bus de dispositivos y núcleo de 32 bits de `v86`, añadiendo soporte completo de Long Mode, compilador JIT64 (`x86-64 -> Wasm`), SMP multi-núcleo y controladores PCIe modernos.
 
@@ -65,7 +65,8 @@ Cada `push` a `main` ejecuta [`.github/workflows/ci.yml`](.github/workflows/ci.y
 2. Regenera las tablas de instrucciones (`src/rust/gen/*.rs`).
 3. Compila `build/v86_64.wasm` enlazando `softfloat` y `zstd` con `clang`.
 4. Compila el binario nativo `build/release/v64-native`.
-5. Publica el artefacto **`v64-artifacts`** en la pestaña **Actions**.
+5. Crea los ejecutables únicos para Linux y Windows, y prueba el de Linux.
+6. Publica los artefactos **`v64-artifacts`** y **`v64-ejecutables`** en la pestaña **Actions**.
 
 ### 2. Compilación local (Linux / WSL)
 Requisitos: `rustup` (target `wasm32-unknown-unknown`), `clang`, `make` y `node`.
@@ -94,6 +95,11 @@ bun tools/v64-node.mjs --disk ubuntu.img --kernel vmlinuz --cmdline "console=tty
 bun tools/v64-node.mjs --cd instalador.iso --disk disco.img --size 20G --screen
 bun tools/v64-node.mjs --help
 ```
+
+**Un solo ejecutable.** `bun tools/empaquetar.mjs` crea `build/v64` (unos 170 MB) con el núcleo, las BIOS y el
+motor de Bun dentro. Tiene el mismo JIT y las mismas opciones, y no hay que instalar nada ni ser
+administrador: `v64 --cd instalador.iso --disk disco.img --size 20G --screen`. `bun tools/empaquetar.mjs bun-windows-x64`
+crea `build/v64.exe`, **sin probar todavía en Windows**.
 
 La consola serie sale en el terminal: `Ctrl+A` `X` sale y `Ctrl+A` `S` guarda el estado en `--state`;
 la siguiente ejecución continúa desde ahí. No uses el disco por otro lado entre medias: el estado no
@@ -126,13 +132,13 @@ programas bajó de 16 a 12 s. Para Xfce, ver `tools/xfce-ligero.sh`.
 
 ```bash
 bash tests/v64/smoke/preparar.sh       # descarga un núcleo de Ubuntu y prepara build/smoke
-bun tests/v64/smoke/prueba.mjs         # CPU (1218 casos de 64 bits y 245 de 32), varias vCPU, estado, discos, red y carpetas
+bun tests/v64/smoke/prueba.mjs         # CPU (1221 casos de 64 bits y 424 de 32), varias vCPU, estado, discos, red y carpetas
 ```
 
 ### En modo nativo (`v64-native`)
 
-> Solo intérprete (sin JIT) y necesita `root` en Linux: usa direcciones bajas de memoria que el
-> sistema reserva. Para una cuenta normal, usa Bun o Node.js (apartado anterior).
+> **No arranca todavía ningún sistema.** Es un intérprete en Rust sin JIT, IDE ni VGA. Ya no falla al
+> empezar ni necesita `root`, pero se cae durante la BIOS. Usa el ejecutable único de más arriba.
 ```bash
 # Arranque con SeaBIOS, 4 vCPUs, 512 MB RAM y disco
 ./build/release/v64-native --mem-mb 512 --cpus 4 --bios bios/seabios.bin --disk disco.img

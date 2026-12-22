@@ -57,6 +57,20 @@ jobs:
         timeout-minutes: 20
         run: bun tests/v64/smoke/prueba.mjs
 
+      - name: Single-file executables (Linux and Windows)
+        run: |
+          bun tools/empaquetar.mjs
+          bun tools/empaquetar.mjs bun-windows-x64
+          V64_EXE=$PWD/build/v64 node tests/v64/smoke/prueba.mjs "CPU de 64"
+
+      - name: Upload executables
+        uses: actions/upload-artifact@v4
+        with:
+          name: v64-ejecutables
+          path: |
+            build/v64
+            build/v64.exe
+
       - name: Build native binary (v64-native)
         run: CARGO_PROFILE_RELEASE_LTO=false cargo build --release --bin v64-native --features "native x86_64"
 

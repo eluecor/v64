@@ -45,8 +45,11 @@ fn main() {
     }
 
     unsafe {
+        v86::native_host::init();
         let mem_bytes = mem_mb.saturating_mul(1024 * 1024);
-        let mem_ptr = v86::cpu::memory::allocate_memory(mem_bytes) as *mut u8;
+        v86::cpu::memory::allocate_memory(mem_bytes);
+        let mem_ptr = v86::cpu::memory::mem8;
+        *v86::cpu::global_pointers::memory_size = mem_bytes;
         v86::cpu::smp::set_smp_cpus(cpus);
 
         if let Some(path) = disk_path {

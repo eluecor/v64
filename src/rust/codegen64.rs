@@ -1081,6 +1081,24 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
     builder.load_fixed_i64((&raw const crate::jit::JIT64_INVALIDATIONS) as u32);
     LOOP_INV0 = Some(builder.set_new_local_i64());
     LOOP_LABEL = Some(builder.loop_void());
+    // Zona: los saltos condicionales a otro punto ya visitado de la pagina no salen de la funcion,
+    // saltan hacia delante a un tramo propio (`ZONE`), que empieza como un bloque nuevo: registros
+    // en memoria y flags materializados. El primer tramo es el bloque de mas adentro.
+    ZONE_LEN = 0;
+    ZONE_CUR = 0;
+    ZONE_USER = cpl3;
+    ZONE_PAGE = page_base;
+    ZONE_RIP_PAGE = rip & !0xFFF;
+    let zone_max = if crate::jit::JIT64_DISABLE_MASK & (1 << 31) != 0 { 0 } else { ZONE_MAX };
+    ZONE_CAP = zone_max;
+    for k in (0..zone_max).rev() {
+        ZONE_LABEL[k] = Some(builder.block_void());
+    }
+    TRACE_RIP0 = rip;
+    TRACE_LABEL = LOOP_LABEL;
+    let mut total = 0u32;
+    let mut total_interp = 0u32;
+    let mut limit = 160u32;
     let chain = crate::jit::JIT64_DISABLE_MASK & (1 << 28) == 0;
 
     // Seguir por dentro de la pagina: saltos directos en cualquier sentido, llamadas y sus
@@ -1092,8 +1110,11 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
     let mut calls: Vec<(u64, u32)> = Vec::new();
 
     let mut n_interp = 0u32;
+    let mut main_exit = 8;
+    'zone: loop {
+
     LAST_BLOCK_EXIT = 8;
-    'outer: while count + n_interp < 160 && page_off < 0xFF0 {
+    'outer: while count + n_interp < limit && page_off < 0xFF0 {
         CUR_INSTR_RIP = cur_rip;
         let count_before = count;
         let mut normal = false;
@@ -2108,7 +2129,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 builder.add_i64();
                 regs.set_i64(builder, 4);
                 let rip_addr = (&CPU64.rip as *const u64) as u32;
-                if let Some((ret_rip, ret_off)) = calls.pop().filter(|_| count + n_interp + 1 < 160) {
+                if let Some((ret_rip, ret_off)) = calls.pop().filter(|_| count + n_interp + 1 < limit) {
                     // retorno de una llamada seguida dentro del bloque: si la direccion leida de
                     // la pila es la esperada, continuar tras la llamada; si no, salir hacia ella
                     builder.get_local_i64(&target_loc);
@@ -2181,16 +2202,11 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 off += 1;
                 let next_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
                 let taken_rip = next_rip.wrapping_add(disp as u64);
-                if chain && off < 0xFF0 && count + n_interp + 1 < 160 {
+                if chain && off < 0xFF0 && count + n_interp + 1 < limit {
                     // salida lateral (o salto atras al inicio) y seguir por el camino no tomado
                     emit_cc(builder, op - 0x70);
                     builder.if_void();
-                    if taken_rip == BLOCK_RIP0 {
-                        emit_back_edge(builder, &regs, count + 1);
-                    }
-                    else {
-                        emit_side_exit(builder, &regs, taken_rip, count + 1);
-                    }
+                    emit_zone_exit(builder, &regs, taken_rip, count + 1);
                     builder.block_end();
                     count += 1;
                     cur_rip = next_rip;
@@ -2223,15 +2239,10 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                     off += 4;
                     let next_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
                     let taken_rip = next_rip.wrapping_add(disp as u64);
-                    if chain && off < 0xFF0 && count + n_interp + 1 < 160 {
+                    if chain && off < 0xFF0 && count + n_interp + 1 < limit {
                         emit_cc(builder, op2 - 0x80);
                         builder.if_void();
-                        if taken_rip == BLOCK_RIP0 {
-                            emit_back_edge(builder, &regs, count + 1);
-                        }
-                        else {
-                            emit_side_exit(builder, &regs, taken_rip, count + 1);
-                        }
+                        emit_zone_exit(builder, &regs, taken_rip, count + 1);
                         builder.block_end();
                         count += 1;
                         cur_rip = next_rip;
@@ -2682,9 +2693,9 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 let next_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
                 let target = next_rip.wrapping_add(disp as u64);
                 let tgt_off = off as i64 + disp;
-                if chain && target == BLOCK_RIP0 {
+                if chain && (target == BLOCK_RIP0 || target == TRACE_RIP0) {
                     // salto atras al inicio del bloque: bucle sin pasar por el despachador
-                    emit_back_edge(builder, &regs, count + 1);
+                    emit_zone_exit(builder, &regs, target, count + 1);
                     count += 1;
                     cur_rip = target;
                     rip_already_written = true;
@@ -2695,7 +2706,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                     && (disp > 0 || follow && tgt_off >= 0
                         && visited[(tgt_off >> 6) as usize & 63] & 1 << (tgt_off & 63) == 0)
                     && tgt_off < 0xFF0
-                    && count + n_interp + 1 < 160
+                    && count + n_interp + 1 < limit
                 {
                     // destino en la misma pagina: seguir compilando alli
                     count += 1;
@@ -2719,9 +2730,9 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                 let next_rip = cur_rip.wrapping_add(off.wrapping_sub(page_off) as u64);
                 let target = next_rip.wrapping_add(disp as u64);
                 let tgt_off = off as i64 + disp;
-                if chain && target == BLOCK_RIP0 {
+                if chain && (target == BLOCK_RIP0 || target == TRACE_RIP0) {
                     // salto atras al inicio del bloque: bucle sin pasar por el despachador
-                    emit_back_edge(builder, &regs, count + 1);
+                    emit_zone_exit(builder, &regs, target, count + 1);
                     count += 1;
                     cur_rip = target;
                     rip_already_written = true;
@@ -2732,7 +2743,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
                     && (disp > 0 || follow && tgt_off >= 0
                         && visited[(tgt_off >> 6) as usize & 63] & 1 << (tgt_off & 63) == 0)
                     && tgt_off < 0xFF0
-                    && count + n_interp + 1 < 160
+                    && count + n_interp + 1 < limit
                 {
                     // destino en la misma pagina: seguir compilando alli
                     count += 1;
@@ -2807,19 +2818,19 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
         page_off = insn_start + len;
     }
 
-    CUR_REGS = std::ptr::null();
-    LAST_BLOCK_INTERP = n_interp;
-    if count == 0 && n_interp == 0 {
-        return 0;
-    }
-    if count == 0 && n_interp == 1 && rip_already_written {
+    total += count;
+    total_interp += n_interp;
+    if ZONE_CUR == 0 {
         // un bloque de una sola instruccion interpretada no aporta nada
-        return 0;
+        if count == 0 && (n_interp == 0 || n_interp == 1 && rip_already_written) {
+            CUR_REGS = std::ptr::null();
+            LAST_BLOCK_INTERP = n_interp;
+            return 0;
+        }
+        main_exit = LAST_BLOCK_EXIT;
     }
 
     regs.flush_and_free(builder);
-    builder.block_end(); // fin del `loop` del bloque
-
     if !rip_already_written {
         // Update CPU64.rip = cur_rip
         let rip_addr = (&CPU64.rip as *const u64) as u32;
@@ -2827,14 +2838,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
         emit_rip(builder, cur_rip);
         builder.store_aligned_i64(0);
     }
-
-    // Update *instruction_counter += count
-    let ic_addr = instruction_counter as u32;
-    builder.const_i32(ic_addr as i32);
-    builder.load_fixed_i32(ic_addr);
-    builder.const_i32(count as i32);
-    builder.add_i32();
-    builder.store_aligned_i32(0);
+    emit_ic_add(builder, count);
 
     // 7: instruccion interpretada que corta el bloque (syscall, iret, sti, hlt...): puede cambiar
     // de modo o de nivel de privilegio, asi que la siguiente la decide el bucle principal
@@ -2844,6 +2848,39 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
     else {
         emit_chain_exit(builder);
     }
+    if ZONE_CUR != 0 {
+        builder.block_end(); // `loop` del tramo
+    }
+    if ZONE_CUR == ZONE_LEN {
+        break 'zone;
+    }
+    // Siguiente tramo de la zona
+    builder.block_end();
+    cur_rip = ZONE_RIP[ZONE_CUR];
+    ZONE_CUR += 1;
+    page_off = (cur_rip & 0xFFF) as u32;
+    count = 0;
+    n_interp = 0;
+    rip_already_written = false;
+    visited = [0; 64];
+    calls.clear();
+    limit = 64;
+    LAST_FLAGS = None;
+    PREV_FLAGS = None;
+    PENDING_FLAGS = None;
+    TRACE_RIP0 = cur_rip;
+    TRACE_LABEL = Some(builder.loop_void());
+    LAST_BLOCK_EXIT = 8;
+    } // 'zone
+
+    for _ in ZONE_LEN..zone_max {
+        builder.block_end(); // tramos sin usar
+    }
+    builder.block_end(); // fin del `loop` del bloque
+    builder.unreachable();
+    CUR_REGS = std::ptr::null();
+    LAST_BLOCK_INTERP = total_interp;
+    LAST_BLOCK_EXIT = main_exit;
     #[allow(static_mut_refs)]
     if let Some(l) = RIP_BASE.take() {
         builder.free_local_i64(l);
@@ -2864,7 +2901,7 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
         LOOP_LABEL = None;
     }
     builder.end_function();
-    count + n_interp
+    total + total_interp
 }
 
 // ---------------------------------------------------------------------------------------
@@ -4833,6 +4870,53 @@ unsafe fn emit_cc_inline(builder: &mut WasmBuilder, cc: u8, kind: u32, size: u32
 }
 
 /// Bucle del bloque (salto atras a su inicio sin volver al despachador)
+// Zona: tramos de la misma pagina dentro de una funcion (ver compile_block64)
+const ZONE_MAX: usize = 6;
+static mut ZONE_LABEL: [Option<crate::wasmgen::wasm_builder::Label>; ZONE_MAX] = [None; ZONE_MAX];
+static mut ZONE_RIP: [u64; ZONE_MAX] = [0; ZONE_MAX];
+static mut ZONE_LEN: usize = 0;
+static mut ZONE_CAP: usize = 0;
+/// 0 en el primer tramo; k en el que empieza en ZONE_RIP[k - 1]
+static mut ZONE_CUR: usize = 0;
+static mut ZONE_USER: bool = false;
+static mut ZONE_PAGE: u32 = 0;
+static mut ZONE_RIP_PAGE: u64 = 0;
+static mut TRACE_RIP0: u64 = 0;
+static mut TRACE_LABEL: Option<crate::wasmgen::wasm_builder::Label> = None;
+
+/// Salto a `target`: vuelta al inicio del tramo o del bloque, otro tramo de la zona o salida.
+unsafe fn emit_zone_exit(builder: &mut WasmBuilder, regs: &LazyRegLocals64, target: u64, n: u32) {
+    if target == TRACE_RIP0 {
+        emit_back_edge(builder, regs, n, TRACE_LABEL.unwrap(), target);
+        return;
+    }
+    if target == BLOCK_RIP0 {
+        emit_back_edge(builder, regs, n, LOOP_LABEL.unwrap(), target);
+        return;
+    }
+    // solo se puede saltar hacia delante: a tramos aun no emitidos
+    let mut k = (ZONE_CUR..ZONE_LEN).find(|&k| ZONE_RIP[k] == target);
+    let off = (target & 0xFFF) as u32;
+    if k.is_none()
+        && ZONE_LEN < ZONE_CAP
+        && target & !0xFFF == ZONE_RIP_PAGE
+        && off < 0xFF0
+        && crate::jit::jit64_target_seen(ZONE_PAGE | off, ZONE_USER)
+    {
+        ZONE_RIP[ZONE_LEN] = target;
+        k = Some(ZONE_LEN);
+        ZONE_LEN += 1;
+    }
+    match k {
+        Some(k) => {
+            regs.emit_store_dirty(builder);
+            emit_ic_add(builder, n);
+            builder.br(ZONE_LABEL[k].unwrap());
+        },
+        None => emit_side_exit(builder, regs, target, n),
+    }
+}
+
 static mut LOOP_LABEL: Option<crate::wasmgen::wasm_builder::Label> = None;
 static mut LOOP_BUDGET: Option<crate::wasmgen::wasm_builder::WasmLocal> = None;
 static mut LOOP_INV0: Option<WasmLocalI64> = None;
@@ -4881,7 +4965,7 @@ unsafe fn emit_side_exit(builder: &mut WasmBuilder, regs: &LazyRegLocals64, targ
 /// del bucle si quedan vueltas, no hay interrupciones pendientes y no se ha invalidado codigo;
 /// si no, sale con RIP = inicio del bloque.
 #[allow(static_mut_refs)]
-unsafe fn emit_back_edge(builder: &mut WasmBuilder, regs: &LazyRegLocals64, n: u32) {
+unsafe fn emit_back_edge(builder: &mut WasmBuilder, regs: &LazyRegLocals64, n: u32, label: crate::wasmgen::wasm_builder::Label, target: u64) {
     regs.emit_store_dirty(builder);
     emit_ic_add(builder, n);
     let budget = LOOP_BUDGET.as_ref().unwrap();
@@ -4896,9 +4980,9 @@ unsafe fn emit_back_edge(builder: &mut WasmBuilder, regs: &LazyRegLocals64, n: u
     builder.load_fixed_u8((&raw const crate::cpu::cpu::IRQ_CHECK_PENDING) as u32);
     builder.eqz_i32();
     builder.and_i32();
-    builder.br_if(LOOP_LABEL.unwrap());
+    builder.br_if(label);
     builder.const_i32((&CPU64.rip as *const u64) as i32);
-    emit_rip(builder, BLOCK_RIP0);
+    emit_rip(builder, target);
     builder.store_aligned_i64(0);
     builder.return_();
 }

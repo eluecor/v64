@@ -22,7 +22,7 @@ class Machine
     constructor(...extra)
     {
         this.out = ""; this.n = 0;
-        this.p = spawn(process.execPath, [path.join(ROOT, "tools/v64-node.mjs"), "--mem", "512", "--kernel", path.join(ROOT, "build/smoke/vmlinuz"),
+        this.p = spawn(process.env.V64_EXE || process.execPath, [...(process.env.V64_EXE ? [] : [path.join(ROOT, "tools/v64-node.mjs")]), "--mem", "512", "--kernel", path.join(ROOT, "build/smoke/vmlinuz"),
             "--initrd", path.join(ROOT, "build/smoke/initrd.gz"), "--cmdline", "console=ttyS0 nokaslr tsc=reliable quiet", ...extra], { stdio: ["pipe", "pipe", "pipe"] });
         Machine.all.push(this);
         this.p.stdout.on("data", d => { this.out += d; });

@@ -213,7 +213,7 @@ impl WasmBuilder {
                 op::TYPE_I32
             }
         });
-        let mut groups: Vec<(u8, u8)> = vec![];
+        let mut groups: Vec<(u8, u32)> = vec![];
         for local_type in locals {
             if let Some(last) = groups.last_mut() {
                 if last.0 == local_type {
@@ -225,7 +225,7 @@ impl WasmBuilder {
         }
         write_leb_u32(out, groups.len() as u32);
         for (local_type, count) in groups {
-            write_leb_u32(out, count as u32);
+            write_leb_u32(out, count);
             out.push(local_type);
         }
     }
