@@ -8423,6 +8423,10 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
         0x90..=0x97 if !op_size_66 => {
             // NOP (0x90 with !rex.b) or XCHG rAX, r64/32
             if opcode == 0x90 && !rex.b {
+                // PAUSE: esta CPU espera a otra; que siga la otra
+                if rep_f3 && crate::cpu::smp::has_online_aps() {
+                    crate::cpu::smp::YIELD = true;
+                }
                 return Ok(true);
             }
             let reg = rex.extend_rm((opcode - 0x90) as u32);

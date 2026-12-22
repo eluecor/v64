@@ -1747,9 +1747,9 @@ CPU.prototype.fill_cmos = function(rtc, settings)
     rtc.cmos_write(CMOS_EQUIPMENT_INFO, 0x2F);
 
     const smp_cpus = Math.max(1, Math.min(8, (settings.smp_cpus | 0) || 1));
-    if(this.wasm_exports && this.wasm_exports.set_smp_cpus)
+    if(this.wm.exports && this.wm.exports.set_smp_cpus)
     {
-        this.wasm_exports.set_smp_cpus(smp_cpus);
+        this.wm.exports.set_smp_cpus(smp_cpus);
     }
     rtc.cmos_write(CMOS_BIOS_SMP_COUNT, smp_cpus - 1);
 

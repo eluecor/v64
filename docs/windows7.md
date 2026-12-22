@@ -141,7 +141,7 @@ No se ha probado en un Windows 7 real; **guarda una instantánea o exporta el di
 Ubuntu, el equivalente (`tools/xfce-ligero.sh`) redujo el arranque hasta el escritorio de 214 a
 165 s.
 
-## 7. Sin navegador (Node.js, sin permisos de administrador)
+## 7. Sin navegador (Bun o Node.js, sin permisos de administrador)
 
 `tools/v64-node.mjs` ejecuta el mismo núcleo con el disco en un fichero normal. De momento **solo
 muestra la consola serie, no la pantalla**, así que no sirve para usar Windows. Está pensado para

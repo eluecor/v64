@@ -3838,6 +3838,17 @@ unsafe fn jit_run_interpreted(mut phys_addr: u32) {
 
     jit_block_boundary = false;
     let mut i = 0;
+    // Con varias vCPU hay que poder parar en cualquier instruccion: los bucles de espera de un
+    // cerrojo saltan siempre desde el mismo punto y la otra CPU no avanzaria
+    #[cfg(feature = "x86_64")]
+    let smp_limit = if crate::cpu::smp::has_online_aps() {
+        32 + (crate::cpu::smp::slice_jitter() & 127)
+    }
+    else {
+        u32::MAX
+    };
+    #[cfg(not(feature = "x86_64"))]
+    let smp_limit = u32::MAX;
 
     loop {
         if CHECK_MISSED_ENTRY_POINTS {
@@ -3861,6 +3872,7 @@ unsafe fn jit_run_interpreted(mut phys_addr: u32) {
             || Page::page_of(start_eip as u32) != Page::page_of(*instruction_pointer as u32)
                 // Limit the number of iterations, as jumps within the same page are not counted as
                 // block boundaries for the interpreter, but only on the next backwards jump
+            || i >= smp_limit
             || (i >= INTERPRETER_ITERATION_LIMIT
                 && (start_eip as u32) >= (*instruction_pointer as u32))
         {
@@ -3916,10 +3928,19 @@ pub unsafe fn main_loop() -> f64 {
 
     let start = js::microtick();
 
+    #[cfg(feature = "x86_64")]
+    let several = crate::cpu::smp::has_online_aps();
+    #[cfg(not(feature = "x86_64"))]
+    let several = false;
+
     if *in_hlt {
-        if *flags & FLAG_INTERRUPT != 0 {
+        if *flags & FLAG_INTERRUPT != 0 || several {
             let t = js::run_hardware_timers(*acpi_enabled, start);
             handle_irqs();
+            #[cfg(feature = "x86_64")]
+            if *in_hlt && several {
+                crate::cpu::smp::schedule_next_vcpu();
+            }
             if *in_hlt {
                 profiler::stat_increment(stat::MAIN_LOOP_IDLE);
                 return t;
@@ -3937,6 +3958,10 @@ pub unsafe fn main_loop() -> f64 {
         let now = js::microtick();
         let t = js::run_hardware_timers(*acpi_enabled, now);
         handle_irqs();
+        #[cfg(feature = "x86_64")]
+        if *in_hlt && crate::cpu::smp::has_online_aps() {
+            crate::cpu::smp::schedule_next_vcpu();
+        }
         if *in_hlt {
             return t;
         }
@@ -4262,6 +4287,16 @@ pub unsafe fn do_many_cycles_native() {
             if irq_poll_counter >= 512 {
                 irq_poll_counter = 0;
                 IRQ_CHECK_PENDING = true;
+                // Fin del turno de esta vCPU (tambien si solo ejecuta bloques compilados)
+                if !STI_SHADOW && crate::cpu::smp::has_online_aps() {
+                    irq_poll_counter = crate::cpu::smp::slice_jitter() & 255;
+                    crate::cpu::smp::SLICE64_LEFT -= 1;
+                    if crate::cpu::smp::SLICE64_LEFT == 0 {
+                        crate::cpu::smp::SLICE64_LEFT = 16 + (crate::cpu::smp::slice_jitter() & 15);
+                        crate::cpu::smp::schedule_next_vcpu();
+                        JIT64_PREV_JUMPED = true;
+                    }
+                }
             }
             let sti_shadow = STI_SHADOW;
             if sti_shadow {
@@ -4334,15 +4369,14 @@ pub unsafe fn do_many_cycles_native() {
                     if (next_ic & 63) == 0 {
                         crate::jit::jit64_record_hotness(cur_rip, is_user);
                     }
-                    if (next_ic & 255) == 0 && crate::cpu::smp::has_online_aps() {
-                        crate::cpu::smp::schedule_next_vcpu();
-                    }
                 },
                 Err(()) => {},
                 Ok(false) => cycle_64bit_fallback(),
             }
-            if *in_hlt && crate::cpu::smp::has_online_aps() {
+            if (*in_hlt || crate::cpu::smp::YIELD) && crate::cpu::smp::has_online_aps() {
+                crate::cpu::smp::YIELD = false;
                 crate::cpu::smp::schedule_next_vcpu();
+                JIT64_PREV_JUMPED = true;
             }
         }
         crate::jit::jit64_flush_batch();
@@ -4353,8 +4387,12 @@ pub unsafe fn do_many_cycles_native() {
     {
         cycle_internal();
         #[cfg(feature = "x86_64")]
-        if ((*instruction_counter & 255) == 0 || *in_hlt) && crate::cpu::smp::has_online_aps() {
-            crate::cpu::smp::schedule_next_vcpu();
+        if crate::cpu::smp::has_online_aps() {
+            crate::cpu::smp::SLICE_LEFT -= 1;
+            if crate::cpu::smp::SLICE_LEFT == 0 || *in_hlt {
+                crate::cpu::smp::SLICE_LEFT = 8 + (crate::cpu::smp::slice_jitter() & 15);
+                crate::cpu::smp::schedule_next_vcpu();
+            }
         }
     }
 }
@@ -5566,7 +5604,12 @@ pub unsafe fn store_current_tsc() { *current_tsc = read_tsc(); }
 #[no_mangle]
 pub unsafe fn handle_irqs() {
     if *flags & FLAG_INTERRUPT != 0 {
-        if let Some(irq) = pic::pic_acknowledge_irq() {
+        // El PIC clasico solo esta conectado a la primera CPU
+        #[cfg(feature = "x86_64")]
+        let pic_irq = if crate::cpu::smp::SMP.active_vcpu == 0 { pic::pic_acknowledge_irq() } else { None };
+        #[cfg(not(feature = "x86_64"))]
+        let pic_irq = pic::pic_acknowledge_irq();
+        if let Some(irq) = pic_irq {
             pic_call_irq(irq)
         }
         else if *acpi_enabled {
@@ -5829,6 +5872,8 @@ pub unsafe fn check_page_switch(block_addr: u32, next_block_addr: u32) {
 
 #[no_mangle]
 pub unsafe fn reset_cpu() {
+    #[cfg(feature = "x86_64")]
+    crate::cpu::smp::reset();
     for i in 0..8 {
         *segment_is_null.offset(i) = false;
         *segment_limits.offset(i) = 0;

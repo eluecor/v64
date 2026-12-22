@@ -83,13 +83,14 @@ cargo build --release --bin v64-native --features "native x86_64"
 
 ## Uso rápido
 
-### Sin navegador, con JIT y sin ser administrador (Node.js)
+### Sin navegador, con JIT y sin ser administrador (Bun o Node.js)
 
-Node.js 20 o posterior; en Windows y Linux basta con descomprimirlo en una carpeta del usuario.
+Sirve [Bun](https://bun.sh) (un solo ejecutable; probado con 1.5) o Node.js 20 o posterior, en una
+carpeta del usuario. Con Node, escribe `node` en lugar de `bun`.
 
 ```bash
-node tools/v64-node.mjs --disk ubuntu.img --kernel vmlinuz --cmdline "console=ttyS0 root=/dev/sda rw"
-node tools/v64-node.mjs --disk ubuntu.img --kernel vmlinuz --cmdline "..." --state sesion.bin
+bun tools/v64-node.mjs --disk ubuntu.img --kernel vmlinuz --cmdline "console=ttyS0 root=/dev/sda rw"
+bun tools/v64-node.mjs --disk ubuntu.img --kernel vmlinuz --cmdline "..." --state sesion.bin
 ```
 
 Muestra la consola serie en el terminal y escribe en el fichero del disco. `Ctrl+A` `X` sale;
@@ -100,7 +101,7 @@ pantalla gráfica ni red.
 ### En modo nativo (`v64-native`)
 
 > Solo intérprete (sin JIT) y necesita `root` en Linux: usa direcciones bajas de memoria que el
-> sistema reserva. Para una cuenta normal, usa Node.js (apartado anterior).
+> sistema reserva. Para una cuenta normal, usa Bun o Node.js (apartado anterior).
 ```bash
 # Arranque con SeaBIOS, 4 vCPUs, 512 MB RAM y disco
 ./build/release/v64-native --mem-mb 512 --cpus 4 --bios bios/seabios.bin --disk disco.img
@@ -119,7 +120,7 @@ const emulator = new V86({
     wasm_path: "build/v86_64.wasm",
     memory_size: 512 * 1024 * 1024,
     acpi: true,
-    smp_cpus: 4,
+    smp_cpus: 1, // ver "Varias CPU virtuales"
     nvme: true,
     ahci: true,
     xhci: true,
@@ -130,6 +131,13 @@ const emulator = new V86({
 ```
 
 ---
+
+## Varias CPU virtuales
+
+`smp_cpus` (navegador) y `--cpus` (Bun/Node) admiten de 1 a 8, con `acpi: true`. Las CPU virtuales
+**se turnan en un solo hilo**: sirven para probar software multiprocesador, no para ir más rápido.
+Ubuntu 24.04 tarda en arrancar 57 s con 1 y 82 s con 2. Con más de una, el estado guardado y las
+instantáneas todavía no incluyen las CPU que esperan turno: usa 1 si vas a guardar.
 
 ## Windows 7 x64
 

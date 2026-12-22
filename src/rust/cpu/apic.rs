@@ -122,12 +122,88 @@ static APIC: Mutex<Apic> = Mutex::new(APIC_DEFAULT);
 
 #[cfg(feature = "x86_64")]
 static mut APIC_BANK: [Apic; 8] = [APIC_DEFAULT; 8];
+/// IA32_TSC_DEADLINE de las vCPU que esperan turno (el de la activa esta en TSC_DEADLINE)
+#[cfg(feature = "x86_64")]
+static mut DEADLINE_BANK: [u64; 8] = [0; 8];
+
+/// ¿Tiene la vCPU `i` (que espera turno) una interrupcion que puede atender ya?
+#[cfg(feature = "x86_64")]
+#[allow(static_mut_refs)]
+pub unsafe fn bank_has_irq(i: usize) -> bool {
+    let apic = &mut APIC_BANK[i & 7];
+    match highest_irr(apic) {
+        None => false,
+        Some(irr) => {
+            irr & 0xF0 > apic.tpr as u8 & 0xF0 && highest_isr(apic).map_or(true, |isr| isr < irr)
+        },
+    }
+}
+
+/// Entrega una interrupcion fija al APIC de la vCPU `i`
+#[cfg(feature = "x86_64")]
+#[allow(static_mut_refs)]
+unsafe fn deliver_to(active: &mut Apic, i: usize, vector: u8, mode: u8, is_level: bool) {
+    if i == crate::cpu::smp::SMP.active_vcpu {
+        deliver(active, vector, mode, is_level);
+    }
+    else if crate::cpu::smp::SMP.vcpus[i].online {
+        deliver(&mut APIC_BANK[i], vector, mode, is_level);
+    }
+}
+
+/// ¿Va dirigida a la vCPU `i` una interrupcion con este destino?
+#[cfg(feature = "x86_64")]
+unsafe fn dest_matches(active: &Apic, i: usize, destination: u8, logical: bool) -> bool {
+    if destination == 0xFF {
+        return true;
+    }
+    if !logical {
+        return crate::cpu::smp::SMP.vcpus[i].apic_id == destination as u32;
+    }
+    let (ldr, dfr) = if i == crate::cpu::smp::SMP.active_vcpu {
+        (active.local_destination, active.destination_format)
+    }
+    else {
+        (APIC_BANK[i].local_destination, APIC_BANK[i].destination_format)
+    };
+    let id = (ldr >> 24) as u8;
+    if dfr >> 28 == 0xF { id & destination != 0 }
+    else { id >> 4 == destination >> 4 && id & destination & 0xF != 0 }
+}
+
+/// IPI escrita en el ICR con varias vCPU
+#[cfg(feature = "x86_64")]
+unsafe fn smp_ipi(apic: &mut Apic, shorthand: u32, vector: u8, mode: u8, is_level: bool, destination: u8, dest_mode: u8) {
+    let cur = crate::cpu::smp::SMP.active_vcpu;
+    for i in 0..crate::cpu::smp::num_cpus() {
+        let to = match shorthand {
+            0 => dest_matches(apic, i, destination, dest_mode == 1),
+            1 => i == cur,
+            2 => true,
+            _ => i != cur,
+        };
+        if !to {
+            continue;
+        }
+        if mode == 5 || mode == 6 {
+            crate::cpu::smp::handle_startup_ipi(i, mode, vector);
+        }
+        else {
+            deliver_to(apic, i, vector, mode, is_level);
+            if mode == 1 {
+                break; // prioridad minima: a uno solo
+            }
+        }
+    }
+}
 
 #[cfg(feature = "x86_64")]
 pub unsafe fn switch_vcpu_apic(old_vcpu: usize, new_vcpu: usize) {
     let mut apic = get_apic();
     APIC_BANK[old_vcpu & 7] = *apic;
     *apic = APIC_BANK[new_vcpu & 7];
+    DEADLINE_BANK[old_vcpu & 7] = TSC_DEADLINE;
+    TSC_DEADLINE = DEADLINE_BANK[new_vcpu & 7];
     apic.apic_id = ((new_vcpu as u32) & 7) << 24;
 }
 
@@ -136,11 +212,12 @@ pub unsafe fn reset_ap_apic(vcpu: usize) {
     let mut ap = APIC_DEFAULT;
     ap.apic_id = ((vcpu as u32) & 7) << 24;
     APIC_BANK[vcpu & 7] = ap;
+    DEADLINE_BANK[vcpu & 7] = 0;
 }
 
 pub fn get_apic() -> MutexGuard<'static, Apic> { APIC.try_lock().unwrap() }
 
-pub fn timer_tick(now: f64) -> f64 { timer(&mut get_apic(), now) }
+pub fn timer_tick(now: f64) -> f64 { apic_timer(now) }
 
 #[no_mangle]
 pub fn get_apic_addr() -> u32 { &raw mut *get_apic() as u32 }
@@ -415,15 +492,11 @@ fn write32_internal(apic: &mut Apic, addr: u32, value: u32) {
             apic.icr0 = value;
 
             #[cfg(feature = "x86_64")]
-            unsafe {
-                if crate::cpu::smp::num_cpus() > 1 {
-                    crate::cpu::smp::handle_icr_ipi(
-                        destination_shorthand as u8,
-                        destination,
-                        delivery_mode,
-                        vector,
-                    );
-                }
+            if unsafe { crate::cpu::smp::num_cpus() } > 1 {
+                unsafe {
+                    smp_ipi(apic, destination_shorthand, vector, delivery_mode, is_level, destination, destination_mode)
+                };
+                return;
             }
 
             if destination_shorthand == 0 {
@@ -530,7 +603,27 @@ fn write32_internal(apic: &mut Apic, addr: u32, value: u32) {
 }
 
 #[no_mangle]
-pub fn apic_timer(now: f64) -> f64 { timer(&mut get_apic(), now) }
+#[allow(static_mut_refs)]
+pub fn apic_timer(now: f64) -> f64 {
+    #[allow(unused_mut)]
+    let mut t = timer(&mut get_apic(), now);
+    // Los temporizadores de las vCPU que esperan turno tambien avanzan
+    #[cfg(feature = "x86_64")]
+    unsafe {
+        if crate::cpu::smp::has_online_aps() {
+            let active = TSC_DEADLINE;
+            for i in 0..crate::cpu::smp::num_cpus() {
+                if i != crate::cpu::smp::SMP.active_vcpu && crate::cpu::smp::SMP.vcpus[i].online {
+                    TSC_DEADLINE = DEADLINE_BANK[i];
+                    t = t.min(timer(&mut APIC_BANK[i], now));
+                    DEADLINE_BANK[i] = TSC_DEADLINE;
+                }
+            }
+            TSC_DEADLINE = active;
+        }
+    }
+    t
+}
 
 fn timer(apic: &mut Apic, now: f64) -> f64 {
     // Modo TSC-deadline (LVT timer bits 18:17 = 2): interrupcion cuando el TSC alcanza
@@ -625,7 +718,20 @@ pub fn route(
     _destination: u8,
     _destination_mode: u8,
 ) {
-    // TODO
+    #[cfg(feature = "x86_64")]
+    unsafe {
+        if crate::cpu::smp::has_online_aps() {
+            // Con varios destinatarios posibles basta el primero (prioridad minima)
+            for i in 0..crate::cpu::smp::num_cpus() {
+                if crate::cpu::smp::SMP.vcpus[i].online
+                    && dest_matches(apic, i, _destination, _destination_mode == 1)
+                {
+                    deliver_to(apic, i, vector, mode, is_level);
+                    return;
+                }
+            }
+        }
+    }
     deliver(apic, vector, mode, is_level);
 }
 

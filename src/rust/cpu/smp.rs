@@ -1,56 +1,71 @@
-use crate::cpu::cpu::{
-    call_interrupt_vector, is_64bit_mode, update_cs_size, CR0_ET, FLAG_INTERRUPT,
-};
+//! Varias CPU virtuales por turnos en un solo hilo: solo una esta activa (su estado, en las
+//! variables globales de siempre) y las demas esperan en `SMP.vcpus`.
+use crate::cpu::cpu::{is_64bit_mode, CR0_ET, FLAG_INTERRUPT};
 use crate::cpu::global_pointers::{
-    cpl, cr, efer, flags, in_hlt, instruction_pointer, protected_mode, segment_access_bytes,
-    segment_limits, segment_offsets, sreg,
+    cr, dreg, efer, flags, fpu_control_word, fpu_stack_empty, gdtr_size, idtr_size, in_hlt,
+    instruction_pointer, last_virt_eip, mxcsr, pat, segment_access_bytes, segment_limits,
+    segment_offsets, sreg,
 };
-use crate::cpu::x86_64::{
-    call_interrupt_vector64, invalidate_rip_cache, Cpu64State, CPU64,
-};
+use crate::cpu::x86_64::{invalidate_rip_cache, Cpu64State, CPU64};
 use crate::paging::mmu64;
 
 pub const MAX_VCPUS: usize = 8;
 
+/// Estado de la CPU que vive en direcciones fijas (global_pointers.rs) y es propio de cada vCPU:
+/// registros de 32 bits, flags perezosos, IDTR/GDTR, CR, DR, segmentos, FPU, SSE, EFER, PAT...
+/// Fuera quedan los campos de toda la maquina: acpi_enabled (548..556), instruction_counter
+/// (664), svga_dirty_bitmap (716..724), memory_size (812) y current_tsc (960).
+const LOW_RANGES: [(usize, usize); 7] = [
+    (64, 128),
+    (512, 548),
+    (556, 664),
+    (668, 716),
+    (724, 812),
+    (816, 960),
+    (968, 1296),
+];
+const LOW_SIZE: usize = 1296;
+
+#[repr(C, align(16))]
+pub struct LowState([u8; LOW_SIZE]);
+
 pub struct VcpuSlot {
     pub state64: Cpu64State,
+    pub low: LowState,
+    /// CR3 y CR2 de 64 bits (paging.rs) y modo x2APIC
+    pub cr3: u64,
+    pub cr2: u64,
+    pub x2apic: bool,
     pub apic_id: u32,
     pub online: bool,
     pub halted: bool,
     pub init_received: bool,
-    pub cr: [i32; 8],
-    pub efer: u64,
-    pub instruction_pointer: i32,
-    pub flags: i32,
-    pub sreg: [u16; 8],
-    pub segment_offsets: [i32; 8],
-    pub segment_limits: [u32; 8],
-    pub segment_access_bytes: [u8; 8],
-    pub protected_mode: bool,
-    pub cpl: u8,
-    pub pending_ipi_vector: Option<u8>,
 }
 
 impl VcpuSlot {
     pub const fn new(apic_id: u32) -> Self {
         Self {
             state64: Cpu64State::new(),
+            low: LowState([0; LOW_SIZE]),
+            cr3: 0,
+            cr2: 0,
+            x2apic: false,
             apic_id,
             online: apic_id == 0,
             halted: false,
             init_received: false,
-            cr: [0; 8],
-            efer: 0,
-            instruction_pointer: 0,
-            flags: 2,
-            sreg: [0; 8],
-            segment_offsets: [0; 8],
-            segment_limits: [0xFFFF; 8],
-            segment_access_bytes: [0x92; 8],
-            protected_mode: false,
-            cpl: 0,
-            pending_ipi_vector: None,
         }
+    }
+
+    /// Lee o escribe en la copia el campo que en la CPU activa esta en la direccion `p`
+    unsafe fn at<T>(&mut self, p: *mut T) -> *mut T {
+        self.low.0.as_mut_ptr().add(p as usize) as *mut T
+    }
+
+    unsafe fn interrupts_on(&mut self) -> bool {
+        let long = *self.at(efer) & (1 << 10) != 0 && self.state64.cs_l;
+        let f = if long { self.state64.rflags as i32 } else { *self.at(flags) };
+        f & FLAG_INTERRUPT != 0
     }
 }
 
@@ -250,148 +265,148 @@ pub unsafe fn has_online_aps() -> bool {
 unsafe fn save_active_to_slot(idx: usize) {
     let slot = &mut SMP.vcpus[idx];
     core::ptr::copy_nonoverlapping(core::ptr::addr_of!(CPU64), &mut slot.state64, 1);
-    for i in 0..8 {
-        slot.cr[i] = *cr.offset(i as isize);
-        slot.sreg[i] = *sreg.offset(i as isize);
-        slot.segment_offsets[i] = *segment_offsets.offset(i as isize);
-        slot.segment_limits[i] = *segment_limits.offset(i as isize);
-        slot.segment_access_bytes[i] = *segment_access_bytes.offset(i as isize);
+    let low = slot.low.0.as_mut_ptr();
+    for &(a, b) in LOW_RANGES.iter() {
+        core::ptr::copy_nonoverlapping(a as *const u8, low.add(a), b - a);
     }
-    slot.efer = *efer;
-    slot.instruction_pointer = *instruction_pointer;
-    slot.flags = *flags;
-    slot.protected_mode = *protected_mode;
-    slot.cpl = *cpl;
+    slot.cr3 = mmu64::TLB64_CR3;
+    slot.cr2 = mmu64::TLB64_CR2;
+    slot.x2apic = crate::cpu::apic::X2APIC_ENABLED;
     slot.halted = *in_hlt;
 }
 
 unsafe fn load_slot_to_active(idx: usize) {
-    let slot = &SMP.vcpus[idx];
+    let slot = &mut SMP.vcpus[idx];
+    let old = (*cr as u32 & 0x8001_0001, *cr.add(4), *efer, mmu64::TLB64_CR3);
     core::ptr::copy_nonoverlapping(&slot.state64, core::ptr::addr_of_mut!(CPU64), 1);
-    for i in 0..8 {
-        *cr.offset(i as isize) = slot.cr[i];
-        *sreg.offset(i as isize) = slot.sreg[i];
-        *segment_offsets.offset(i as isize) = slot.segment_offsets[i];
-        *segment_limits.offset(i as isize) = slot.segment_limits[i];
-        *segment_access_bytes.offset(i as isize) = slot.segment_access_bytes[i];
+    let low = slot.low.0.as_ptr();
+    for &(a, b) in LOW_RANGES.iter() {
+        core::ptr::copy_nonoverlapping(low.add(a), a as *mut u8, b - a);
     }
-    *efer = slot.efer;
-    *instruction_pointer = slot.instruction_pointer;
-    *flags = slot.flags;
-    *protected_mode = slot.protected_mode;
-    *cpl = slot.cpl;
+    mmu64::TLB64_CR2 = slot.cr2;
+    crate::cpu::apic::X2APIC_ENABLED = slot.x2apic;
     *in_hlt = slot.halted;
-    update_cs_size((slot.segment_access_bytes[1] & 0x40) != 0);
+    *last_virt_eip = -1;
     invalidate_rip_cache();
-    let cr3 = (slot.cr[3] as u32) as u64;
-    let pcide = (slot.cr[4] & (1 << 17)) != 0;
-    mmu64::tlb64_set_cr3(cr3, pcide);
+    mmu64::jtlb_flush();
+    let new = (*cr as u32 & 0x8001_0001, *cr.add(4), *efer, slot.cr3);
+    if old != new || *efer & (1 << 10) == 0 {
+        // Otro espacio de direcciones: las traducciones guardadas no valen
+        crate::cpu::cpu::full_clear_tlb();
+        mmu64::tlb64_set_cr3(slot.cr3, *cr.add(4) & (1 << 17) != 0);
+    }
 }
 
 unsafe fn init_ap_slot(slot: &mut VcpuSlot, sipi_vector: u8) {
     slot.state64.reset();
-    slot.cr = [0; 8];
-    slot.cr[0] = (CR0_ET | 0x6000_0000) as i32;
-    slot.efer = 0;
-    slot.flags = 2;
-    slot.protected_mode = false;
-    slot.cpl = 0;
-    slot.sreg = [0; 8];
-    slot.sreg[1] = (sipi_vector as u16) << 8;
-    slot.segment_offsets = [0; 8];
-    slot.segment_offsets[1] = (sipi_vector as i32) << 12;
-    slot.segment_limits = [0xFFFF; 8];
-    slot.segment_access_bytes = [0x92; 8];
-    slot.segment_access_bytes[1] = 0x9A;
-    slot.instruction_pointer = (sipi_vector as i32) << 12;
+    slot.low = LowState([0; LOW_SIZE]);
+    slot.cr3 = 0;
+    slot.cr2 = 0;
+    slot.x2apic = false;
+    *slot.at(cr) = (CR0_ET | 0x6000_0000) as i32;
+    *slot.at(flags) = 2;
+    *slot.at(idtr_size) = 0x3FF;
+    *slot.at(gdtr_size) = 0xFFFF;
+    *slot.at(last_virt_eip) = -1;
+    *slot.at(fpu_stack_empty) = 0xFF;
+    *slot.at(fpu_control_word) = 0x37F;
+    *slot.at(mxcsr) = 0x1F80;
+    *slot.at(pat) = 0x0007_0406_0007_0406;
+    *slot.at(dreg.add(6)) = 0xFFFF_0FF0u32 as i32;
+    *slot.at(dreg.add(7)) = 0x400;
+    *slot.at(sreg.add(1)) = (sipi_vector as u16) << 8;
+    *slot.at(segment_offsets.add(1)) = (sipi_vector as i32) << 12;
+    for i in 0..8 {
+        *slot.at(segment_limits.add(i)) = 0xFFFF;
+        *slot.at(segment_access_bytes.add(i)) = if i == 1 { 0x9A } else { 0x92 };
+    }
+    *slot.at(instruction_pointer) = (sipi_vector as i32) << 12;
     slot.halted = false;
     slot.online = true;
-    slot.pending_ipi_vector = None;
+    slot.init_received = false;
 }
 
-/// Handles ICR IPIs (INIT, SIPI, Fixed/NMI to APs or all-but-self) for SMP.
-pub unsafe fn handle_icr_ipi(shorthand: u8, dest_apic_id: u8, delivery_mode: u8, vector: u8) {
-    let n = SMP.num_cpus;
-    if n <= 1 {
+/// Reinicio de la maquina: vuelve a la primera CPU y apaga las demas
+pub unsafe fn reset() {
+    if SMP.active_vcpu != 0 {
+        crate::cpu::apic::switch_vcpu_apic(SMP.active_vcpu, 0);
+        SMP.active_vcpu = 0;
+    }
+    SMP.online_ap_count = 0;
+    for i in 1..MAX_VCPUS {
+        SMP.vcpus[i].online = false;
+        SMP.vcpus[i].halted = false;
+    }
+}
+
+/// INIT y SIPI. Las demas IPI las reparte apic.rs al APIC de cada destinatario.
+pub unsafe fn handle_startup_ipi(i: usize, delivery_mode: u8, vector: u8) {
+    if i == 0 || i >= SMP.num_cpus || i == SMP.active_vcpu {
         return;
     }
-    let cur = SMP.active_vcpu;
-    for i in 0..n {
-        let matches = match shorthand {
-            0 => {
-                if SMP.vcpus[i].apic_id == dest_apic_id as u32 {
-                    true
-                }
-                else {
-                    dest_apic_id == 0xFF
-                }
-            },
-            2 => true,
-            3 => i != cur,
-            _ => i == cur,
-        };
-        if !matches || i == cur {
-            continue;
-        }
-        match delivery_mode {
-            5 => {
-                // INIT
-                if SMP.vcpus[i].online && i != 0 {
-                    SMP.online_ap_count = SMP.online_ap_count.saturating_sub(1);
-                }
-                SMP.vcpus[i].online = false;
-                SMP.vcpus[i].init_received = true;
-            },
-            6 => {
-                // SIPI (Start-Up IPI)
-                if !SMP.vcpus[i].online && i != 0 {
-                    SMP.online_ap_count += 1;
-                }
-                init_ap_slot(&mut SMP.vcpus[i], vector);
-                crate::cpu::apic::reset_ap_apic(i);
-            },
-            0 | 4 => {
-                // Fixed / NMI
-                if SMP.vcpus[i].online {
-                    SMP.vcpus[i].halted = false;
-                    SMP.vcpus[i].pending_ipi_vector = Some(vector);
-                }
-            },
-            _ => {},
-        }
+    match delivery_mode {
+        5 => {
+            if SMP.vcpus[i].online {
+                SMP.online_ap_count = SMP.online_ap_count.saturating_sub(1);
+            }
+            SMP.vcpus[i].online = false;
+            SMP.vcpus[i].init_received = true;
+        },
+        6 if !SMP.vcpus[i].online => {
+            // La segunda SIPI del protocolo no debe reiniciar una CPU que ya arranco
+            SMP.online_ap_count += 1;
+            init_ap_slot(&mut SMP.vcpus[i], vector);
+            crate::cpu::apic::reset_ap_apic(i);
+        },
+        _ => {},
     }
 }
 
-/// Switches execution to the next online, non-halted vCPU in round-robin order.
+static mut SLICE_SEED: u32 = 0x9E37_79B9;
+/// Numero seudoaleatorio (xorshift) para la duracion de los turnos. Con turnos fijos, un bucle de
+/// espera cuya longitud divide al turno se interrumpe siempre en la misma instruccion: si ahi
+/// tiene un cerrojo tomado, la otra CPU no lo consigue nunca (le pasa a SeaBIOS al contar CPU).
+pub unsafe fn slice_jitter() -> u32 {
+    SLICE_SEED ^= SLICE_SEED << 13;
+    SLICE_SEED ^= SLICE_SEED >> 17;
+    SLICE_SEED ^= SLICE_SEED << 5;
+    SLICE_SEED
+}
+pub static mut SLICE_LEFT: u32 = 16;
+/// Turno en modo 64 bits, en sondeos de IRQ. Largo, porque cambiar de CPU suele obligar a vaciar
+/// las traducciones; las esperas activas ceden antes con PAUSE.
+pub static mut SLICE64_LEFT: u32 = 16;
+pub static mut YIELD: bool = false;
+
+/// Pasa a la siguiente vCPU en linea que tenga algo que hacer (turno rotatorio): no detenida, o
+/// detenida con una interrupcion que puede atender.
 pub unsafe fn schedule_next_vcpu() {
     if SMP.online_ap_count == 0 {
         return;
     }
     let cur = SMP.active_vcpu;
     let n = SMP.num_cpus;
-    let mut next = None;
-    for step in 1..=n {
+    for step in 1..n {
         let cand = (cur + step) % n;
-        if SMP.vcpus[cand].online && !SMP.vcpus[cand].halted {
-            next = Some(cand);
-            break;
+        let slot = &mut SMP.vcpus[cand];
+        if !slot.online {
+            continue;
         }
-    }
-    let Some(target) = next else { return; };
-    if target != cur {
+        if slot.halted
+            && !(slot.interrupts_on()
+                && (crate::cpu::apic::bank_has_irq(cand)
+                    || cand == 0 && crate::cpu::pic::pic_has_irq()))
+        {
+            continue;
+        }
         save_active_to_slot(cur);
-        crate::cpu::apic::switch_vcpu_apic(cur, target);
-        SMP.active_vcpu = target;
-        load_slot_to_active(target);
-    }
-    if let Some(vec) = SMP.vcpus[target].pending_ipi_vector.take() {
+        crate::cpu::apic::switch_vcpu_apic(cur, cand);
+        SMP.active_vcpu = cand;
+        load_slot_to_active(cand);
         if is_64bit_mode() {
-            if (CPU64.rflags & (FLAG_INTERRUPT as u64)) != 0 {
-                let _ = call_interrupt_vector64(vec as i32, false, None);
-            }
+            crate::cpu::x86_64::sync_x64_if_to_legacy_pub();
         }
-        else if (*flags & FLAG_INTERRUPT) != 0 {
-            call_interrupt_vector(vec as i32, false, None);
-        }
+        crate::cpu::cpu::handle_irqs();
+        return;
     }
 }

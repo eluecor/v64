@@ -1161,6 +1161,11 @@ pub unsafe fn compile_block64(builder: &mut WasmBuilder, phys_addr: u32, rip: u6
         };
         off += 1;
 
+        // Con varias vCPU, PAUSE cede el turno: lo ejecuta el interprete
+        if has_f3 && op == 0x90 && crate::cpu::smp::num_cpus() > 1 {
+            break;
+        }
+
         // NOPs: 90 (sin REX.B), 66 90, F3 90 (PAUSE), 0F 1F /0 y 0F 1E (ENDBR64 y otros hints)
         if !has_f2 && !has_lock && crate::jit::JIT64_DISABLE_MASK & (1 << 14) == 0 {
             let nop_end = if op == 0x90 && !rex.b {

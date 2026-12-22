@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // v64 fuera del navegador: el mismo nucleo x86-64 (WebAssembly, con su JIT) sobre Node.js.
-// No necesita permisos de administrador: basta con Node 20 o posterior, que se puede usar
-// descomprimiendo su .zip/.tar en una carpeta del usuario.
+// No necesita permisos de administrador: basta con Bun, o con Node 20 o posterior, en una carpeta
+// del usuario. En los ejemplos se puede escribir `bun` en lugar de `node`.
 //
 //   node tools/v64-node.mjs --disk ubuntu.img --kernel vmlinuz --cmdline "console=ttyS0 root=/dev/sda rw"
 //   node tools/v64-node.mjs --cd instalador.iso --disk disco.img --size 20G
@@ -21,6 +21,7 @@ const HELP = `Uso: node tools/v64-node.mjs [opciones]
   --cd FICHERO       ISO en el CD-ROM (arranca primero del CD)
   --kernel FICHERO   nucleo Linux (bzImage)   --initrd FICHERO   --cmdline TEXTO
   --mem MB           memoria (1024)           --no-acpi          sin ACPI
+  --cpus N           CPU virtuales, 1-8 (1); se turnan en un solo hilo, no aceleran nada
   --state FICHERO    si existe, continua desde ese estado; Ctrl+A S lo guarda
   --wasm FICHERO     nucleo (build/v86_64.wasm)`;
 
@@ -93,6 +94,7 @@ const options = {
     bios: { buffer: read(path.join(ROOT, "bios/seabios.bin")) },
     vga_bios: { buffer: read(path.join(ROOT, "bios/vgabios.bin")) },
     boot_order: args.cd ? 0x213 : 0x201,
+    smp_cpus: parseInt(args.cpus, 10) || 1,
     disable_speaker: true,
     net_device: { type: "none" },
     autostart: true,
