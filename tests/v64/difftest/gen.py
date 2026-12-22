@@ -667,6 +667,32 @@ for nm, asm in (("tzcnt", "tzcntq (%2), %%rcx"), ("lzcnt", "lzcntq (%2), %%rcx")
                 ("add_mem", "movq %%xmm1, %%rcx; addq %%rcx, (%2); movq (%2), %%rcx")):
     unal(nm, asm, "rcx", nm not in ("andn", "shlx", "rorx"), fmask=(0x41 if nm in ("tzcnt", "lzcnt") else 0x8c5))
 
+# ---------------- Movimientos SSE compilados (bucles calientes, xmm8-15, flags, YMM alto) ----------------
+tests.append(("mov_sse_bucle", """
+    uint8_t ub[4200] __attribute__((aligned(64)));
+    for (int k = 0; k < 4200; k++) ub[k] = (uint8_t)rnd();
+    for (int i = 0; i < 4000; i++) {
+        V32 r; uint8_t *p = ub + (i * 7) % 4100; uint8_t *q = ub + ((i * 48) & 0xff0); uint64_t fl;
+        __asm__ volatile("vpcmpeqd %%ymm9, %%ymm9, %%ymm9; vpcmpeqd %%ymm12, %%ymm12, %%ymm12; cmp $2000, %4; "
+            "movdqu (%2), %%xmm9; movdqa (%3), %%xmm12; movdqa %%xmm12, %%xmm3; movups 1(%2,%q4,0), %%xmm8; movss 3(%2), %%xmm10; "
+            "movsd 5(%2), %%xmm11; movss %%xmm9, %%xmm10; movsd %%xmm12, %%xmm11; jl 1f; pxor %%xmm3, %%xmm9; 1: setg %b1; "
+            "movdqa %%xmm9, (%3); movdqu %%xmm8, 1(%2); movss %%xmm10, 17(%2); movsd %%xmm11, 21(%2); movaps %%xmm12, 16(%3); "
+            "vpaddd %%ymm9, %%ymm12, %%ymm9; vmovdqu %%ymm9, %0; vzeroupper"
+            : "=m"(r), "=&q"(fl) : "r"(p), "r"(q), "r"(i) : "xmm3", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "cc", "memory");
+        mixv(&r, 32); mix(fl & 1);
+    }
+    mixbuf(ub, 4200);""".replace("1(%2,%q4,0)", "9(%2)")))
+for name, ins in (("movdqa_load", "movdqa (%0), %%xmm0"), ("movdqa_store", "movdqa %%xmm0, (%0)"),
+                  ("movaps_load", "movaps (%0), %%xmm0"), ("movaps_store", "movaps %%xmm0, (%0)")):
+    # tras muchas vueltas alineadas, una desalineada: SIGSEGV
+    tests.append((name + "_desalineado", f"""
+    uint8_t ub[64] __attribute__((aligned(64))); memset(ub, 1, 64);
+    for (int i = 0; i < 5000; i++) {{
+        uint8_t *p = ub + (i == 4990 ? 8 : (i & 1) * 16);
+        __asm__ volatile("{ins}" : : "r"(p) : "xmm0", "memory");
+    }}
+    mix(1);"""))
+
 HEADER = r'''
 #define _GNU_SOURCE
 #include <stdint.h>

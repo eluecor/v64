@@ -1,4 +1,4 @@
-DIFFTEST-BEGIN 1216
+DIFFTEST-BEGIN 1221
 addq 862317a445f37393
 subq f62a4e490e6c1a67
 andq 4d5ecbfb7fbcc250
@@ -1215,4 +1215,9 @@ unal_rorx 36d4feaa1bff6944
 unal_xadd 1f92804ad58e4b1a
 unal_cmpxchg fafdac0a67f1fe04
 unal_add_mem 78ecead831eec7f6
+mov_sse_bucle bd3c9b16376d9628
+movdqa_load_desalineado SIG11
+movdqa_store_desalineado SIG11
+movaps_load_desalineado SIG11
+movaps_store_desalineado SIG11
 DIFFTEST-END
