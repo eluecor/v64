@@ -12340,6 +12340,25 @@ pub unsafe fn call_interrupt_vector64(
             crate::paging::mmu64::TLB64_CR2, CPU64.reg64[4]
         );
     }
+    // Cada puerta de la IDT en Long Mode ocupa 16 bytes: la puerta entera debe caber
+    // dentro del limite (Intel SDM vol. 3, 6.14.1). Si no, #GP(vector*8+2); un fallo al
+    // entregar #GP/#PF escala a #DF, y un fallo al entregar #DF es un triple fault.
+    let idt_limit = (*crate::cpu::global_pointers::idtr_size as u32) & 0xFFFF;
+    if ((interrupt_nr as u32) << 4 | 15) > idt_limit {
+        dbg_log!("int64 fuera del limite de la IDT: vec={:#x} limite={:#x}", interrupt_nr, idt_limit);
+        if interrupt_nr == 8 {
+            dbg_log!("Triple fault en #DF (limite IDT={:#x}), reiniciando CPU", idt_limit);
+            crate::cpu::cpu::reset_cpu();
+        }
+        else if !is_software_int && (interrupt_nr == 13 || interrupt_nr == 14) {
+            crate::cpu::cpu::call_interrupt_vector(8, false, Some(0));
+        }
+        else {
+            trigger_gp(interrupt_nr << 3 | 2);
+        }
+        return Ok(());
+    }
+
     let idt_entry_addr = CPU64.idtr_base.wrapping_add((interrupt_nr as u64) << 4);
     let low = read_u64_vaddr(idt_entry_addr)?;
     let high = read_u64_vaddr(idt_entry_addr.wrapping_add(8))?;
