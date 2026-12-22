@@ -9,6 +9,7 @@
 // La consola serie (COM1) sale en el terminal. Salir: Ctrl+A y luego X. Guardar el estado: Ctrl+A y
 // luego S (con --state).
 import fs from "node:fs";
+import zlib from "node:zlib";
 import path from "node:path";
 import url from "node:url";
 import { FileDisk, LayerDisk } from "./host/discos.mjs";
@@ -23,6 +24,8 @@ const HELP = `Uso: ${globalThis.V64_ASSETS ? "v64" : "node tools/v64-node.mjs"} 
  Arranque
   --kernel FICHERO   nucleo Linux (bzImage)   --initrd FICHERO   --cmdline TEXTO
   --cd RUTA          ISO en el CD-ROM (arranca primero del CD), o una carpeta como CD de datos
+  --uefi [FICHERO]   firmware UEFI en vez de BIOS (OVMF incluido, u otro .fd para i440FX)
+  --uefi-vars FICH   guarda ahi las variables de UEFI (orden de arranque...); se crea si no existe
   --state FICHERO    si existe, continua desde ese estado; Ctrl+A S lo guarda
  Maquina
   --mem MB           memoria (1024)           --no-acpi          sin ACPI
@@ -37,7 +40,7 @@ const HELP = `Uso: ${globalThis.V64_ASSETS ? "v64" : "node tools/v64-node.mjs"} 
   --readonly         no escribir en el disco (los cambios se pierden al salir)
   --layer FICHERO    guarda los cambios en este fichero (se crea si no existe) y no toca --disk
   --flatten SALIDA   junta --disk y --layer en una imagen RAW nueva y termina
-  --disk-bus TIPO    ide (por defecto), ahci (SATA) o nvme; con nvme no se puede arrancar desde la BIOS
+  --disk-bus TIPO    ide (por defecto), ahci (SATA) o nvme; de nvme solo se arranca con --uefi
  Red y archivos
   --net TIPO         virtio (por defecto), ne2k o none
   --forward A:B      el puerto A de este equipo entra al puerto B del invitado (se puede repetir)
@@ -48,7 +51,7 @@ const HELP = `Uso: ${globalThis.V64_ASSETS ? "v64" : "node tools/v64-node.mjs"} 
   --wasm FICHERO     nucleo (build/v86_64.wasm)`;
 
 const FLAGS = ["readonly", "no-acpi", "host-access", "share-ro", "usb", "help"];
-const VALUES = ["disk", "size", "cd", "kernel", "initrd", "cmdline", "mem", "cpus", "state", "wasm", "layer", "flatten", "net", "forward", "share", "capture", "keys", "disk-bus", "uefi"];
+const VALUES = ["disk", "size", "cd", "kernel", "initrd", "cmdline", "mem", "cpus", "state", "wasm", "layer", "flatten", "net", "forward", "share", "capture", "keys", "disk-bus", "uefi-vars"];
 const die = m => { console.error(m); process.exit(1); };
 const [major, minor] = (process.versions.bun || "9.9").split(".").map(Number);
 if(major < 1 || major === 1 && minor < 5)
@@ -61,9 +64,10 @@ const args = { forward: [] };
 for(let i = 2; i < process.argv.length; i++)
 {
     const k = process.argv[i].replace(/^--/, ""), next = process.argv[i + 1];
-    if(!process.argv[i].startsWith("--") || ![...FLAGS, ...VALUES, "screen"].includes(k)) die(`Opcion desconocida: ${process.argv[i]}\n\n${HELP}`);
+    if(!process.argv[i].startsWith("--") || ![...FLAGS, ...VALUES, "screen", "uefi"].includes(k)) die(`Opcion desconocida: ${process.argv[i]}\n\n${HELP}`);
     if(FLAGS.includes(k)) args[k] = true;
     else if(k === "screen") args.screen = /^\d+$/.test(next || "") ? +process.argv[++i] : 0;
+    else if(k === "uefi") args.uefi = next && !next.startsWith("--") ? process.argv[++i] : true;
     else if(next === undefined) die(`Falta el valor de --${k}`);
     else if(k === "forward")
     {
@@ -108,6 +112,16 @@ if(args.flatten)
     process.exit(0);
 }
 
+let firmware;
+if(args.uefi)
+{
+    firmware = args.uefi === true ? zlib.gunzipSync(fs.readFileSync(asset("bios/ovmf.fd.gz"))) : fs.readFileSync(args.uefi);
+    if(firmware.length <= 1 << 20) die("--uefi: no parece un firmware UEFI (OVMF.fd ocupa 2 o 4 MB)");
+    firmware = new Uint8Array(firmware).slice();
+    if(args["uefi-vars"] && fs.existsSync(args["uefi-vars"])) firmware.set(fs.readFileSync(args["uefi-vars"]));
+}
+else if(args["uefi-vars"]) die("--uefi-vars necesita --uefi");
+
 const { V86 } = await import("../src/browser/starter.js");
 const cd_folder = args.cd && fs.statSync(args.cd).isDirectory();
 const options = {
@@ -115,7 +129,7 @@ const options = {
     memory_size: (parseInt(args.mem, 10) || 1024) << 20,
     vga_memory_size: 16 << 20,
     acpi: !args["no-acpi"],
-    bios: { buffer: read(args.uefi || asset("bios/seabios.bin")) },
+    bios: { buffer: firmware ? firmware.buffer : read(asset("bios/seabios.bin")) },
     vga_bios: { buffer: read(asset("bios/vgabios.bin")) },
     boot_order: args.cd && !cd_folder ? 0x213 : 0x201,
     smp_cpus: parseInt(args.cpus, 10) || 1,
@@ -183,10 +197,21 @@ if(serve_screen) emulator.add_listener("emulator-ready", () => {
         e => process.stderr.write(`\r\n[v64] No se pudo abrir la pantalla: ${e.message}\r\n`));
 });
 
+// La zona de variables va al principio de la imagen y termina donde empieza el codigo (OVMF de 2 o 4 MB)
+function save_uefi_vars()
+{
+    const flash = args["uefi-vars"] && emulator.v86.cpu.flash;
+    if(!flash || !flash.dirty) return;
+    fs.writeFileSync(args["uefi-vars"], flash.data().subarray(0, flash.size >= 4 << 20 ? 0x84000 : 0x20000));
+    flash.dirty = false;
+}
+if(args["uefi-vars"]) setInterval(save_uefi_vars, 10000).unref();
+
 function quit()
 {
     if(process.stdin.isTTY) process.stdin.setRawMode(false);
     disk && disk.sync();
+    save_uefi_vars();
     process.exit(0);
 }
 emulator.add_listener("serial0-output-byte", b => process.stdout.write(Uint8Array.of(b)));

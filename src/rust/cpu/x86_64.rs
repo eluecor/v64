@@ -2099,6 +2099,29 @@ pub unsafe fn step64_exclusive_opcode() -> OrPageFault<bool> {
             }
             Ok(true)
         },
+        0xE0..=0xE3 => {
+            // LOOPNE, LOOPE, LOOP y JRCXZ (con 67, sobre ECX). No tocan los indicadores
+            let disp = (fetch_u8_rip()? as i8) as i64 as u64;
+            let mask = if addr_size_67 { 0xFFFF_FFFF } else { u64::MAX };
+            let mut count = CPU64.read_reg64(1) & mask;
+            let taken = if opcode == 0xE3 {
+                count == 0
+            }
+            else {
+                count = count.wrapping_sub(1) & mask;
+                CPU64.write_reg64(1, count);
+                count != 0
+                    && match opcode {
+                        0xE0 => !CPU64.lazy_flags.eval_cc(4),
+                        0xE1 => CPU64.lazy_flags.eval_cc(4),
+                        _ => true,
+                    }
+            };
+            if taken {
+                CPU64.rip = CPU64.rip.wrapping_add(disp);
+            }
+            Ok(true)
+        },
         0x81 | 0x83 => {
             // ALU r/m16/32/64, imm16/32s (0x81) or imm8s (0x83)
             let is_16 = op_size_66 && !rex.w;

@@ -741,6 +741,18 @@ static int cmpu64(const void *a, const void *b) { uint64_t x = *(const uint64_t 
 static void on_sig(int s) { sig = s; siglongjmp(jb, 1); }
 '''
 
+# LOOPcc y JRCXZ: cuentan con RCX entero, o con ECX si llevan 67 (y entonces lo extienden con ceros)
+for mn, pre in (("loop", ""), ("loope", ""), ("loopne", ""), ("jrcxz", ""),
+                ("loop", "addr32 "), ("loope", "addr32 "), ("loopne", "addr32 "), ("jecxz", "")):
+    tests.append((mn + ("_a32" if pre else ""), f"""
+    static const uint64_t C[] = {{ 0, 1, 2, 0x100000000ull, 0x100000001ull, ~0ull, 0xffffffffull, 0x8000000000000000ull }};
+    for (int i = 0; i < 64; i++) {{
+        uint64_t c = C[i & 7], z = i >> 3 & 1, t, fl;
+        __asm__ volatile("mov %3, %%rcx; cmp $1, %4; mov $1, %k1; {pre}{mn} 1f; mov $0, %k1; 1: pushfq; pop %2; mov %%rcx, %0"
+            : "=r"(c), "=&r"(t), "=&r"(fl) : "r"(c), "r"(z) : "rcx", "cc");
+        mix(c); mix(t); mix(fl & {ARITH:#x});
+    }}"""))
+
 def main():
     out = [HEADER.replace("@ITER@", str(ITER))]
     for i, (name, body) in enumerate(tests):

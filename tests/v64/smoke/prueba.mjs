@@ -22,8 +22,10 @@ class Machine
     constructor(...extra)
     {
         this.out = ""; this.n = 0;
-        this.p = spawn(process.env.V64_EXE || process.execPath, [...(process.env.V64_EXE ? [] : [path.join(ROOT, "tools/v64-node.mjs")]), "--mem", "512", "--kernel", path.join(ROOT, "build/smoke/vmlinuz"),
-            "--initrd", path.join(ROOT, "build/smoke/initrd.gz"), "--cmdline", "console=ttyS0 nokaslr tsc=reliable quiet", ...extra], { stdio: ["pipe", "pipe", "pipe"] });
+        // "disco" como primer argumento: sin nucleo, arranca de lo que diga el resto
+        const linux = extra[0] === "disco" ? (extra.shift(), []) : ["--kernel", path.join(ROOT, "build/smoke/vmlinuz"),
+            "--initrd", path.join(ROOT, "build/smoke/initrd.gz"), "--cmdline", "console=ttyS0 nokaslr tsc=reliable quiet"];
+        this.p = spawn(process.env.V64_EXE || process.execPath, [...(process.env.V64_EXE ? [] : [path.join(ROOT, "tools/v64-node.mjs")]), "--mem", "512", ...linux, ...extra], { stdio: ["pipe", "pipe", "pipe"] });
         Machine.all.push(this);
         this.p.stdout.on("data", d => { this.out += d; });
         this.p.stderr.on("data", d => { this.err = (this.err || "") + d; });
@@ -57,6 +59,27 @@ class Machine
 
 process.on("SIGTERM", () => { for(const m of Machine.all) m.p.kill("SIGKILL"); process.exit(1); });
 
+/** Escribe 20 MB al azar en el disco, vacia la cache y los relee */
+async function disk_check(m, modules, dev)
+{
+    const r = await m.run(`(${modules}) 2>/dev/null; for i in 1 2 3 4 5 6 7 8 9 10; do [ -b ${dev} ] || sleep 1; done; [ -b ${dev} ] || echo SIN-DISCO; ` +
+        `dd if=/dev/urandom of=/tmp/r bs=1M count=20 2>/dev/null; dd if=/tmp/r of=${dev} bs=1M conv=notrunc 2>/dev/null; sync; ` +
+        `echo 3 > /proc/sys/vm/drop_caches; dd if=${dev} bs=1M count=20 2>/dev/null | cmp - /tmp/r && echo IGUAL; rm /tmp/r`, 120);
+    ok(r === "IGUAL", `${dev}: ${r}`);
+}
+
+/** Volumen FAT16 vacio, sin particiones, en un disco de 128 MB */
+function format_fat16(file)
+{
+    const sectors = 262144, fat = 256, b = Buffer.alloc((1 + 2 * fat + 32) * 512);
+    b.set([0xEB, 0x3C, 0x90]); b.write("V64     ", 3, "latin1");
+    b.writeUInt16LE(512, 11); b[13] = 4; b.writeUInt16LE(1, 14); b[16] = 2; b.writeUInt16LE(512, 17); b[21] = 0xF8;
+    b.writeUInt16LE(fat, 22); b.writeUInt16LE(63, 24); b.writeUInt16LE(255, 26); b.writeUInt32LE(sectors, 32);
+    b[36] = 0x80; b[38] = 0x29; b.write("V64        FAT16   ", 43, "latin1"); b.set([0x55, 0xAA], 510);
+    for(const at of [512, 512 * (1 + fat)]) b.set([0xF8, 0xFF, 0xFF, 0xFF], at);
+    const f = fs.openSync(file, "r+"); fs.writeSync(f, b, 0, b.length, 0); fs.closeSync(f);
+}
+
 async function cpu(program, expected)
 {
     const m = await new Machine().boot();
@@ -69,7 +92,7 @@ async function cpu(program, expected)
 }
 
 const tests = {
-    async "CPU de 64 bits: 1221 casos frente a una CPU real"() { await cpu("/bin/difftest", "esperado.txt"); },
+    async "CPU de 64 bits: 1229 casos frente a una CPU real"() { await cpu("/bin/difftest", "esperado.txt"); },
     async "programas de 32 bits en un nucleo de 64: 424 casos"() { await cpu("/bin/difftest32", "esperado32.txt"); },
     async "varias vCPU y estado guardado a mitad de trabajo"()
     {
@@ -98,6 +121,56 @@ const tests = {
         ok(md5(fs.readFileSync(flat)) === want, "la imagen junta no coincide con lo que veia el invitado");
         ok(fs.statSync(layer).size < 8 << 20, "la capa guarda demasiado");
         ok(new FileDisk(flat, false).byteLength === data.length, "tamano");
+    },
+    async "disco SATA (AHCI): escritura, lectura y arranque desde la BIOS"()
+    {
+        const disk = path.join(TMP, "sata.img");
+        const m = await new Machine("--disk", disk, "--size", "64M", "--disk-bus", "ahci").boot();
+        await disk_check(m, "for k in libahci ahci; do insmod /mod/$k.ko; done", "/dev/sda");
+        await m.off();
+        // sector de arranque que escribe "OK!" por el puerto serie
+        const code = [0xBA, 0xF8, 0x03, ...[..."OK!"].flatMap(c => [0xB0, c.charCodeAt(0), 0xEE]), 0xF4, 0xEB, 0xFD];
+        const sector = Buffer.alloc(512); sector.set(code); sector.set([0x55, 0xAA], 510);
+        const f = fs.openSync(disk, "r+"); fs.writeSync(f, sector, 0, 512, 0); fs.closeSync(f);
+        const b = new Machine("disco", "--disk", disk, "--disk-bus", "ahci");
+        await b.wait("OK!", 60);
+        b.p.kill("SIGKILL");
+    },
+    async "UEFI y disco NVMe: arranca Linux desde el disco"()
+    {
+        const disk = path.join(TMP, "nvme.img"), vars = path.join(TMP, "vars.fd");
+        const nvme = ["--uefi", "--uefi-vars", vars, "--disk", disk, "--size", "128M", "--disk-bus", "nvme"];
+        let m = await new Machine(...nvme, "--share", path.join(ROOT, "build/smoke"), "--cpus", "2").boot();
+        ok(await m.run("[ -d /sys/firmware/efi ] && nproc") === "2", "no arranco por UEFI con 2 CPU");
+        await disk_check(m, "for k in nvme-auth nvme-core nvme netfs 9pnet 9pnet_virtio 9p; do insmod /mod/$k.ko; done", "/dev/nvme0n1");
+        await m.off();
+        format_fat16(disk);
+        m = await new Machine(...nvme, "--share", path.join(ROOT, "build/smoke")).boot();
+        const copy = await m.run("(for k in nvme-auth nvme-core nvme netfs 9pnet 9pnet_virtio 9p; do insmod /mod/$k.ko; done) 2>/dev/null; sleep 2; mkdir -p /d /c && mount -t vfat -o iocharset=cp437 /dev/nvme0n1 /d && mount -t 9p -o trans=virtio,version=9p2000.L host9p /c && " +
+            "cp /c/vmlinuz /d/linux.efi && cp /c/initrd.gz /d/ && " +
+            "echo 'fs0:\\linux.efi initrd=\\initrd.gz console=ttyS0 nokaslr tsc=reliable quiet' > /d/startup.nsh; umount /d && echo LISTO", 120);
+        ok(copy === "LISTO", copy);
+        await m.off();
+        ok(fs.existsSync(vars) && fs.statSync(vars).size === 0x84000, "no se guardan las variables de UEFI");
+        const d = new Machine("disco", ...nvme);
+        await d.wait("~ # ", 200);
+        ok(await d.run("[ -d /sys/firmware/efi ] && echo efi") === "efi", "sin UEFI");
+        await d.off();
+    },
+    async "teclado y raton USB"()
+    {
+        const keys = path.join(TMP, "teclas.txt");
+        const m = await new Machine("--usb", "--keys", keys).boot();
+        const r = await m.run("for k in xhci-pci-renesas xhci-pci hid usbhid hid-generic; do insmod /mod/$k.ko; done 2>/dev/null; sleep 5; " +
+            "for e in /sys/class/input/event*; do echo ${e##*/} $(cat $e/device/name) $(cat $e/device/id/bustype); done");
+        const usb = r.split("\n").filter(l => l.endsWith(" 0003")).map(l => l.split(" ")[0]);
+        ok(usb.length === 2, "dispositivos USB: " + r);
+        const events = m.run(`for e in ${usb.join(" ")}; do timeout 12 cat /dev/input/$e > /tmp/$e & done; sleep 13; wc -c ${usb.map(e => "/tmp/" + e).join(" ")}`, 60);
+        await new Promise(r => setTimeout(r, 5000));
+        fs.appendFileSync(keys, "texto abc\nraton 20 -5\nclic\n");
+        const sizes = (await events).split("\n").slice(0, 2).map(l => parseInt(l, 10));
+        ok(sizes.length === 2 && sizes.every(n => n >= 24 * 3), "eventos recibidos: " + sizes);
+        await m.off();
     },
     async "red: descarga, subida, puerto abierto y accesos denegados"()
     {

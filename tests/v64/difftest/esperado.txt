@@ -1,4 +1,4 @@
-DIFFTEST-BEGIN 1221
+DIFFTEST-BEGIN 1229
 addq 862317a445f37393
 subq f62a4e490e6c1a67
 andq 4d5ecbfb7fbcc250
@@ -1220,4 +1220,12 @@ movdqa_load_desalineado SIG11
 movdqa_store_desalineado SIG11
 movaps_load_desalineado SIG11
 movaps_store_desalineado SIG11
+loop d454ed26bdf28065
+loope 7cefa5725a72b365
+loopne fa4d8d6407924965
+jrcxz 1e314a297855f6c5
+loop_a32 fcdbe09ac169cd85
+loope_a32 df7e1a5e88a82685
+loopne_a32 db5f3f8bab285f85
+jecxz ec65af67a488c845
 DIFFTEST-END
