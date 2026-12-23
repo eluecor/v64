@@ -122,11 +122,13 @@ if(args.uefi)
 }
 else if(args["uefi-vars"]) die("--uefi-vars necesita --uefi");
 
+if(parseInt(args.mem, 10) > 2048) console.error("[v64] --mem: el maximo son 2048 MB; se usan 2048");
+
 const { V86 } = await import("../src/browser/starter.js");
 const cd_folder = args.cd && fs.statSync(args.cd).isDirectory();
 const options = {
     wasm_path: args.wasm || asset("build/v86_64.wasm"),
-    memory_size: (parseInt(args.mem, 10) || 1024) << 20,
+    memory_size: (parseInt(args.mem, 10) || 1024) * (1 << 20),
     vga_memory_size: 16 << 20,
     acpi: !args["no-acpi"],
     bios: { buffer: firmware ? firmware.buffer : read(asset("bios/seabios.bin")) },
