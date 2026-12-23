@@ -21,6 +21,7 @@ import { DMA } from "./dma.js";
 import { UART } from "./uart.js";
 import { ParallelPort } from "./parallel.js";
 import { Ne2k } from "./ne2k.js";
+import { E1000 } from "./e1000.js";
 import { IO } from "./io.js";
 import { VirtioConsole } from "./virtio_console.js";
 import { PCI } from "./pci.js";
@@ -598,6 +599,7 @@ CPU.prototype.get_state = function()
     state[97] = this.devices.xhci;
     state[98] = this.devices.hda_audio;
     state[99] = this.flash;
+    state[100] = this.devices.e1000;
 
     return state;
 };
@@ -774,6 +776,7 @@ CPU.prototype.set_state = function(state)
     this.devices.nvme && state[95] && this.devices.nvme.set_state(state[95]);
     this.devices.ahci && state[96] && this.devices.ahci.set_state(state[96]);
     this.devices.xhci && state[97] && this.devices.xhci.set_state(state[97]);
+    this.devices.e1000 && state[100] && this.devices.e1000.set_state(state[100]);
     this.flash && state[99] && this.flash.set_state(state[99]);
     this.devices.hda_audio && state[98] && this.devices.hda_audio.set_state(state[98]);
 
@@ -987,6 +990,10 @@ CPU.prototype.reboot_internal = function()
     if(this.devices.virtio_net)
     {
         this.devices.virtio_net.reset();
+    }
+    if(this.devices.e1000)
+    {
+        this.devices.e1000.reset();
     }
     if(this.devices.ps2)
     {
@@ -1301,6 +1308,10 @@ CPU.prototype.init = function(settings, device_bus)
         if(settings.net_device.type === "ne2k")
         {
             this.devices.net = new Ne2k(this, device_bus, settings.preserve_mac_from_state_image, settings.mac_address_translation);
+        }
+        else if(settings.net_device.type === "e1000")
+        {
+            this.devices.e1000 = new E1000(this, device_bus);
         }
         else if(settings.net_device.type === "virtio")
         {

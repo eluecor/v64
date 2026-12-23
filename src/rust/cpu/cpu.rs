@@ -4439,6 +4439,10 @@ pub unsafe fn do_many_cycles_native() {
         && !*in_hlt
     {
         cycle_internal();
+        if IRQ_AFTER_INSTRUCTION {
+            IRQ_AFTER_INSTRUCTION = false;
+            handle_irqs();
+        }
         #[cfg(feature = "x86_64")]
         if is_64bit_mode() {
             return; // seguir en el bucle de 64 bits, con su JIT
@@ -5677,17 +5681,17 @@ pub unsafe fn handle_irqs() {
     }
 }
 
-pub unsafe fn handle_irqs_not_in_jit() {
-    #[cfg(debug_assertions)]
-    if in_jit && *flags & FLAG_INTERRUPT != 0 {
-        // NOTE: this assertion can be hit:
-        // - block boundary memory writes, e.g. fpu, rep string (false positive)
-        // - cross-page write
-        dbg_assert!(pic::pic_acknowledge_irq().is_none());
-        dbg_assert!(apic::acknowledge_irq().is_none());
-    }
+/// Interrupciones que mirar en cuanto termine la instruccion (o el bloque) en curso, fuera del modo de 64 bits
+static mut IRQ_AFTER_INSTRUCTION: bool = false;
 
-    handle_irqs();
+/// Tras escribir en el APIC o el IOAPIC: la instruccion aun no ha terminado
+pub unsafe fn handle_irqs_not_in_jit() {
+    #[cfg(feature = "x86_64")]
+    if is_long_mode_active() {
+        IRQ_CHECK_PENDING = true;
+        return;
+    }
+    IRQ_AFTER_INSTRUCTION = true;
 }
 
 unsafe fn pic_call_irq(interrupt_nr: u8) {
@@ -5815,7 +5819,12 @@ unsafe fn device_irq_changed() {
         IRQ_CHECK_PENDING = true;
         return;
     }
-    handle_irqs()
+    if memory::IN_DEVICE_ACCESS {
+        handle_irqs_not_in_jit()
+    }
+    else {
+        handle_irqs()
+    }
 }
 
 pub unsafe fn device_raise_irq_pub(i: u8) { device_raise_irq(i) }

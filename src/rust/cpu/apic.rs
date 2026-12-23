@@ -436,6 +436,9 @@ fn write32_internal(apic: &mut Apic, addr: u32, value: u32) {
                 dbg_log!("Set tpr: {:02x}", value & 0xFF);
             }
             apic.tpr = value & 0xFF;
+            // CR8 es el mismo registro
+            #[cfg(feature = "x86_64")]
+            unsafe { crate::cpu::x86_64::CPU64.cr8 = (value >> 4 & 0xF) as u64 };
         },
 
         0xB0 => {

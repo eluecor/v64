@@ -436,6 +436,7 @@
           <label>Red PCI</label>
           <select id="opt_net">
             <option value="ne2k">NE2000 (compatible)</option>
+            <option value="e1000">Intel E1000 (Windows 7)</option>
             <option value="virtio">VirtIO-Net</option>
             <option value="none">Desactivada</option>
           </select>
@@ -514,7 +515,7 @@ $("btn_preset_64").addEventListener("click", () => {
 });
 
 $("btn_preset_win7").addEventListener("click", async () => {
-  // Windows 7 x64: controladores incluidos solo para IDE, VGA estandar, PS/2 y ACPI
+  // Windows 7 x64: controladores incluidos para IDE, VGA estandar, PS/2, ACPI y la red E1000
   $("opt_ram").value = 2048;
   $("opt_vram").value = 16;
   $("opt_cpus").value = 1;
@@ -524,7 +525,7 @@ $("btn_preset_win7").addEventListener("click", async () => {
   $("chk_xhci").checked = false;
   $("chk_vblk").checked = false;
   $("chk_hda").checked = false;
-  $("opt_net").value = "none";
+  $("opt_net").value = "e1000";
   $("opt_boot").value = "531";
   $("opt_firmware").value = "seabios";
   $("custom_bios_wrap").style.display = "none";
@@ -715,6 +716,7 @@ function start_machine(resume) {
 
   const net = $("opt_net").value;
   if(net === "virtio") opts.net_device = { type: "virtio" };
+  else if(net === "e1000") opts.net_device = { type: "e1000" };
   else if(net === "ne2k") opts.net_device = { type: "ne2k" };
   const relay = $("opt_relay").value.trim();
   if(relay && net !== "none") opts.network_relay_url = relay;

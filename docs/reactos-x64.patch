@@ -1,0 +1,18 @@
+diff --git a/drivers/base/bootvid/vidinit.S b/drivers/base/bootvid/vidinit.S
+index 3e920a68..3d72d085 100644
+--- a/drivers/base/bootvid/vidinit.S
++++ b/drivers/base/bootvid/vidinit.S
+@@ -146,10 +146,10 @@
+     #ifdef _CONTROL_FLOW_GUARD
+         /* __guard_dispatch_icall_fptr() validates RAX and tail-jumps
+          * directly to it while preserving RSP, RCX, and RDX. */
+-        mov rax, qword ptr [VidInitialize_Stub]
+-        jmp qword ptr [__guard_dispatch_icall_fptr] // Validate and tail-call the stub.
++        mov rax, qword ptr VidInitialize_Stub[rip]
++        jmp qword ptr __guard_dispatch_icall_fptr[rip] // Validate and tail-call the stub.
+     #else
+-        jmp qword ptr [VidInitialize_Stub] // Tail-call the stub.
++        jmp qword ptr VidInitialize_Stub[rip] // Tail-call the stub.
+     #endif
+     ENDFUNC
+ 

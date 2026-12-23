@@ -58,8 +58,9 @@ navegador, con un disco virtual que se conserva entre sesiones.
 
 1. Pulsa **«Perfil Windows 7 x64»**. Ese botón:
    - pone 2 GB de RAM, 1 vCPU, ACPI activado y el orden de arranque «CD → Disco»;
-   - desactiva NVMe, AHCI, USB 3.0, VirtIO, sonido y red, porque Windows 7 no trae
-     controladores para ellos y solo usa IDE, VGA estándar, PS/2 y ACPI;
+   - desactiva NVMe, AHCI, USB 3.0, VirtIO y sonido, y deja IDE, VGA estándar, PS/2 y ACPI, para los
+     que Windows 7 trae controladores;
+   - pone la tarjeta de red **Intel E1000** (PRO/1000 MT), cuyo controlador también incluye Windows 7;
    - crea (o selecciona, si ya existe) el disco persistente **`win7.img` de 40 GB**.
      El disco no ocupa espacio hasta que se escribe en él.
 2. En **«Imagen ISO / CD-ROM de arranque»** elige tu ISO de Windows 7. La ISO se lee
@@ -145,15 +146,27 @@ Ubuntu, el equivalente (`tools/xfce-ligero.sh`) redujo el arranque hasta el escr
 
 En **«O una carpeta de este equipo como CD de datos»** elige una carpeta: aparece como una unidad de
 CD de solo lectura. Hace falta apagar y volver a iniciar para cambiarla, y no sirve a la vez que una
-ISO. De Windows hacia fuera todavía no hay un camino directo: Windows 7 x64 no trae controlador para
-las tarjetas de red que emula v64.
+ISO. De Windows hacia fuera, usa la red (apartado siguiente).
+
+### Red
+
+Windows debería instalar solo la tarjeta «Intel(R) PRO/1000 MT» y pedir la dirección por DHCP.
+Se ha probado con Linux y con ReactOS, no con Windows 7.
+
+- **Fuera del navegador:** añade `--net e1000`. Sale a internet sin más pasos; con `--host-access`, Windows
+  llega también a los servicios de tu equipo en `10.0.2.2`.
+- **En el navegador:** abre `bun tools/v64-red.mjs` y escribe `ws://127.0.0.1:8086` en «Puente de red». Sin él, la
+  tarjeta aparece pero no hay conexión.
+
+Windows 7 ya no recibe actualizaciones de seguridad: no lo uses con la red para nada delicado. Para instalarlo sin
+red, usa `--net none` o elige «Desactivada» en «Red PCI».
 
 ## 8. Con el disco en un fichero normal (Bun o Node.js)
 
 `tools/v64-node.mjs` ejecuta la misma máquina fuera del navegador, sin permisos de administrador:
 
 ```
-bun tools/v64-node.mjs --cd win7.iso --disk win7.img --size 40G --mem 2048 --net none --screen
+bun tools/v64-node.mjs --cd win7.iso --disk win7.img --size 40G --mem 2048 --net e1000 --screen
 ```
 
 Abre la dirección que muestra para ver la pantalla. Ventajas: el disco es un fichero que puedes
