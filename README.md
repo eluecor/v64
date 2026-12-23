@@ -139,7 +139,7 @@ programas bajó de 16 a 12 s. Para Xfce, ver `tools/xfce-ligero.sh`.
 
 ```bash
 bash tests/v64/smoke/preparar.sh       # descarga un núcleo de Ubuntu y prepara build/smoke
-bun tests/v64/smoke/prueba.mjs         # CPU (1229 casos de 64 bits y 424 de 32), varias vCPU, estado, discos, red y carpetas
+bun tests/v64/smoke/prueba.mjs         # CPU (1535 casos de 64 bits y 424 de 32), varias vCPU, estado, discos, red y carpetas
 ```
 
 ### En modo nativo (`v64-native`)

@@ -3670,6 +3670,11 @@ pub unsafe fn instr_0FA2() {
 
             #[cfg(feature = "x86_64")]
             {
+                // MCE y MCA: todas las CPU de 64 bits los tienen y el cargador de ReactOS x64 los exige.
+                // IA32_MCG_CAP = 0: ningun banco de errores, asi que nunca hay nada que comunicar.
+                edx |= 1 << 7 | 1 << 14;
+                // MTRR: los programa la BIOS; un nucleo NT de 64 bits los exige. No cambian nada aqui.
+                edx |= 1 << 12;
                 if logical_cpus > 1 {
                     edx |= 1 << 28; // HTT (multi-logical-processor)
                 }

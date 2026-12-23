@@ -753,6 +753,90 @@ for mn, pre in (("loop", ""), ("loope", ""), ("loopne", ""), ("jrcxz", ""),
         mix(c); mix(t); mix(fl & {ARITH:#x});
     }}"""))
 
+# MMX en 64 bits: con registros, y con un operando de memoria que necesita REX (base R12, indice R13)
+mmx = """paddb paddw paddd paddq psubb psubw psubd psubq paddsb paddsw paddusb paddusw psubsb psubsw psubusb psubusw
+pmullw pmulhw pmulhuw pmuludq pmaddwd pand pandn por pxor pcmpeqb pcmpeqw pcmpeqd pcmpgtb pcmpgtw pcmpgtd
+packsswb packssdw packuswb punpcklbw punpcklwd punpckldq punpckhbw punpckhwd punpckhdq psrlw psrld psrlq psraw psrad
+psllw pslld psllq pavgb pavgw pmaxub pmaxsw pminub pminsw psadbw movq""".split()
+forms = [(m, f"{m} %%mm1, %%mm0", f"{m} 8(%%r12,%%r13,2), %%mm0") for m in mmx]
+forms += [("pshufw", "pshufw $0x1b, %%mm1, %%mm0", "pshufw $0x93, 8(%%r12,%%r13,2), %%mm0"),
+          ("pinsrw", "mov $0x12345678, %%r9d; pinsrw $2, %%r9d, %%mm0", "pinsrw $3, 8(%%r12,%%r13,2), %%mm0"),
+          ("movd_load", "mov $0x9abcdef0, %%r14d; movd %%r14d, %%mm0", "movd 8(%%r12,%%r13,2), %%mm0"),
+          ("movd_store", "movd %%mm1, %%r15d; movq %%r15, %%mm0", "movd %%mm0, 8(%%r12,%%r13,2)"),
+          ("movq_store", "movntq %%mm1, 8(%%r12,%%r13,2)", "movq %%mm0, 8(%%r12,%%r13,2)"),
+          ("pextrw", "pextrw $1, %%mm1, %%r10d; movq %%r10, %%mm0", "pextrw $3, %%mm0, %%r11d; movq %%r11, %%mm0"),
+          ("pmovmskb", "pmovmskb %%mm1, %%r8d; movq %%r8, %%mm0", "pmovmskb %%mm0, %%r14d; movq %%r14, %%mm0"),
+          ("maskmovq", "lea 8(%%r12), %%rdi; maskmovq %%mm1, %%mm0", "maskmovq %%mm0, %%mm1"),
+          ("shift_imm", "psrlw $3, %%mm0; pslld $5, %%mm0; psraw $2, %%mm0", "psrlq $9, %%mm0; psrad $4, %%mm0; psllq $70, %%mm1; por %%mm1, %%mm0"),
+          ("cvtpi2ps", "movq2dq %%mm0, %%xmm9; cvtpi2ps %%mm1, %%xmm9; movdq2q %%xmm9, %%mm0", "cvtpi2ps 8(%%r12,%%r13,2), %%xmm10; movdq2q %%xmm10, %%mm0"),
+          ("cvtpi2pd", "cvtpi2pd %%mm1, %%xmm11; movhlps %%xmm11, %%xmm11; movdq2q %%xmm11, %%mm0", "cvtpi2pd 8(%%r12,%%r13,2), %%xmm12; movdq2q %%xmm12, %%mm0"),
+          ("cvtps2pi", "cvtpi2ps %%mm1, %%xmm9; cvtps2pi %%xmm9, %%mm0", "cvttps2pi 8(%%r12,%%r13,2), %%mm0"),
+          ("cvtpd2pi", "cvtpi2pd %%mm1, %%xmm13; cvtpd2pi %%xmm13, %%mm0", "cvtpi2pd %%mm1, %%xmm13; cvttpd2pi %%xmm13, %%mm0")]
+for name, r_form, m_form in forms:
+    for form, ins in (("r", r_form), ("m", m_form)):
+        tests.append((f"mmx64_{name}_{form}", f"""
+    for (int i = 0; i < ITER; i++) {{
+        uint64_t m[4], r; V16 a, b; fill16(&a, i); fill16(&b, i + 7);
+        memcpy(m, &a, 16); memcpy(m + 2, &b, 16);
+        __asm__ volatile("mov %2, %%r12; mov $4, %%r13d; movq %3, %%mm0; movq %4, %%mm1; mov %2, %%rdi; {ins}; movq %%mm0, %%r14; mov %%r14, %0; emms"
+            : "=m"(r), "+m"(m) : "r"(m), "m"(m[0]), "m"(m[3])
+            : "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "memory", "cc");
+        mix(r); mixv(m, 32);
+    }}"""))
+
+# Operandos de 16 bits con registros altos (66 + REX), en registro y en memoria: contra el interprete clasico, que ignora REX.
+# Cada caso: nombre, indicadores definidos y las dos formas. RAX, R9W y R10W son los datos; R11, el contador
+A16, CZ = 0x8D5, 0x41
+def two(op, fl): return (op, fl, f"{op} %%r9w, %%r10w", f"{op} %%r9w, 8(%%r12,%%r13,2)"), (op + "_load", fl, f"{op} %%r10w, %%r9w", f"{op} 8(%%r12,%%r13,2), %%r10w")
+ops16 = [x for op in ("add", "sub", "adc", "sbb", "cmp") for x in two(op, 0x8D5)] + [x for op in ("and", "or", "xor") for x in two(op, 0x8C5)]
+ops16 += [("test", 0x8C5, "test %%r9w, %%r10w", "test %%r9w, 8(%%r12,%%r13,2)"), ("mov", 0x8D5, "mov %%r9w, %%r10w", "mov %%r9w, 8(%%r12,%%r13,2)"),
+          ("mov_load", 0x8D5, "mov %%r10w, %%r9w", "mov 8(%%r12,%%r13,2), %%r10w"), ("xchg", 0x8D5, "xchg %%r9w, %%r10w", "xchg %%r9w, 8(%%r12,%%r13,2)"),
+          ("xchg_ax", 0x8D5, "xchg %%ax, %%r10w", "xchg %%ax, %%r15w; mov %%r15w, %%r9w"),
+          ("cmpxchg", 0x8D5, "cmpxchg %%r9w, %%r10w", "lock cmpxchg %%r9w, 8(%%r12,%%r13,2)"),
+          ("cmpxchg_eq", 0x8D5, "mov %%r10w, %%ax; cmpxchg %%r9w, %%r10w", "mov 8(%%r12,%%r13,2), %%ax; lock cmpxchg %%r9w, 8(%%r12,%%r13,2)"),
+          ("xadd", 0x8D5, "xadd %%r9w, %%r10w", "lock xadd %%r9w, 8(%%r12,%%r13,2)"),
+          ("imul2", 0x801, "imul %%r9w, %%r10w", "imul 8(%%r12,%%r13,2), %%r10w"), ("imul3", 0x801, "imul $1234, %%r9w, %%r10w", "imul $1234, 8(%%r12,%%r13,2), %%r10w"),
+          ("imul3b", 0x801, "imul $-7, %%r9w, %%r10w", "imul $-7, 8(%%r12,%%r13,2), %%r10w"),
+          ("mul", 0x801, "mul %%r9w", "mulw 8(%%r12,%%r13,2)"), ("imul1", 0x801, "imul %%r9w", "imulw 8(%%r12,%%r13,2)"),
+          ("div", 0, "xor %%edx, %%edx; or $1, %%r9w; div %%r9w", "xor %%edx, %%edx; orw $1, 8(%%r12,%%r13,2); divw 8(%%r12,%%r13,2)"),
+          ("inc", 0x8D5, "inc %%r10w", "incw 8(%%r12,%%r13,2)"), ("dec", 0x8D5, "dec %%r10w", "decw 8(%%r12,%%r13,2)"),
+          ("neg", 0x8D5, "neg %%r10w", "negw 8(%%r12,%%r13,2)"), ("not", 0x8D5, "not %%r10w", "notw 8(%%r12,%%r13,2)"),
+          ("shl", 0xC5, "mov %%r11b, %%cl; and $15, %%cl; shl %%cl, %%r10w; test %%r10w, %%r10w", "shlw $3, 8(%%r12,%%r13,2)"),
+          ("shr", 0xC5, "shr $5, %%r10w", "shrw $5, 8(%%r12,%%r13,2)"), ("sar", 0xC5, "sar $5, %%r10w", "sarw $1, 8(%%r12,%%r13,2)"),
+          ("rol", 1, "rol $5, %%r10w", "rolw $1, 8(%%r12,%%r13,2)"), ("ror", 1, "ror $5, %%r10w", "rorw $3, 8(%%r12,%%r13,2)"),
+          ("rcl", 1, "rcl $1, %%r10w", "rclw $3, 8(%%r12,%%r13,2)"), ("rcr", 1, "rcr $4, %%r10w", "rcrw $1, 8(%%r12,%%r13,2)"),
+          ("shld", 0xC5, "shld $5, %%r9w, %%r10w", "shldw $5, %%r9w, 8(%%r12,%%r13,2)"), ("shrd", 0xC5, "shrd $5, %%r9w, %%r10w", "shrdw $5, %%r9w, 8(%%r12,%%r13,2)"),
+          ("shld_cl", 0, "mov %%r11b, %%cl; and $15, %%cl; shld %%cl, %%r9w, %%r10w", "mov %%r11b, %%cl; and $15, %%cl; shldw %%cl, %%r9w, 8(%%r12,%%r13,2)"),
+          ("shrd_cl", 0, "mov %%r11b, %%cl; and $15, %%cl; shrd %%cl, %%r9w, %%r10w", "mov %%r11b, %%cl; and $15, %%cl; shrdw %%cl, %%r9w, 8(%%r12,%%r13,2)"),
+          ("movzx", 0x8D5, "movzbw %%r9b, %%r10w", "movzbw 8(%%r12,%%r13,2), %%r10w"), ("movsx", 0x8D5, "movsbw %%r9b, %%r10w", "movsbw 8(%%r12,%%r13,2), %%r10w"),
+          ("bsf", 0x40, "or $0x4000, %%r9w; bsf %%r9w, %%r10w", "orw $0x4000, 8(%%r12,%%r13,2); bsfw 8(%%r12,%%r13,2), %%r10w"),
+          ("bsr", 0x40, "or $2, %%r9w; bsr %%r9w, %%r10w", "orw $2, 8(%%r12,%%r13,2); bsrw 8(%%r12,%%r13,2), %%r10w"),
+          ("tzcnt", CZ, "tzcnt %%r9w, %%r10w", "tzcntw 8(%%r12,%%r13,2), %%r10w"), ("lzcnt", CZ, "lzcnt %%r9w, %%r10w", "lzcntw 8(%%r12,%%r13,2), %%r10w"),
+          ("popcnt", 0x8D5, "popcnt %%r9w, %%r10w", "popcntw 8(%%r12,%%r13,2), %%r10w"),
+          ("push", 0x8D5, "push %%r9w; pop %%r10w", "pushw 8(%%r12,%%r13,2); popw 10(%%r12,%%r13,2)"),
+          ("movbe", 0x8D5, "xchg %%r9b, %%r10b", "movbe 8(%%r12,%%r13,2), %%r10w; movbe %%r9w, 8(%%r12,%%r13,2)"),
+          ("lea", 0x8C5, "lea 5(%%r9,%%r10), %%r10w", "lea 8(%%r12,%%r13,2), %%r10w; sub %%r12w, %%r10w; test %%r10w, %%r10w"),
+          ("cbw", 0x8D5, "cbtw; cwtd; mov %%dx, %%r10w", "lodsw; stosw"), ("movs16", 0x8D5, "movsw; scasw", "std; movsw; cld; cmpsw"),
+          ("repne_scasw", 0x8D5, "mov $5, %%ecx; mov 6(%%rdi), %%ax; repne scasw", "mov $8, %%ecx; repe cmpsw"),
+          ("segm", 0x8D5, "mov %%ss, %%r10w", "mov %%ss, 8(%%r12,%%r13,2)"), ("imm", 0x8C5, "mov $0x9234, %%r10w; and $0x7ff0, %%r10w", "movw $0x9234, 8(%%r12,%%r13,2); xorw $0x7ff0, 8(%%r12,%%r13,2)")]
+for op in ("bt", "bts", "btr", "btc"):
+    ops16 += [(op, 1, f"{op} %%r9w, %%r10w", f"and $31, %%r9w; {op}w %%r9w, 8(%%r12,%%r13,2)"), (op + "_i", 1, f"{op} $9, %%r10w", f"{op}w $9, 8(%%r12,%%r13,2)")]
+for cc in ("o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g"):
+    ops16.append(("cmov" + cc, 0x8D5, f"cmp %%r9w, %%r10w; cmov{cc} %%r9w, %%r10w", f"cmp %%r9w, %%r10w; cmov{cc}w 8(%%r12,%%r13,2), %%r10w"))
+for name, fl, r_form, m_form in ops16:
+    for form, ins in (("r", r_form), ("m", m_form)):
+        tests.append((f"op16_{name}_{form}", f"""
+    for (int i = 0; i < ITER; i++) {{
+        uint64_t m[4], x[6]; V16 a, b; fill16(&a, i); fill16(&b, i + 7);
+        memcpy(m, &a, 16); memcpy(m + 2, &b, 16);
+        __asm__ volatile("mov %2, %%r12; mov $4, %%r13d; mov %%r12, %%rsi; lea 16(%%r12), %%rdi; mov (%%r12), %%r9; mov 8(%%r12), %%r10; mov 24(%%r12), %%rax;"
+            "mov %%r9, %%r15; mov %3, %%r11d; mov $0x1122334455667788, %%rdx; mov $0x99aabbccddeeff00, %%rcx; bt $0, %%r11d; {ins};"
+            "pushfq; pop %%r14; mov %%rax, %0; mov %%r9, 8+%0; mov %%r10, 16+%0; mov %%rdx, 24+%0; mov %%r14, 32+%0; mov %%rcx, 40+%0"
+            : "=m"(x), "+m"(m) : "r"(m), "r"(i)
+            : "rax", "rcx", "rdx", "rsi", "rdi", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "memory", "cc");
+        x[4] &= {fl}; mixv(x, 48); mixv(m, 32);
+    }}"""))
+
 def main():
     out = [HEADER.replace("@ITER@", str(ITER))]
     for i, (name, body) in enumerate(tests):

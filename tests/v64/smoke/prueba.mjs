@@ -87,12 +87,12 @@ async function cpu(program, expected)
     const parse = t => new Map(t.split("\n").map(l => l.trim().split(/\s+/)).filter(a => a.length > 1).map(a => [a[0], a.slice(1).join(" ")]));
     const want = parse(fs.readFileSync(path.join(ROOT, "tests/v64/difftest", expected), "utf8")), have = parse(got);
     const bad = [...want].filter(([k, v]) => have.get(k) !== v).map(([k]) => k);
-    ok(!bad.length, `${bad.length} distintos: ${bad.slice(0, 20).map(k => `${k} ${have.get(k)} (esperado ${want.get(k)})`).join("; ")}`);
+    ok(!bad.length, `${bad.length} distintos: ${bad.slice(0, 400).map(k => `${k} ${have.get(k)} (esperado ${want.get(k)})`).join("; ")}`);
     await m.off();
 }
 
 const tests = {
-    async "CPU de 64 bits: 1229 casos frente a una CPU real"() { await cpu("/bin/difftest", "esperado.txt"); },
+    async "CPU de 64 bits: 1535 casos frente a una CPU real"() { await cpu("/bin/difftest", "esperado.txt"); },
     async "programas de 32 bits en un nucleo de 64: 424 casos"() { await cpu("/bin/difftest32", "esperado32.txt"); },
     async "varias vCPU y estado guardado a mitad de trabajo"()
     {
