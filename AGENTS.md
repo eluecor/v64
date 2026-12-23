@@ -84,6 +84,10 @@ Cuando falle, por este orden:
 - **CPUID:** no anuncies nada que no esté completo, también en XSAVE y en 32 bits. El sistema lo usará.
 - **Interrupciones:** Linux y Windows duermen con `sti; hlt`. Las interrupciones pendientes se atienden justo
   tras la instrucción que sigue a STI (`STI_SHADOW`).
+- **CR8:** al bajarlo hay que atender lo pendiente antes de la instrucción siguiente. Windows y ReactOS bajan así el
+  IRQL y cuentan con que sus interrupciones de software (APC, DPC) entren ya.
+- **Vía clásica en 64 bits:** lo que el intérprete de 64 bits no conoce va al clásico, que **ignora REX** (R8 a R15). El
+  registro lo avisa con `64-bit via clasica`; si aparece una instrucción nueva, impleméntala en `x86_64.rs`.
 - **Interrupciones desde un dispositivo:** si las pide durante un acceso del invitado (`device_access`), se entregan al
   terminar la instrucción. A mitad, el JIT de 32 bits las perdía y el PIC se quedaba bloqueado.
 - **MMIO en JavaScript:** las direcciones llegan con signo; usa `addr - base >>> 0`.
@@ -98,7 +102,11 @@ Arranca desde su CD hasta el escritorio (32 bits, compatible con NT 5.2), con re
 `node tools/v64-node.mjs --mem 1024 --cd bootcd.iso --screen`. También con `--net e1000`: es la prueba más parecida a
 Windows que hay de esa tarjeta. Escribe sus mensajes de depuración por COM1.
 
+**ReactOS de 64 bits** (`amd64`) llega también al escritorio, con red por E1000. Es la mejor prueba del modo de 64 bits
+con un núcleo de estilo Windows. No hay CD oficial: se compila (`-DARCH=amd64`, con `g++-mingw-w64-x86-64-posix` y
+`libgmp-dev`). La revisión `2f40c31e` necesita `docs/reactos-x64.patch`. No ejecuta programas de 32 bits.
+
 ## Estado de Windows 7 x64
 
 **Nunca se ha arrancado en v64.** Están hechos y probados con Linux: ACPI, APIC, IOAPIC, HPET, IDE, CD, VGA,
-programas de 32 bits y el salto de WoW64. Guía de instalación: `docs/windows7.md`.
+programas de 32 bits y el salto de WoW64; y con ReactOS x64: CR8, APC, MMX en el núcleo y la red E1000. Guía de instalación: `docs/windows7.md`.
