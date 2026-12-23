@@ -42,7 +42,7 @@ const HELP = `Uso: ${globalThis.V64_ASSETS ? "v64" : "node tools/v64-node.mjs"} 
   --flatten SALIDA   junta --disk y --layer en una imagen RAW nueva y termina
   --disk-bus TIPO    ide (por defecto), ahci (SATA) o nvme; de nvme solo se arranca con --uefi
  Red y archivos
-  --net TIPO         virtio (por defecto), ne2k o none
+  --net TIPO         virtio (por defecto), e1000 (Intel; Windows 7 trae su controlador), ne2k o none
   --forward A:B      el puerto A de este equipo entra al puerto B del invitado (se puede repetir)
   --host-access      el invitado puede usar los servicios de este equipo en 10.0.2.2
   --share CARPETA    carpeta compartida con Linux:  mount -t 9p -o trans=virtio host9p /mnt
@@ -79,7 +79,7 @@ for(let i = 2; i < process.argv.length; i++)
 }
 if(args.help) { console.log(HELP); process.exit(0); }
 args.net ||= "virtio";
-if(!["virtio", "ne2k", "none"].includes(args.net)) die("--net admite virtio, ne2k o none");
+if(!["virtio", "e1000", "ne2k", "none"].includes(args.net)) die("--net admite virtio, e1000, ne2k o none");
 
 args["disk-bus"] ||= "ide";
 if(!["ide", "ahci", "nvme"].includes(args["disk-bus"])) die("--disk-bus admite ide, ahci o nvme");

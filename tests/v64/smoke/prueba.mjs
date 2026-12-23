@@ -172,6 +172,90 @@ const tests = {
         ok(sizes.length === 2 && sizes.every(n => n >= 24 * 3), "eventos recibidos: " + sizes);
         await m.off();
     },
+    async "E1000: segmentacion, sumas, VLAN y EEPROM"()
+    {
+        const { E1000 } = await import(new URL("../../../src/e1000.js", import.meta.url));
+        const mem = new Uint8Array(1 << 20), mv = new DataView(mem.buffer), sent = [], port = {};
+        const cpu = { read_blob: (a, n) => mem.subarray(a, a + n), write_blob: (b, a) => mem.set(b, a),
+            io: { mmap_register() {}, register_read() {}, register_write() {} },
+            devices: { pci: { register_device() {}, raise_irq() { port.irq = true; }, lower_irq() { port.irq = false; } } } };
+        const nic = new E1000(cpu, { register() {}, send: (n, d) => { if(n === "net0-send") sent.push(d); } });
+        const sum = (b, extra = 0) => { let t = extra; for(let i = 0; i < b.length; i++) t += i & 1 ? b[i] : b[i] << 8; while(t > 65535) t = (t & 65535) + (t >> 16); return t; };
+
+        // EEPROM: por registro y bit a bit, y suma total
+        const word = i => { nic.write32(0x14, i << 8 | 1); return nic.read32(0x14) >>> 16; };
+        const bits = i =>
+        {
+            const clock = di => { nic.write32(0x10, 0x42 | di << 2); nic.write32(0x10, 0x43 | di << 2); return nic.read32(0x10) >> 3 & 1; };
+            nic.write32(0x10, 0x40); nic.write32(0x10, 0x42);
+            for(let k = 8, v = 6 << 6 | i; k >= 0; k--) clock(v >> k & 1);
+            let v = 0; for(let k = 0; k < 16; k++) v = v << 1 | clock(0);
+            nic.write32(0x10, 0);
+            return v;
+        };
+        let total = 0;
+        for(let i = 0; i < 64; i++) { total += word(i); ok(word(i) === bits(i), "EEPROM, palabra " + i); }
+        ok((total & 0xFFFF) === 0xBABA, "suma de la EEPROM");
+
+        // envio: descriptores en 0x1000, datos en 0x10000
+        nic.write32(0x3800, 0x1000); nic.write32(0x3808, 0x800); nic.write32(0x400, 2); nic.write32(0xD0, 0x81);
+        let tail = 0;
+        const desc = (lo, hi, cmd, up) => [lo, hi, cmd, up].forEach((v, i) => mv.setUint32(0x1000 + tail % 128 * 16 + i * 4, v >>> 0, true));
+        const push = (...d) => { desc(...d); tail++; };
+        const go = () => { sent.length = 0; nic.write32(0x3818, tail % 128); };
+        for(const v6 of [false, true])
+        {
+            const ip = 14, l4 = ip + (v6 ? 40 : 20), header = l4 + 20, size = 4000, mss = 1400;
+            const f = new Uint8Array(header + size), v = new DataView(f.buffer);
+            for(let i = header; i < f.length; i++) f[i] = i * 7;
+            v.setUint16(12, v6 ? 0x86DD : 0x0800);
+            if(v6) { f[ip] = 0x60; f[ip + 6] = 6; for(let i = 8; i < 40; i++) f[ip + i] = i * 5; }
+            else { f[ip] = 0x45; f[ip + 8] = 64; f[ip + 9] = 6; v.setUint16(ip + 4, 65535); v.setUint32(ip + 12, 0x0A00020F); v.setUint32(ip + 16, 0x0A000202); }
+            const addresses = f.slice(ip + (v6 ? 8 : 12), l4);
+            v.setUint32(l4 + 4, 0xFFFFFF00); f[l4 + 12] = 0x50; f[l4 + 13] = 0x19;
+            v.setUint16(l4 + 16, sum(addresses, 6)); // pseudocabecera sin longitud
+            mem.set(f, 0x10000);
+            push(ip | ip + 10 << 8 | l4 - 1 << 16, l4 | l4 + 16 << 8, size | 0x25000000 | (v6 ? 0 : 0x02000000), header << 8 | mss << 16);
+            push(0x10000, 0, header | 0x26100000, 0x300);                    // cabecera y datos, en dos descriptores
+            push(0x10000 + header, 0, size | 0x2F100000, 0x300);
+            go();
+            ok(sent.length === 3, `segmentos: ${sent.length}`);
+            let at = 0;
+            sent.forEach((g, n) =>
+            {
+                const w = new DataView(g.buffer), len = g.length - l4;
+                ok(sum(g.subarray(l4), sum(addresses, 6 + len)) === 0xFFFF, `suma TCP del segmento ${n}, IPv${v6 ? 6 : 4}`);
+                if(v6) ok(w.getUint16(ip + 4) === len, "longitud IPv6");
+                else ok(sum(g.subarray(ip, l4)) === 0xFFFF && w.getUint16(ip + 2) === len + 20 && w.getUint16(ip + 4) === (65535 + n & 65535), "cabecera IPv4");
+                ok(w.getUint32(l4 + 4) === (0xFFFFFF00 + at) >>> 0 && g[l4 + 13] === (n === 2 ? 0x19 : 0x10), "secuencia o indicadores");
+                ok(md5(g.subarray(header)) === md5(f.subarray(header + at, header + at + mss)), "datos");
+                at += g.length - header;
+            });
+            ok(at === size && port.irq && mem[0x1000 + (tail - 1) * 16 + 12] & 1, "descriptor sin terminar");
+            nic.read32(0xC0);
+            ok(!port.irq, "ICR no se borra al leerlo");
+        }
+        // VLAN: se pone al enviar y se quita al recibir; la trama ocupa dos bufers
+        nic.write32(0, 0x40140240);
+        push(0x10000, 0, 1000 | 0x4B000000, 0x01230000);
+        go();
+        ok(sent.length === 1 && sent[0].length === 1004 && Buffer.from(sent[0].subarray(12, 16)).toString("hex") === "81000123", "etiqueta VLAN");
+        nic.write32(0x2800, 0x2000); nic.write32(0x2808, 0x80); nic.write32(0x100, 0x0403800A); // bufers de 256 bytes, sin CRC
+        for(let i = 0; i < 8; i++) mv.setUint32(0x2000 + i * 16, 0x20000 + i * 2048, true);
+        nic.receive(sent[0]);                                           // sin descriptores: espera en la tarjeta
+        ok(!mem[0x200C], "recibe sin descriptores");
+        nic.write32(0x2818, 7);
+        const got = [], tags = [];
+        for(let i = 0; i < 4; i++) { ok(mem[0x200C + i * 16] & 1, "descriptor " + i); got.push(mem.slice(0x20000 + i * 2048, 0x20000 + i * 2048 + mv.getUint16(0x2008 + i * 16, true))); tags.push(mv.getUint16(0x200E + i * 16, true)); }
+        ok(Buffer.concat(got).equals(Buffer.from(mem.subarray(0x10000, 0x10000 + 1000))) && tags[3] === 0x123 && (mem[0x203C] & 0xA) === 0xA, "trama recibida");
+        // filtro: ni otra direccion ni un grupo desconocido
+        nic.write32(0x100, 0x04008002);
+        const rdh = nic.read32(0x2810), to = m => { const b = new Uint8Array(100); b.set(m); nic.receive(b); };
+        to([2, 0, 0, 0, 0, 9]); to([1, 0, 0x5E, 0, 0, 1]);
+        ok(nic.read32(0x2810) === rdh, "acepta tramas ajenas");
+        to(nic.mac); to([255, 255, 255, 255, 255, 255]);
+        ok(nic.read32(0x2810) === rdh + 2, "no recibe las suyas");
+    },
     async "red: descarga, subida, puerto abierto y accesos denegados"()
     {
         const file = crypto.randomBytes(6e6);
@@ -183,10 +267,10 @@ const tests = {
         const port = srv.address().port, net = "ip link set eth0 up; udhcpc -i eth0 -n -q -s /tmp/u >/dev/null 2>&1; ip -4 addr show eth0 | grep -o 'inet [0-9.]*'";
         const dhcp = "printf '#!/bin/sh\\n[ \"$1\" = bound ] && ip addr add $ip/24 dev $interface && ip route add default via $router\\nexit 0\\n' > /tmp/u; chmod +x /tmp/u; ";
         const fwd = 20000 + Math.floor(Math.random() * 20000);
-        for(const nic of ["virtio", "ne2k"])
+        for(const nic of ["virtio", "ne2k", "e1000"])
         {
             const m = await new Machine("--net", nic, "--host-access", "--forward", `${fwd}:7777`).boot();
-            await m.run("for k in 8390 ne2k-pci; do insmod /mod/$k.ko; done 2>/dev/null");
+            await m.run("for k in 8390 ne2k-pci e1000; do insmod /mod/$k.ko; done 2>/dev/null");
             ok((await m.run(dhcp + net)).includes("10.0.2.15"), nic + ": sin DHCP");
             ok((await m.run("ping -c 1 10.0.2.2")).includes("1 packets received"), nic + ": ping");
             ok((await m.run(`wget -q -O - http://10.0.2.2:${port}/ | md5sum`, 120)).startsWith(md5(file)), nic + ": descarga distinta");

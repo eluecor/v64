@@ -31,6 +31,7 @@ Conserva el frontend, bus de dispositivos y núcleo de 32 bits de `v86`, añadie
 | **AHCI SATA (ICH9)** | `src/ahci.js` | `src/rust/cpu/ahci.rs` | `IDENTIFY`, `READ/WRITE DMA (EXT)`, MSI/INTx |
 | **USB 3.0 xHCI** | `src/xhci.js` | `src/rust/cpu/xhci.rs` | Command/Event/Transfer Rings, descriptores USB + HID |
 | **Intel HD Audio (ICH6)** | `src/hda.js` | `src/rust/cpu/hda.rs` | CORB/RIRB, *Immediate Command*, codec virtual, MSI |
+| **Intel E1000 (82540EM)** | `src/e1000.js` | — | Segmentación TCP, sumas de comprobación, VLAN; controlador incluido en Windows 7 |
 | **VirtIO-Blk / Net** | `src/virtio_blk.js`, `src/virtio_net.js` | `virtio_blk.rs`, `native_host.rs` | En nativo incluye pila **SLIRP/NAT** integrada (`slirp.rs`) |
 | **GPU BGA** | `src/vga.js` | `native_host.rs` | Framebuffer lineal (LFB) de hasta 16 MB |
 
@@ -112,6 +113,7 @@ guarda su contenido.
   Usa DHCP (o a mano: 10.0.2.15/24, puerta de enlace 10.0.2.2, DNS 10.0.2.3). `--forward 8080:80` abre un puerto
   hacia el invitado y `--host-access` le deja usar los servicios de este equipo en 10.0.2.2. No hay
   IPv6, y `ping` solo responde a 10.0.2.2.
+  La tarjeta es VirtIO; `--net e1000` pone una Intel PRO/1000 MT, para la que Windows trae controlador.
 - **Archivos.** `--share carpeta` la comparte con Linux
   (`mount -t 9p -o trans=virtio,version=9p2000.L host9p /mnt`; `--share-ro`, solo lectura). `--cd carpeta` la
   presenta como un CD, que también vale para Windows.
@@ -137,7 +139,7 @@ programas bajó de 16 a 12 s. Para Xfce, ver `tools/xfce-ligero.sh`.
 
 ```bash
 bash tests/v64/smoke/preparar.sh       # descarga un núcleo de Ubuntu y prepara build/smoke
-bun tests/v64/smoke/prueba.mjs         # CPU (1221 casos de 64 bits y 424 de 32), varias vCPU, estado, discos, red y carpetas
+bun tests/v64/smoke/prueba.mjs         # CPU (1229 casos de 64 bits y 424 de 32), varias vCPU, estado, discos, red y carpetas
 ```
 
 ### En modo nativo (`v64-native`)

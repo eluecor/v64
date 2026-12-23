@@ -180,7 +180,7 @@ pub fn read8(addr: PhysAddr) -> i32 {
                         & 0xFF
                 };
             }
-            unsafe { wlog_side(); ext::mmap_read8(addr) }
+            unsafe { device_access(|| ext::mmap_read8(addr)) }
         }
     }
     else {
@@ -237,7 +237,7 @@ pub fn read32s(addr: PhysAddr) -> i32 {
                     crate::cpu::hpet::read32(addr - crate::cpu::hpet::HPET_MEM_ADDRESS) as i32
                 };
             }
-            unsafe { wlog_side(); ext::mmap_read32(addr) }
+            unsafe { device_access(|| ext::mmap_read32(addr)) }
         }
     }
     else {
@@ -409,8 +409,7 @@ pub unsafe fn mmap_write8(addr: PhysAddr, value: i32) {
         *vga_mem8.offset((addr - VGA_LFB_ADDRESS) as isize) = value as u8
     }
     else {
-        wlog_side();
-        ext::mmap_write8(addr, value)
+        device_access(|| ext::mmap_write8(addr, value))
     }
 }
 pub unsafe fn mmap_write16(addr: PhysAddr, value: i32) {
@@ -422,8 +421,7 @@ pub unsafe fn mmap_write16(addr: PhysAddr, value: i32) {
         )
     }
     else {
-        wlog_side();
-        ext::mmap_write16(addr, value)
+        device_access(|| ext::mmap_write16(addr, value))
     }
 }
 pub unsafe fn mmap_write32(addr: PhysAddr, value: i32) {
@@ -448,8 +446,7 @@ pub unsafe fn mmap_write32(addr: PhysAddr, value: i32) {
             crate::cpu::hpet::write32(addr - crate::cpu::hpet::HPET_MEM_ADDRESS, value as u32);
             return;
         }
-        wlog_side();
-        ext::mmap_write32(addr, value)
+        device_access(|| ext::mmap_write32(addr, value))
     }
 }
 pub unsafe fn mmap_write64(addr: PhysAddr, value: u64) {
@@ -461,8 +458,7 @@ pub unsafe fn mmap_write64(addr: PhysAddr, value: u64) {
         )
     }
     else {
-        wlog_side();
-        ext::mmap_write64(addr, value as i32, (value >> 32) as i32)
+        device_access(|| ext::mmap_write64(addr, value as i32, (value >> 32) as i32))
     }
 }
 pub unsafe fn mmap_write128(addr: PhysAddr, v0: u64, v1: u64) {
@@ -478,15 +474,30 @@ pub unsafe fn mmap_write128(addr: PhysAddr, v0: u64, v1: u64) {
         )
     }
     else {
-        wlog_side();
-        ext::mmap_write128(
-            addr,
-            v0 as i32,
-            (v0 >> 32) as i32,
-            v1 as i32,
-            (v1 >> 32) as i32,
-        )
+        device_access(|| {
+            ext::mmap_write128(
+                addr,
+                v0 as i32,
+                (v0 >> 32) as i32,
+                v1 as i32,
+                (v1 >> 32) as i32,
+            )
+        })
     }
+}
+
+/// Acceso del invitado a un dispositivo de JavaScript en curso
+pub static mut IN_DEVICE_ACCESS: bool = false;
+
+/// Lo que el dispositivo cambie en las interrupciones se atiende al terminar la instruccion: el codigo
+/// compilado tiene registros en variables locales y desharia el salto al gestor (ver device_irq_changed)
+#[inline(always)]
+unsafe fn device_access<T>(f: impl FnOnce() -> T) -> T {
+    wlog_side();
+    IN_DEVICE_ACCESS = true;
+    let result = f();
+    IN_DEVICE_ACCESS = false;
+    result
 }
 
 #[no_mangle]
