@@ -107,6 +107,16 @@ const tests = {
         ok(o.split("\n")[0].trim() === `24 ${sum}  /bin/busybox`, "sumas distintas tras reanudar:\n" + o);
         await b.off();
     },
+    async "memoria: 2 GB, tambien con UEFI, y mas de lo admitido"()
+    {
+        for(const extra of [["--mem", "2048"], ["--mem", "4096"], ["--mem", "2048", "--uefi"]])
+        {
+            const m = await new Machine(...extra).boot();
+            const mb = parseInt(await m.run("free -m | awk '/Mem:/ { print $2 }'"), 10);
+            ok(mb > 1850 && mb < 2048, `${extra.join(" ")}: ${mb} MB`);
+            await m.off();
+        }
+    },
     async "disco con capa: el base no cambia"()
     {
         const base = path.join(TMP, "base.img"), layer = path.join(TMP, "d.capa"), flat = path.join(TMP, "junto.img");

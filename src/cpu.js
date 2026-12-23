@@ -1010,14 +1010,17 @@ CPU.prototype.reset_memory = function()
 
 CPU.prototype.create_memory = function(size, minimum_size)
 {
+    // 2 GB en total, incluida la flash de UEFI, que se reserva junto a la memoria
+    const maximum_size = Math.pow(2, 31) - MMAP_BLOCK_SIZE - (this.is_uefi() ? this.bios.main.byteLength : 0);
+
     if(size < minimum_size)
     {
         size = minimum_size;
         dbg_log("Rounding memory size up to " + size, LOG_CPU);
     }
-    else if((size | 0) < 0)
+    else if(size > maximum_size)
     {
-        size = Math.pow(2, 31) - MMAP_BLOCK_SIZE;
+        size = maximum_size;
         dbg_log("Rounding memory size down to " + size, LOG_CPU);
     }
 
